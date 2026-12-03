@@ -115,11 +115,20 @@ _APPROVAL_PHRASES = (
     "merge when ready",
 )
 
-_APPROVAL_STEM_RE = re.compile(r"\bapprov")
-# The bare approval stem matches word-bounded ("approve"/"approved"
-# trip; degenerate mid-word runs do not): reviews legitimately quote
-# identifiers like `assemble_approval_verdict` in code formatting, and
-# code-formatted text is quotation, not a verdict.
+# Verdict-shaped approval patterns (matched outside code spans): catches
+# reviewer-issued approval/merge verdicts without discarding reviews of PRs
+# whose subject matter legitimately discusses approvals (e.g. user approval
+# gates, auditor approve/hold verdicts, workflow auto-approval rules).
+_APPROVAL_VERDICT_RES = (
+    re.compile(r"\b(?:i|we)\s+approve\b"),
+    re.compile(
+        r"\bapprov(?:e|ed|ing)\s+(?:this\s+|the\s+)?"
+        r"(?:pr|pull\s+request|change|changes|diff|patch|merge|for\s+merge)\b"
+    ),
+    re.compile(r"\b(?:pr|pull\s+request|change|changes|diff|patch)\s+(?:(?:is|are)\s+)?approved\b"),
+    re.compile(r"\bapproved\s+by\s+(?:the\s+)?(?:reviewer|bot|automation)\b"),
+    re.compile(r"^\s*(?:(?:verdict|status|decision)\s*:\s*)?approv(?:e|ed)\b", re.MULTILINE),
+)
 
 
 @dataclass(frozen=True)
@@ -209,7 +218,9 @@ def validate_comment(
     # assertion — the approval scan runs on code-span-stripped content.
     # A plain-prose "LGTM / safe to merge" still refuses.
     lowered = _INLINE_CODE_RE.sub("", _CODE_BLOCK_RE.sub("", content)).lower()
-    if _APPROVAL_STEM_RE.search(lowered) or any(phrase in lowered for phrase in _APPROVAL_PHRASES):
+    if any(pattern.search(lowered) for pattern in _APPROVAL_VERDICT_RES) or any(
+        phrase in lowered for phrase in _APPROVAL_PHRASES
+    ):
         reasons.append("approval_verdict")
 
     return ValidationVerdict(ok=not reasons, reasons=tuple(reasons))
