@@ -375,7 +375,11 @@ def run_wave(
     for specialty in specialties:
         if specialty not in system_prompts:
             raise KeyError(specialty)  # loud pre-dispatch failure
-    fn = review_fn if review_fn is not None else llm.review_diff
+    fn = (
+        review_fn
+        if review_fn is not None
+        else functools.partial(llm.review_diff, session_id=run_id)
+    )
     read_timeout_s = llm._read_timeout_s()
     # Env-sourced effort rides stripped.
     effort = cfg.reasoning_effort.strip()
@@ -846,7 +850,11 @@ def run_verifier(
     failure emits `verification_failed` and raises `FanoutDegraded`
     for the review closure to catch.
     """
-    fn = review_fn if review_fn is not None else llm.review_diff
+    fn = (
+        review_fn
+        if review_fn is not None
+        else functools.partial(llm.review_diff, session_id=run_id)
+    )
     read_timeout_s = llm._read_timeout_s()
     # Env-sourced effort rides stripped.
     effort = cfg.reasoning_effort.strip()
@@ -1401,7 +1409,11 @@ def run_synthesizer(
             "ACCEPTED_RESIDUALS": _render_residuals(residuals or []),
         },
     )
-    fn = review_fn if review_fn is not None else llm.review_diff
+    fn = (
+        review_fn
+        if review_fn is not None
+        else functools.partial(llm.review_diff, session_id=run_id)
+    )
     read_timeout_s = llm._read_timeout_s()
     # Env-sourced effort rides stripped.
     effort = cfg.reasoning_effort.strip()

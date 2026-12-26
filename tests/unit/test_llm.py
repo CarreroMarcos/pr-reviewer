@@ -226,6 +226,60 @@ def test_authorization_header_carries_injected_key():
     assert request["headers"]["Content-Type"] == "application/json"
 
 
+def test_user_agent_header_always_sent():
+    invoke()
+    _, request = last_request()
+    assert request["headers"]["User-Agent"] == llm.USER_AGENT
+
+
+def test_opencode_session_header_explicit_and_generated():
+    invoke(
+        endpoint="https://opencode.ai/inference/go/openai/v1/chat/completions",
+        session_id="  run-123  ",
+    )
+    _, request = last_request()
+    assert request["headers"]["x-opencode-session"] == "run-123"
+
+    FakeConnection.instances.clear()
+    invoke(
+        endpoint="https://opencode.ai/inference/go/openai/v1/chat/completions",
+        session_id=None,
+    )
+    _, request = last_request()
+    assert request["headers"]["x-opencode-session"].startswith("ses_")
+    assert len(request["headers"]["x-opencode-session"]) == 36
+
+
+def test_opencode_session_header_omitted_on_non_opencode_host_when_none():
+    invoke(endpoint="https://api.z.ai/v1/chat/completions", session_id=None)
+    _, request = last_request()
+    assert "x-opencode-session" not in request["headers"]
+
+
+@pytest.mark.parametrize("model", ["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"])
+def test_deepseek_on_opencode_sends_reasoning_effort_without_glm_thinking(model):
+    invoke(
+        model=model,
+        endpoint="https://opencode.ai/inference/go/openai/v1/chat/completions",
+        thinking_enabled=True,
+    )
+    _, request = last_request()
+    body = json.loads(request["body"])
+    assert "thinking" not in body
+    assert body["reasoning_effort"] == "low"
+
+    FakeConnection.instances.clear()
+    invoke(
+        model=model,
+        endpoint="https://opencode.ai/inference/go/openai/v1/chat/completions",
+        thinking_enabled=False,
+    )
+    _, request = last_request()
+    body = json.loads(request["body"])
+    assert "thinking" not in body
+    assert body["reasoning_effort"] == "low"
+
+
 def test_posts_to_endpoint_host_and_path():
     invoke()
     conn, request = last_request()

@@ -1118,6 +1118,7 @@ def _make_review(
                 diff_text=diff_text,
                 read_timeout_s=read_timeout_s,
                 allowed_hosts=allowed_hosts,
+                session_id=run_id,
                 _connection_factory=llm_factory,
             )
 

@@ -191,7 +191,7 @@ def test_worker_unreserved():
 
 def test_twelve_env_vars_with_t005_defaults():
     env = _worker_env_map()
-    assert env.pop("GLM_ALLOWED_HOSTS") == "api.z.ai"  # pre-existing, untouched
+    assert env.pop("GLM_ALLOWED_HOSTS") == "api.z.ai,opencode.ai"  # pre-existing + opencode.ai
     # Archive contract target: read directly
     # by worker_handler (os.environ), not through common.config.
     assert env.pop("ARCHIVE_BUCKET") == "pr-reviewer-archives"

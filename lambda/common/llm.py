@@ -40,12 +40,14 @@ import json
 import logging
 import os
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
 TEMPERATURE = 0.2
+USER_AGENT = "serverless-pr-reviewer/1.0"
 CONNECT_TIMEOUT_S = 2
 # Default server-wait budget (s): observed endpoint latency straddles a
 # 45 s budget, so the default covers the observed p99 with headroom.
@@ -66,7 +68,7 @@ READ_TIMEOUT_ENV_VAR = "GLM_READ_TIMEOUT_S"
 # `review_diff(allowed_hosts=...)`; the set below is the default when
 # the caller passes nothing. If infra adds a GLM host, update the
 # environment (and this default to match).
-GLM_ALLOWED_HOSTS = frozenset({"api.z.ai"})
+GLM_ALLOWED_HOSTS = frozenset({"api.z.ai", "opencode.ai"})
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +216,7 @@ def review_diff(
     thinking_enabled: bool = False,
     reasoning_effort: str = "low",
     read_timeout_s: int | None = None,
+    session_id: str | None = None,
     _connection_factory: ConnectionFactory | None = None,
     _clock: Clock | None = None,
 ) -> ReviewResult:
@@ -231,6 +234,9 @@ def review_diff(
     `read_timeout_s` is the explicit socket read budget: `None`
     (default) resolves `_read_timeout_s()` exactly once at entry; a
     passed value is used verbatim with no env resolution.
+    `session_id` sets `x-opencode-session` when non-empty (stripped); on
+    `opencode.ai` hosts a missing/empty value generates `ses_<uuid4>`.
+    Every request sends `User-Agent: USER_AGENT`.
     """
     if not api_key or not model:
         raise LlmError("bad_endpoint")
@@ -282,6 +288,8 @@ def review_diff(
             payload["reasoning_effort"] = reasoning_effort
         else:
             payload["thinking"] = {"type": "disabled"}
+    elif host.lower() == "opencode.ai" and model.startswith("deepseek"):
+        payload["reasoning_effort"] = reasoning_effort
     body = json.dumps(
         payload,
         separators=(",", ":"),
@@ -296,15 +304,22 @@ def review_diff(
         # read timeout (`read_timeout_s` override or one `_read_timeout_s()`
         # resolution — never re-resolved mid-call).
         conn.sock.settimeout(resolved_timeout_s)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": USER_AGENT,
+        }
+        cleaned_session_id = session_id.strip() if isinstance(session_id, str) else ""
+        if cleaned_session_id:
+            headers["x-opencode-session"] = cleaned_session_id
+        elif host.lower() == "opencode.ai":
+            headers["x-opencode-session"] = f"ses_{uuid.uuid4().hex}"
         conn.request(
             "POST",
             path,
             body=body,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
+            headers=headers,
         )
         response = conn.getresponse()
         raw = response.read()
