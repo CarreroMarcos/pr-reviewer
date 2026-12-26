@@ -231,7 +231,7 @@ def test_review_diff_default_param_uses_module_constant():
     assert _llm_request()["thinking"] == {"type": "disabled"}
     assert _llm_request(allowed_hosts=None)["thinking"] == {"type": "disabled"}
     assert "thinking" not in _llm_request(endpoint=ENDPOINT)
-    assert GLM_ALLOWED_HOSTS == frozenset({"api.z.ai"})
+    assert GLM_ALLOWED_HOSTS == frozenset({"api.z.ai", "opencode.ai"})
 
 
 def test_worker_default_none_keeps_module_gate():
