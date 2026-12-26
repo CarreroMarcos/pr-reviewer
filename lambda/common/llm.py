@@ -205,6 +205,21 @@ def _is_rate_limit_1302(raw: bytes) -> bool:
     )
 
 
+def _build_headers(api_key: str, host: str, session_id: str | None) -> dict[str, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": USER_AGENT,
+    }
+    cleaned_session_id = session_id.strip() if isinstance(session_id, str) else ""
+    if cleaned_session_id:
+        headers["x-opencode-session"] = cleaned_session_id
+    elif host.lower() == "opencode.ai":
+        headers["x-opencode-session"] = f"ses_{uuid.uuid4().hex}"
+    return headers
+
+
 def review_diff(
     *,
     api_key: str,
@@ -304,17 +319,7 @@ def review_diff(
         # read timeout (`read_timeout_s` override or one `_read_timeout_s()`
         # resolution — never re-resolved mid-call).
         conn.sock.settimeout(resolved_timeout_s)
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": USER_AGENT,
-        }
-        cleaned_session_id = session_id.strip() if isinstance(session_id, str) else ""
-        if cleaned_session_id:
-            headers["x-opencode-session"] = cleaned_session_id
-        elif host.lower() == "opencode.ai":
-            headers["x-opencode-session"] = f"ses_{uuid.uuid4().hex}"
+        headers = _build_headers(api_key, host, session_id)
         conn.request(
             "POST",
             path,
