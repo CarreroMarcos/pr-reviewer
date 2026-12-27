@@ -7,10 +7,12 @@ shape-validation (`head.sha` 40-hex) before the fence, diff budget
 deterministic lockfile summaries.
 """
 
+import http.client
 import inspect
 import io
 import json
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlparse
 
 from common import diff
 
@@ -487,6 +489,131 @@ def test_short_first_page_stops_pagination():
     assert len(files_calls) == 1
 
 
+class PagedFilesTransport:
+    """Enforces GitHub's `per_page`/`page` contract over a full file list."""
+
+    def __init__(self, entries, meta_payload):
+        self.entries = entries
+        self.meta_url = diff.build_pr_url(REPO, PR_NUMBER)
+        self.meta_payload = meta_payload
+        self.calls = []
+
+    def __call__(self, url, headers):
+        self.calls.append({"url": url, "headers": dict(headers)})
+        if url == self.meta_url:
+            return diff.HttpResponse(status=200, body=self.meta_payload, headers={})
+        query = parse_qs(urlparse(url).query)
+        per_page = int(query["per_page"][0])
+        page = int(query["page"][0])
+        start = (page - 1) * per_page
+        chunk = self.entries[start : start + per_page]
+        return diff.HttpResponse(status=200, body=files_body(chunk), headers={})
+
+    def files_calls(self):
+        return [c for c in self.calls if "/files" in c["url"]]
+
+
+def meta_body_with_changed_files(count):
+    payload = {"head": {"sha": HEAD_SHA}}
+    if count is not None:
+        payload["changed_files"] = count
+    return json.dumps(payload).encode("utf-8")
+
+
+def test_file_count_cap_across_real_pages_sets_truncated():
+    entries = [file_entry(f"src/file{i:04d}.py") for i in range(diff.MAX_FILES + 1)]
+    transport = PagedFilesTransport(entries, meta_body())
+    result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
+    assert result.truncated is True
+    assert len(result.files) == diff.MAX_FILES
+    calls = transport.files_calls()
+    # Five full pages fill the cap; one probe page detects the leftover file.
+    assert len(calls) == diff.MAX_FILES // diff.FILES_PER_PAGE + 1
+    assert "page=6" in calls[-1]["url"]
+    assert len(result.files) == len({f.filename for f in result.files})
+
+
+def test_exact_max_files_with_unknown_count_is_not_truncated():
+    entries = [file_entry(f"src/file{i:04d}.py") for i in range(diff.MAX_FILES)]
+    transport = PagedFilesTransport(entries, meta_body())
+    result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
+    assert result.truncated is False
+    assert len(result.files) == diff.MAX_FILES
+    calls = transport.files_calls()
+    assert len(calls) == diff.MAX_FILES // diff.FILES_PER_PAGE + 1
+    assert "page=6" in calls[-1]["url"]
+
+
+def test_page_safety_cap_sets_truncated():
+    entries = [file_entry(f"src/file{i:04d}.py") for i in range(300)]
+    transport = PagedFilesTransport(entries, meta_body())
+    original_pages, original_files = diff.MAX_FILE_PAGES, diff.MAX_FILES
+    diff.MAX_FILE_PAGES, diff.MAX_FILES = 2, 1000
+    try:
+        result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
+    finally:
+        diff.MAX_FILE_PAGES, diff.MAX_FILES = original_pages, original_files
+    calls = transport.files_calls()
+    assert len(calls) == 2
+    assert len(result.files) == 2 * diff.FILES_PER_PAGE
+    assert result.truncated is True
+
+
+def test_exact_page_multiple_stops_without_extra_files_get():
+    entries = [file_entry(f"src/file{i:04d}.py") for i in range(200)]
+    transport = PagedFilesTransport(entries, meta_body_with_changed_files(200))
+    result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
+    assert result.truncated is False
+    assert len(result.files) == 200
+    calls = transport.files_calls()
+    assert len(calls) == 2
+    assert "page=3" not in " ".join(c["url"] for c in calls)
+
+
+def test_unknown_changed_files_still_uses_short_page_stop():
+    entries = [file_entry(f"src/file{i:04d}.py") for i in range(200)]
+    transport = PagedFilesTransport(entries, meta_body_with_changed_files(None))
+    result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
+    assert result.truncated is False
+    assert len(result.files) == 200
+    assert len(transport.files_calls()) == 3  # pages 1, 2 full, page 3 empty
+
+
+def test_changed_files_larger_than_returned_page_is_truncated():
+    entries = [file_entry(f"src/file{i:04d}.py") for i in range(50)]
+    transport = PagedFilesTransport(entries, meta_body_with_changed_files(60))
+    result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
+    assert result.truncated is True
+    assert len(result.files) == 50
+
+
+def test_changed_files_validation_guards():
+    for bad in (True, False, -1, "50", 1.5, [], {}, None):
+        assert diff._check_changed_files({"changed_files": bad}) is None, bad
+    assert diff._check_changed_files({}) is None
+    assert diff._check_changed_files({"changed_files": 0}) == 0
+    assert diff._check_changed_files({"changed_files": 42}) == 42
+
+
+def test_malformed_changed_files_falls_back_to_page_content():
+    entries = [file_entry("src/main.py")]
+    for bad in (True, -1, "50", None):
+        meta = json.dumps({"head": {"sha": HEAD_SHA}, "changed_files": bad}).encode("utf-8")
+        transport = PagedFilesTransport(entries, meta)
+        result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
+        assert result.truncated is False, bad
+        assert [f.filename for f in result.files] == ["src/main.py"], bad
+        assert len(transport.files_calls()) == 1, bad
+
+
+def test_zero_changed_files_skips_files_get():
+    transport = PagedFilesTransport([], meta_body_with_changed_files(0))
+    result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
+    assert result.files == ()
+    assert result.truncated is False
+    assert transport.files_calls() == []
+
+
 def test_empty_first_page_yields_empty_review_content():
     transport = FakeTransport(budget_routes([]))
     result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
@@ -538,6 +665,38 @@ def test_default_transport_wraps_url_error_as_retryable():
 def test_default_transport_wraps_os_error_as_retryable():
     def boom(request, timeout=None):
         raise ConnectionRefusedError("refused")
+
+    exc = run_default_transport(boom)
+    assert exc.reason == "transport_error"
+    assert exc.status is None
+
+
+def test_default_transport_wraps_incomplete_read_as_retryable():
+    class IncompleteReadResponse:
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            raise http.client.IncompleteRead(b"partial")
+
+    def returning_response(request, timeout=None):
+        return IncompleteReadResponse()
+
+    exc = run_default_transport(returning_response)
+    assert exc.reason == "transport_error"
+    assert exc.status is None
+    assert isinstance(exc.__cause__, http.client.IncompleteRead)
+
+
+def test_default_transport_wraps_bad_status_line_as_retryable():
+    def boom(request, timeout=None):
+        raise http.client.BadStatusLine("garbage")
 
     exc = run_default_transport(boom)
     assert exc.reason == "transport_error"
