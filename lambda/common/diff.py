@@ -235,6 +235,10 @@ def _default_transport(url: str, headers: Mapping[str, str]) -> HttpResponse:
     * Header-validation `ValueError` (e.g. control chars in an injected or
       corrupt token) → `transport_error`, raised outside the `except` block
       so no token-bearing cause/context is chained into tracebacks or logs.
+      The `ValueError` catch is deliberately broad: the URL and header names
+      are internally constructed here (no caller-supplied URL/header-name
+      surface), so any `ValueError` during request construction is a
+      transport-level fault, never a caller-input classification.
     """
     failed_validation = False
     try:
