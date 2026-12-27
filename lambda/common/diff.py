@@ -29,13 +29,15 @@ Conservative readings where the spec is silent:
   3. `LOCKFILE_NAMES` is defined here: no canonical list is specified,
      so the set below (js/python/rust/go/ruby/php ecosystems +
      `requirements.txt`) is the contract.
-  4. `urlopen` takes a single timeout, so `TIMEOUT_SECONDS = 10` covers
-     the §2.3 GitHub read budget (10 s); the 2 s connect split is
+  4. `urlopen` takes a single per-operation socket timeout (connect/read),
+     not a whole-request deadline: `TIMEOUT_SECONDS = 10` bounds each
+     blocking operation, not the total fetch. The 2 s connect split is
      unexpressible in stdlib and documented here rather than claimed.
   5. `/files` pagination uses constructed `?per_page=&page=` URLs only:
      following `Link`-header URLs would use payload-supplied URLs for
-     navigation. Fetching stops at the first short page, at `MAX_FILES`
-     accumulated entries, or at the page safety cap.
+     navigation. Fetching stops when the PR meta's `changed_files` count
+     is reached, at the first short page, at `MAX_FILES` accumulated
+     entries, or at the page safety cap.
 
 Stdlib + typing only; no I/O except through the injected `_transport`
 seam, so tests never hit the network. Secret values never appear in
@@ -45,13 +47,15 @@ Error semantics for the worker's §2.3 classification: `http_error`
 (non-200, `status` attached) and `bad_shape`/`bad_sha` are the fetch-side
 signals; `transport_error` (`status` None) is the live-transport signal —
 `_default_transport` maps `HTTPError` → `http_error` (status attached) and
-timeout / `URLError` / `OSError`-class → RETRYABLE `transport_error`, so no
+timeout / `URLError` / `OSError`-class / `http.client.HTTPException`
+truncation-and-protocol errors → RETRYABLE `transport_error`, so no
 `urlopen` exception ever escapes this taxonomy. Retry-vs-complete is
 decided by the worker, not here.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -148,8 +152,9 @@ class DiffFile:
 class DiffResult:
     """Budgeted review content: `head_sha` is the shape-validated PR head
     for the live-head fence; `files` holds kept non-lockfile content;
-    totals describe the kept (model-facing) bytes/lines; `truncated` marks
-    deterministically dropped remainder; `lockfile_summary` is deterministic;
+    totals describe the kept (model-facing) bytes/lines; `truncated` marks any
+    dropped remainder — budget overflow as well as files left unfetched by the
+    `MAX_FILES`/pagination caps; `lockfile_summary` is deterministic;
     `title`/`body` are the PR metadata from the same meta GET
     (additive, default empty)."""
 
@@ -222,7 +227,9 @@ def _default_transport(url: str, headers: Mapping[str, str]) -> HttpResponse:
       table (429/5xx retry; 401/403/404 complete).
     * `TimeoutError` / `URLError` / `OSError`-class (DNS, refused, reset,
       TLS, socket timeout — `TimeoutError` is matched first only so the
-      mapping reads explicitly; it is an `OSError` subclass) →
+      mapping reads explicitly; it is an `OSError` subclass) and
+      `http.client.HTTPException` subclasses (`IncompleteRead`,
+      `BadStatusLine`, `LineTooLong` raised by `urlopen`/`read`) →
       RETRYABLE `DiffError("request", "transport_error")` with `status`
       None, so the worker raises for the queue.
     """
@@ -236,7 +243,7 @@ def _default_transport(url: str, headers: Mapping[str, str]) -> HttpResponse:
             )
     except HTTPError as exc:
         raise DiffError("request", "http_error", status=exc.code) from exc
-    except (TimeoutError, URLError, OSError) as exc:
+    except (TimeoutError, URLError, OSError, http.client.HTTPException) as exc:
         raise DiffError("request", "transport_error") from exc
 
 
@@ -262,6 +269,42 @@ def _check_meta_text(payload: dict, field_name: str) -> str:
     return value
 
 
+def _check_changed_files(payload: dict) -> int | None:
+    """PR-meta `changed_files` count, when GitHub supplies a usable non-negative int.
+
+    Missing/null/malformed values are treated as unknown so pagination falls
+    back to short-page/full-page stopping instead of guessing.
+    """
+    value = payload.get("changed_files")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _fetch_pr_meta_full(
+    repo_full_name: str,
+    pr_number: int,
+    *,
+    github_token: str,
+    _transport: Transport | None = None,
+) -> tuple[str, str, str, int | None]:
+    url = build_pr_url(repo_full_name, pr_number)
+    transport = _transport if _transport is not None else _default_transport
+    response = transport(url, _request_headers(github_token))
+    if response.status != 200:
+        raise DiffError("pr", "http_error", status=response.status)
+    try:
+        payload = json.loads(response.body)
+    except (ValueError, UnicodeDecodeError):
+        raise DiffError("response", "bad_shape") from None
+    return (
+        _check_head_sha(payload),
+        _check_meta_text(payload, "title"),
+        _check_meta_text(payload, "body"),
+        _check_changed_files(payload),
+    )
+
+
 def fetch_pr_meta(
     repo_full_name: str,
     pr_number: int,
@@ -276,20 +319,10 @@ def fetch_pr_meta(
     Raises `DiffError` with the identical field/reason contract (`bad_sha`
     precedence over `bad_shape`: the head SHA validates first).
     """
-    url = build_pr_url(repo_full_name, pr_number)
-    transport = _transport if _transport is not None else _default_transport
-    response = transport(url, _request_headers(github_token))
-    if response.status != 200:
-        raise DiffError("pr", "http_error", status=response.status)
-    try:
-        payload = json.loads(response.body)
-    except (ValueError, UnicodeDecodeError):
-        raise DiffError("response", "bad_shape") from None
-    return (
-        _check_head_sha(payload),
-        _check_meta_text(payload, "title"),
-        _check_meta_text(payload, "body"),
+    head_sha, title, body, _ = _fetch_pr_meta_full(
+        repo_full_name, pr_number, github_token=github_token, _transport=_transport
     )
+    return head_sha, title, body
 
 
 def fetch_pr_head_sha(
@@ -389,18 +422,35 @@ def fetch_diff(
     """Fetch PR meta (validated `head_sha` for the fence) + files, drop
     lockfiles into the deterministic summary, and budget the review content.
 
+    Pagination stops at the meta `changed_files` count when available
+    (exact-multiple PRs avoid an extra empty GET), then at a short page, the
+    `MAX_FILES` cap, or the page safety cap. Stopping at a cap, or receiving
+    fewer files than `changed_files`, sets `truncated=True` even when the
+    fetched subset itself fits `apply_budget`.
+
     Raises `DiffError` with the same field/reason contract as
     `fetch_pr_head_sha` (plus `bad_shape` for malformed `/files` bodies and
     RETRYABLE `transport_error` for live-transport failures).
     """
     transport = _transport if _transport is not None else _default_transport
-    head_sha, title, body = fetch_pr_meta(
+    head_sha, title, body, changed_files = _fetch_pr_meta_full(
         repo_full_name, pr_number, github_token=github_token, _transport=transport
     )
     headers = _request_headers(github_token)
     raw: list[DiffFile] = []
     page = 0
-    while len(raw) < MAX_FILES and page < MAX_FILE_PAGES:
+    fetch_truncated = False
+    while True:
+        # Exact stop from the already-fetched meta count (avoids an extra
+        # empty /files GET when the PR has an exact multiple of per_page).
+        if changed_files is not None and len(raw) >= changed_files:
+            break
+        if len(raw) >= MAX_FILES:
+            fetch_truncated = True
+            break
+        if page >= MAX_FILE_PAGES:
+            fetch_truncated = True
+            break
         page += 1
         url = build_pr_files_url(repo_full_name, pr_number, page=page)
         response = transport(url, headers)
@@ -414,6 +464,8 @@ def fetch_diff(
         raw.extend(batch)
         if len(batch) < FILES_PER_PAGE:
             break
+    if changed_files is not None and len(raw) < changed_files:
+        fetch_truncated = True
     lockfile_summary = summarize_lockfiles(raw)
     review = [f for f in raw if not _is_lockfile(f.filename)]
     kept, truncated, kept_add, kept_del, kept_bytes = apply_budget(review)
@@ -424,7 +476,7 @@ def fetch_diff(
         total_additions=kept_add,
         total_deletions=kept_del,
         total_bytes=kept_bytes,
-        truncated=truncated or dropped_overflow,
+        truncated=truncated or dropped_overflow or fetch_truncated,
         lockfile_summary=lockfile_summary,
         title=title,
         body=body,
