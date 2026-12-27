@@ -41,12 +41,17 @@ All tests are deterministic: fixed clock (`NOW`), scripted list rounds, no
 sleeps.
 """
 
+import logging
+
+import pytest
+
 from common.marker import build_marker
 from common.protocol import ConditionalCheckFailed
 from common.reconcile import (
     PER_PAGE,
     CommentNotFound,
     ReconcileError,
+    _clear_dead_comment_id,
     reconcile,
 )
 
@@ -67,6 +72,14 @@ _CREATION_LEASE_CONDITION = (
     "head_sha = :reviewed AND generation = :gen "
     "AND (claim_until < :now OR attribute_not_exists(claim_owner) "
     "OR claim_owner = :owner) AND attribute_not_exists(comment_id)"
+)
+_CLEAR_COMMENT_WITH_OWNER = (
+    "head_sha = :reviewed AND generation = :gen AND comment_id = :dead "
+    "AND claim_owner = :claim_owner"
+)
+_CLEAR_COMMENT_WITHOUT_OWNER = (
+    "head_sha = :reviewed AND generation = :gen AND comment_id = :dead "
+    "AND attribute_not_exists(claim_owner)"
 )
 
 
@@ -102,14 +115,18 @@ class FakeTable:
             raise ConditionalCheckFailed(f"condition not met: {ConditionExpression} (pk={pk})")
         item = dict(current) if current is not None else {"pk": pk}
         names = ExpressionAttributeNames or {}
-        set_part, sep, remove_part = UpdateExpression[4:].partition(" REMOVE ")
-        assert UpdateExpression.startswith("SET ")
-        for clause in set_part.split(", "):
-            attr, _, placeholder = clause.partition(" = ")
-            item[names.get(attr, attr)] = values[placeholder]
-        if sep:
-            for attr in remove_part.split(", "):
+        if UpdateExpression.startswith("REMOVE "):
+            for attr in UpdateExpression[len("REMOVE ") :].split(", "):
                 item.pop(names.get(attr, attr), None)
+        else:
+            set_part, sep, remove_part = UpdateExpression[4:].partition(" REMOVE ")
+            assert UpdateExpression.startswith("SET ")
+            for clause in set_part.split(", "):
+                attr, _, placeholder = clause.partition(" = ")
+                item[names.get(attr, attr)] = values[placeholder]
+            if sep:
+                for attr in remove_part.split(", "):
+                    item.pop(names.get(attr, attr), None)
         self.items[pk] = item
         return {"Attributes": dict(item)}
 
@@ -134,6 +151,18 @@ def _holds(condition, current, values):
             )
             and "comment_id" not in current
         )
+    if condition in (_CLEAR_COMMENT_WITH_OWNER, _CLEAR_COMMENT_WITHOUT_OWNER):
+        if current is None:
+            return False
+        if (
+            current.get("head_sha") != values[":reviewed"]
+            or current.get("generation") != values[":gen"]
+            or current.get("comment_id") != values[":dead"]
+        ):
+            return False
+        if condition == _CLEAR_COMMENT_WITH_OWNER:
+            return current.get("claim_owner") == values[":claim_owner"]
+        return "claim_owner" not in current
     raise ValueError(f"unsupported condition expression: {condition!r}")
 
 
@@ -338,3 +367,280 @@ def test_non_integer_comment_id_is_non_retryable():
         assert exc.error_class == "list_unreadable"
     else:
         raise AssertionError("expected ReconcileError")
+
+
+# --- issue 2: dead stored comment_id recovery ---
+
+
+def test_deleted_dead_comment_id_is_cleared_before_creation_lease():
+    """ACTIVE record with a stored comment id but no marker comment in the
+    listing (deleted comment) → guarded REMOVE clears it, then the creation
+    lease is won → POST → persist → re-check."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW + 100, comment=555)
+    table.items[PK]["status"] = "ACTIVE"
+    ports = ScriptedPorts(list_rounds=[[], [_comment(100)]], post_id=100)
+    assert _run(table, ports) == 100
+    assert ports.created == [CONTENT]
+    assert ports.updated == []
+    assert table.items[PK]["comment_id"] == 100
+    assert _CLEAR_COMMENT_WITH_OWNER in table.updates
+    assert table.updates.index(_CLEAR_COMMENT_WITH_OWNER) < table.updates.index(
+        _CREATION_LEASE_CONDITION
+    )
+
+
+def test_dead_comment_id_clear_without_claim_owner_uses_absence_guard():
+    """A settled ACTIVE record has no claim_owner (finalize releases it):
+    the REMOVE guard uses attribute_not_exists(claim_owner), then the lease
+    sets the owner and the POST persists."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW - 5, comment=555)
+    table.items[PK]["status"] = "ACTIVE"
+    table.items[PK].pop("claim_owner")
+    ports = ScriptedPorts(list_rounds=[[], [_comment(100)]], post_id=100)
+    assert _run(table, ports) == 100
+    assert _CLEAR_COMMENT_WITHOUT_OWNER in table.updates
+    assert ports.created == [CONTENT]
+    assert table.items[PK]["comment_id"] == 100
+
+
+def test_dead_comment_id_clear_race_never_overwrites_and_converges():
+    """Between the clear read and its REMOVE a concurrent publisher
+    persists a live id 777: the exact-id guard fails, the REMOVE is a
+    no-op, the creation lease loses (id present), and the next listing
+    round adopts + PATCHes 777 — never re-POSTing or clobbering it."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW + 100, comment=555)
+    table.items[PK]["status"] = "ACTIVE"
+    original_update = table.update_item
+    raced = {"done": False}
+
+    def racing_update(**kwargs):
+        if not raced["done"] and kwargs.get("UpdateExpression") == "REMOVE comment_id":
+            raced["done"] = True
+            table.items[PK]["comment_id"] = 777
+        return original_update(**kwargs)
+
+    table.update_item = racing_update
+    ports = ScriptedPorts(list_rounds=[[], [_comment(777)]], post_id=100)
+    assert _run(table, ports) == 777
+    assert raced["done"]
+    assert ports.created == []
+    assert ports.updated == [(777, CONTENT)]
+    assert table.items[PK]["comment_id"] == 777
+
+
+def test_distinct_live_lease_still_blocks_after_dead_id_clear():
+    """Clearing a dead id never grants the lease: a distinct owner's live
+    lease still fails the creation condition on every round → contention,
+    no POST, lease holder untouched."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW + 100, comment=555)
+    table.items[PK]["status"] = "ACTIVE"
+    ports = ScriptedPorts(list_rounds=[[]], post_id=100)
+    with pytest.raises(ReconcileError) as exc_info:
+        _run(table, ports, owner=GUID_B)
+    assert exc_info.value.error_class == "reconcile_contention"
+    assert ports.created == []
+    assert ports.updated == []
+    assert table.items[PK]["claim_owner"] == GUID_A
+    assert "comment_id" not in table.items[PK]
+
+
+# --- issue 1: post-write faults never mask a successful write ---
+
+
+class _FaultyTable(FakeTable):
+    """FakeTable that fails the persist update (finalize condition) once."""
+
+    def update_item(self, **kwargs):
+        if kwargs.get("ConditionExpression") == _FINALIZE_CONDITION:
+            raise RuntimeError("ddb transport error on persist")
+        return super().update_item(**kwargs)
+
+
+def test_post_write_persist_failure_still_returns_posted_id(caplog):
+    """POST succeeds, then the persist write fails (DDB transport) → the
+    warning is logged and the posted id is returned, never raised."""
+    table = _FaultyTable()
+    _seed(table, owner=GUID_A, until=NOW - 5)
+    ports = ScriptedPorts(list_rounds=[[], [_comment(100)]], post_id=100)
+    with caplog.at_level(logging.WARNING, logger="common.reconcile"):
+        assert _run(table, ports) == 100
+    assert ports.created == [CONTENT]
+    assert "comment_id" not in table.items[PK]  # persist did fail, yet no raise
+    assert any(r.message == "reconcile_persist_failed" for r in caplog.records)
+
+
+def test_post_write_recheck_list_fault_still_returns_posted_id(caplog):
+    """POST succeeds, then the re-check GET fails (e.g. 429) → swallowed
+    with a warning; the posted id is returned, no retry/notice overwrite."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW - 5)
+    ports = ScriptedPorts(list_rounds=[[]], post_id=100)
+    calls = {"n": 0}
+
+    def flaky_list(page):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return []
+        raise RuntimeError("recheck GET 429")
+
+    ports.list_page = flaky_list
+    with caplog.at_level(logging.WARNING, logger="common.reconcile"):
+        assert _run(table, ports) == 100
+    assert calls["n"] == 2
+    assert ports.created == [CONTENT]
+    assert any(r.message == "reconcile_post_write_recheck_failed" for r in caplog.records)
+
+
+def test_adopt_cleanup_and_persist_failures_still_return_winner(caplog):
+    """PATCH 5 succeeds, then duplicate DELETE and persist both fail → each
+    is isolated/logged and the adopted winner 5 is still returned."""
+    table = _FaultyTable()
+    _seed(table, owner=GUID_A, until=NOW + 100)
+    ports = ScriptedPorts(list_rounds=[[_comment(5), _comment(9)]])
+    failing_delete = ports.delete_comment
+
+    def flaky_delete(comment_id):
+        failing_delete(comment_id)
+        raise RuntimeError("DELETE 500")
+
+    ports.delete_comment = flaky_delete
+    with caplog.at_level(logging.WARNING, logger="common.reconcile"):
+        assert _run(table, ports) == 5
+    assert ports.updated == [(5, CONTENT)]
+    assert ports.deleted == [9]
+    assert ports.created == []
+    messages = {r.message for r in caplog.records}
+    assert {"reconcile_duplicate_delete_failed", "reconcile_persist_failed"} <= messages
+
+
+def test_pre_write_create_failure_propagates():
+    """The best-effort guard starts only AFTER the write: a POST failure
+    (pre-write) still propagates for caller classification."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW - 5)
+    ports = ScriptedPorts(list_rounds=[[]], post_id=100)
+
+    def failing_create(body):
+        raise RuntimeError("POST 500")
+
+    ports.create_comment = failing_create
+    with pytest.raises(RuntimeError, match="POST 500"):
+        _run(table, ports)
+    assert "comment_id" not in table.items[PK]
+
+
+def test_pre_write_patch_failure_propagates():
+    """A non-404 PATCH failure is pre-write and propagates; only a vanished
+    winner (CommentNotFound) is handled by the reconcile loop."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW + 100)
+    ports = ScriptedPorts(list_rounds=[[_comment(5)]])
+
+    def failing_update(comment_id, body):
+        raise RuntimeError("PATCH 500")
+
+    ports.update_comment = failing_update
+    with pytest.raises(RuntimeError, match="PATCH 500"):
+        _run(table, ports)
+    assert ports.created == []
+
+
+def test_post_write_recheck_delete_failure_is_isolated_and_cleanup_continues(caplog):
+    """POST succeeds; the re-check lists the posted comment plus two strays.
+    The first stray's DELETE raises → warning logged, no exception escapes,
+    the posted id is returned, and the second stray's DELETE still runs."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW - 5)
+    ports = ScriptedPorts(
+        list_rounds=[[], [_comment(100), _comment(7), _comment(9)]],
+        post_id=100,
+    )
+    attempted = []
+
+    def flaky_delete(comment_id):
+        attempted.append(comment_id)
+        if comment_id == 7:
+            raise RuntimeError("DELETE 500")
+
+    ports.delete_comment = flaky_delete
+    with caplog.at_level(logging.WARNING, logger="common.reconcile"):
+        assert _run(table, ports) == 100
+    assert ports.created == [CONTENT]
+    assert attempted == [7, 9]  # cleanup continued past the failing first stray
+    assert any(r.message == "reconcile_duplicate_delete_failed" for r in caplog.records)
+
+
+class _RecordingTable:
+    """Minimal table double recording update_item calls; get_item returns a
+    fixed payload (possibly malformed) without applying anything."""
+
+    def __init__(self, item):
+        self._item = item
+        self.updates = []
+
+    def get_item(self, pk):
+        return self._item
+
+    def update_item(self, **kwargs):
+        self.updates.append(kwargs)
+        return {}
+
+
+@pytest.mark.parametrize("bad_item", [[], "not-a-dict", ["record"], None])
+def test_clear_dead_comment_id_non_dict_record_returns_false_no_update(bad_item):
+    table = _RecordingTable(bad_item)
+    assert _clear_dead_comment_id(table, PK) is False
+    assert table.updates == []
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"comment_id": 555, "generation": 2},  # missing head_sha
+        {"comment_id": 555, "head_sha": 123, "generation": 2},  # non-str head_sha
+        {"comment_id": 555, "head_sha": None, "generation": 2},  # absent-ish
+    ],
+)
+def test_clear_dead_comment_id_bad_head_sha_returns_false_no_update(item):
+    table = _RecordingTable(item)
+    assert _clear_dead_comment_id(table, PK) is False
+    assert table.updates == []
+
+
+@pytest.mark.parametrize("bad_generation", ["2", True, None])
+def test_clear_dead_comment_id_bad_generation_returns_false_no_update(bad_generation):
+    table = _RecordingTable({"comment_id": 555, "head_sha": SHA_B, "generation": bad_generation})
+    assert _clear_dead_comment_id(table, PK) is False
+    assert table.updates == []
+
+
+@pytest.mark.parametrize("bad_claim_owner", [None, 123, ["owner"]])
+def test_clear_dead_comment_id_non_str_claim_owner_returns_false_no_update(bad_claim_owner):
+    table = _RecordingTable(
+        {
+            "comment_id": 555,
+            "head_sha": SHA_B,
+            "generation": 2,
+            "claim_owner": bad_claim_owner,
+        }
+    )
+    assert _clear_dead_comment_id(table, PK) is False
+    assert table.updates == []
+
+
+@pytest.mark.parametrize("bad_comment_id", [True, 0])
+def test_clear_dead_comment_id_non_positive_or_bool_returns_true_no_update(bad_comment_id):
+    table = _RecordingTable(
+        {
+            "comment_id": bad_comment_id,
+            "head_sha": SHA_B,
+            "generation": 2,
+            "claim_owner": GUID_A,
+        }
+    )
+    assert _clear_dead_comment_id(table, PK) is True
+    assert table.updates == []
