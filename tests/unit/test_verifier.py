@@ -18,6 +18,7 @@ import json
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -571,7 +572,7 @@ def test_off_loop_call_and_resolved_timeout(monkeypatch):
         return real()
 
     monkeypatch.setattr(llm_mod, "_read_timeout_s", counting)
-    monkeypatch.delenv("GLM_READ_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("SOCKET_READ_TIMEOUT_S", raising=False)
     call = ScriptedVerifierCall(("ok", {"verified": [], "killed": [], "escalated": []}))
     result_of(call, candidates=[])
     assert len(calls) == 1
@@ -712,6 +713,45 @@ def test_invalid_response_twice_fails_loud():
     failed = failed_events(captured, "verification_failed")
     assert len(failed) == 1
     assert failed[0]["error_class"] == "invalid_response"
+
+
+def test_attempt_two_failure_reports_total_stage_elapsed_latency(monkeypatch):
+    """The final failed attempt's event carries total stage elapsed time
+    (both attempts), not just attempt-2's leg latency.
+
+    Deterministic fake monotonic clock: attempt 1 advances 1.0 s, attempt 2
+    advances 0.5 s. Total stage elapsed is 1500 ms; an attempt-2-only
+    regression would report 500 ms."""
+    clock = {"now": 100.0}
+
+    def fake_monotonic():
+        return clock["now"]
+
+    monkeypatch.setattr(fanout_mod, "time", SimpleNamespace(monotonic=fake_monotonic))
+
+    class AdvancingVerifierCall:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, **kwargs):
+            self.calls += 1
+            clock["now"] += 1.0 if self.calls == 1 else 0.5
+            return ReviewResult(
+                content=BAD_JSON,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                reasoning_content=None,
+            )
+
+    call = AdvancingVerifierCall()
+    captured = []
+    with pytest.raises(FanoutDegraded):
+        invoke(call, candidates=ONE_CANDIDATE, events=captured)
+    assert call.calls == 2
+    failed = failed_events(captured, "verification_failed")
+    assert len(failed) == 1
+    assert failed[0]["latency_ms"] == 1500
 
 
 def test_invalid_shape_reasks_once_then_succeeds():

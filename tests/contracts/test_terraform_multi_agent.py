@@ -208,6 +208,19 @@ def test_worker_replay_base_url_is_viewer_function_url():
     assert env["REPLAY_BASE_URL"] == "${aws_lambda_function_url.viewer.function_url}"
 
 
+def test_socket_read_timeout_terraform_pin_is_the_live_llm_knob():
+    """The deployed read-timeout env var is exactly the env var
+    common.llm resolves, with matching default, and the deployed value
+    fits inside the wave window (abandoned pool threads stay bounded)."""
+    from common import llm
+
+    env = _worker_env_map()
+    assert llm.READ_TIMEOUT_ENV_VAR == "SOCKET_READ_TIMEOUT_S"
+    assert llm.READ_TIMEOUT_ENV_VAR in env
+    assert int(env[llm.READ_TIMEOUT_ENV_VAR]) == llm.DEFAULT_READ_TIMEOUT_S
+    assert int(env[llm.READ_TIMEOUT_ENV_VAR]) <= int(env["WAVE_WAIT_FOR_S"])
+
+
 def test_withdrawn_env_names_absent():
     assert re.search(r"^\s*MARGIN_S\s*=", COMPUTE_TF, re.MULTILINE) is None
     assert re.search(r"^\s*DEGRADED_BUDGET_MARGIN_S\s*=", COMPUTE_TF, re.MULTILINE) is None

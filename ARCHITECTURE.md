@@ -152,7 +152,7 @@ Python 3.12 / `worker_handler.handler`; 900 s timeout, 1769 MB (≈ 1 vCPU; DECI
 | LLM request-construction fault (e.g. control chars in key; deterministic) | Client-side construction failure | Typed `LlmError("invalid_key")`; non-retryable: complete; publish failure notice per §5.3 |
 | Assembled comment fails structural validation | Invalid output at the publish boundary | Non-retryable: complete and alert — invalid content is never published |
 
-**HTTP timeouts:** GitHub single 10 s socket; LLM connect 2 s / read 240 s default (`GLM_READ_TIMEOUT_S`, env-tunable); the 900 s Lambda timeout is a backstop.
+**HTTP timeouts:** GitHub single 10 s socket; LLM connect 2 s / read 240 s default (`SOCKET_READ_TIMEOUT_S`, env-tunable); the 900 s Lambda timeout is a backstop.
 
 ### 2.4 DynamoDB State Store
 

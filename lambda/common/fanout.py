@@ -53,7 +53,6 @@ from common.events import (
     agent_failed,
     agent_reasoning,
     agent_started,
-    degraded_to_single_pass,
     review_synthesized,
     synthesizer_failed,
     verification_done,
@@ -328,16 +327,20 @@ async def _wave_async(
             losses.append(outcome.error_class or "unknown")
     if len(survivors) >= 2:
         return survivors
-    if not survivors and losses and all(error_class == "http_401" for error_class in losses):
-        # Uniform auth failure across EVERY specialist ("when all
-        # specialists fail on 401"). Recovery is the
-        # sync fallback's lazy SSM refresh; this wave never touches creds.
-        # A mixed wave with a survivor is survivor-rule territory below.
-        events.append(
-            degraded_to_single_pass(
-                reason="all_specialists_failed", failed_stage="wave", run_id=run_id
-            )
-        )
+    # All-401 mapping requires EVERY specialist to be a genuine failure
+    # ("when all specialists fail on 401"). `losses` excludes
+    # window-cancelled legs, so require the loss count to account for
+    # every task rather than a nonempty all-401 subset. Recovery is the
+    # sync fallback's lazy SSM refresh; this wave never touches creds.
+    # The terminal `degraded_to_single_pass` event is owned by the
+    # review closure (worker_handler._fanout_content), never emitted
+    # here — stages emit only their own events.
+    if (
+        not survivors
+        and losses
+        and len(losses) == len(tasks)
+        and all(error_class == "http_401" for error_class in losses)
+    ):
         raise FanoutDegraded("all_specialists_failed", "wave")
     raise FanoutDegraded("insufficient_wave_survivors", "wave")
 
@@ -370,8 +373,13 @@ def run_wave(
     explicitly to every specialist call.
 
     Returns ≥2 survivors; otherwise raises `FanoutDegraded` for the
-    review closure to catch (single-pass fallback owns recovery).
+    review closure to catch (single-pass fallback owns recovery). An
+    invalid concurrency (`<= 0`) is contained as
+    `FanoutDegraded("invalid_config", "wave")` instead of escaping as a
+    raw `ThreadPoolExecutor` `ValueError`.
     """
+    if cfg.fanout_concurrency <= 0:
+        raise FanoutDegraded("invalid_config", "wave")
     for specialty in specialties:
         if specialty not in system_prompts:
             raise KeyError(specialty)  # loud pre-dispatch failure
@@ -470,12 +478,12 @@ def _parse_verifier_payload(content: str) -> Any:
 
 class _VerifierFailure(Exception):
     """One verifier leg failed with a known class: the collector emits
-    `verification_failed` and raises `FanoutDegraded`. Internal
-    control flow only — never crosses the stage boundary."""
+    `verification_failed` (with total stage elapsed latency) and raises
+    `FanoutDegraded`. Internal control flow only — never crosses the
+    stage boundary."""
 
-    def __init__(self, error_class: str, latency_ms: int) -> None:
+    def __init__(self, error_class: str) -> None:
         self.error_class = error_class
-        self.latency_ms = latency_ms
         super().__init__(f"verifier leg failed: {error_class}")
 
 
@@ -668,7 +676,6 @@ async def _verifier_coro(
     tokens_out). Raises `_VerifierFailure` for typed provider faults
     and malformed model output; cancellation (window expiry) propagates
     for the collector to record."""
-    start = time.monotonic()
     try:
         result = await loop.run_in_executor(
             pool,
@@ -690,13 +697,13 @@ async def _verifier_coro(
     except LlmError as exc:
         # Single attempt, NO retry (a 429/1302 here fails fast to the
         # fallback path, same as the wave).
-        raise _VerifierFailure(exc.error_class, _latency_ms(start)) from None
+        raise _VerifierFailure(exc.error_class) from None
     except Exception as exc:
-        raise _VerifierFailure("unknown", _latency_ms(start)) from exc
+        raise _VerifierFailure("unknown") from exc
     try:
         payload = _parse_verifier_payload(result.content)
     except ValueError as exc:
-        raise _VerifierFailure("invalid_response", _latency_ms(start)) from exc
+        raise _VerifierFailure("invalid_response") from exc
     return payload, result.prompt_tokens, result.completion_tokens
 
 
@@ -781,7 +788,9 @@ async def _verify_async(
                 continue
             events.append(
                 verification_failed(
-                    error_class=exc.error_class, latency_ms=exc.latency_ms, run_id=run_id
+                    error_class=exc.error_class,
+                    latency_ms=_latency_ms(start),
+                    run_id=run_id,
                 )
             )
             raise FanoutDegraded(exc.error_class, "verifier") from None

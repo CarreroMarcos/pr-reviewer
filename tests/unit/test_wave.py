@@ -415,7 +415,7 @@ def test_single_401_is_agent_failed():
     assert failed[0]["error_class"] == "http_401"
 
 
-def test_all_401_emits_degraded_single_pass():
+def test_all_401_raises_all_specialists_failed():
     script = {prompt: ("raise", LlmError("http_401")) for prompt in PROMPTS.values()}
     review = ScriptedReview(script)
     with pytest.raises(FanoutDegraded) as excinfo:
@@ -425,16 +425,40 @@ def test_all_401_emits_degraded_single_pass():
     assert len(review.calls) == 3
 
 
-def test_all_401_degraded_event_fields():
+def test_all_401_wave_emits_no_degraded_event_worker_closure_owns_it():
+    """The wave emits only its own `agent_*` events; the terminal
+    `degraded_to_single_pass` event is emitted exactly once by the review
+    closure's `FanoutDegraded` handler (worker_handler._fanout_content)."""
     script = {prompt: ("raise", LlmError("http_401")) for prompt in PROMPTS.values()}
     captured = []
     with pytest.raises(FanoutDegraded):
         invoke(ScriptedReview(script), events=captured)
-    degraded = [e for e in captured if e["type"] == "degraded_to_single_pass"]
-    assert len(degraded) == 1
-    assert degraded[0]["reason"] == "all_specialists_failed"
-    assert degraded[0]["failed_stage"] == "wave"
+    assert [e for e in captured if e["type"] == "degraded_to_single_pass"] == []
     assert len([e for e in captured if e["type"] == "agent_failed"]) == 3
+
+
+def test_window_cancelled_leg_prevents_all_specialists_failed():
+    """A window-cancelled leg is not a 401 failure: 2 x 401 + 1 timeout
+    must stay insufficient_wave_survivors, never all_specialists_failed."""
+    script = ok_script()
+    script[PROMPTS["correctness"]] = ("raise", LlmError("http_401"))
+    script[PROMPTS["security"]] = ("raise", LlmError("http_401"))
+    script[PROMPTS["tests"]] = ("sleep", 5)
+    review = ScriptedReview(script)
+    with pytest.raises(FanoutDegraded) as excinfo:
+        invoke(review, cfg=make_cfg(wave_wait_for_s=1))
+    assert excinfo.value.reason == "insufficient_wave_survivors"
+    assert excinfo.value.failed_stage == "wave"
+
+
+@pytest.mark.parametrize("concurrency", [0, -1])
+def test_non_positive_concurrency_is_typed_fanout_degraded(concurrency, record_pool):
+    review = ScriptedReview(ok_script())
+    with pytest.raises(FanoutDegraded) as excinfo:
+        invoke(review, cfg=make_cfg(fanout_concurrency=concurrency))
+    assert (excinfo.value.reason, excinfo.value.failed_stage) == ("invalid_config", "wave")
+    assert review.calls == []
+    assert RecordingPool.instances == []
 
 
 def test_mixed_survivor_with_all_losses_401():
@@ -497,7 +521,7 @@ def test_read_timeout_resolved_once_per_wave(monkeypatch):
         return real()
 
     monkeypatch.setattr(llm_mod, "_read_timeout_s", counting)
-    monkeypatch.delenv("GLM_READ_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("SOCKET_READ_TIMEOUT_S", raising=False)
     review = ScriptedReview(ok_script())
     invoke(review)
     assert len(calls) == 1
