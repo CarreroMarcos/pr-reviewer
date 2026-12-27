@@ -14,8 +14,10 @@ the re-raise/notice path and queue redelivery); at/above floor: one
 single-pass with the clamped value FORWARDED as `read_timeout_s`
 (computed once, observed on the socket).
 
-Release ordering: AFTER the last lease-covered LLM call, BEFORE
-claim/fence/publish/finalize. Phase-0 shadow is NOT lease-covered.
+Release ordering: in a `finally` AFTER the last lease-covered LLM call,
+BEFORE claim/fence/publish/finalize, including on holder exceptions. A
+release fault is best-effort (logged; the review still publishes and the
+lease expires naturally). Phase-0 shadow is NOT lease-covered.
 Publication is NOT mutex-protected: the contender publishes holding no
 lease (loser → `PUBLISHED_FINALIZE_CONFLICT` is existing reconcile
 machinery, cited not re-tested).
@@ -24,9 +26,10 @@ Holder/refresh: at 50%-TTL elapsed the holder refreshes before issuing
 more LLM work (pre-fallback point); a lost refresh stops all LLM work
 and re-raises without ever re-asserting.
 
-MULTI_AGENT interplay: the mutex serializes WORKERS; the
-fan-out/single-pass choice stays orthogonal — holder proceeds to the
-flag's path, contender always runs single-pass inline.
+MULTI_AGENT interplay: the mutex is acquired ONLY when fan-out will be
+attempted (MULTI_AGENT=1 and a non-docs diff). Docs-only and legacy
+single-pass runs take/hold no lease. When leased, the holder proceeds
+to fan-out and the contender always runs single-pass inline.
 
 Doubles: the REAL `common.mutex` primitives run against the
 `test_mutex.MutexTable` double (exact expression dispatch); transports
@@ -315,6 +318,7 @@ def make_closure(
     llm_script=None,
     log=None,
     timeouts=None,
+    files=None,
 ):
     provider = make_provider()
     log = log if log is not None else []
@@ -328,7 +332,7 @@ def make_closure(
         envelope=validate_envelope(envelope_dict()),
         creds=_Credentials(provider),
         usage={},
-        diff_transport=FakeDiffTransport(log, meta=[(200, SHA_B)]),
+        diff_transport=FakeDiffTransport(log, meta=[(200, SHA_B)], files=files),
         llm_factory=factory,
         system_prompt="SYSTEM-PROMPT",
         allowed_hosts=provider.allowed_hosts,
@@ -415,16 +419,38 @@ def test_holder_runs_fanout_and_releases(multi_agent, stubbed_fanout):
     assert table.get_item(MUTEX_PK) is None  # released
 
 
-def test_holder_legacy_path_acquires_and_releases(monkeypatch, stubbed_fanout):
-    """Mutex orthogonal to the fan-out flag: flag off still leases the
-    review and releases after the inline single-pass."""
+def test_legacy_path_takes_no_mutex_and_single_passes(monkeypatch, stubbed_fanout):
+    """MULTI_AGENT off never attempts fan-out, so it takes no lease and
+    cannot block a concurrent code PR's fan-out."""
     monkeypatch.delenv("MULTI_AGENT", raising=False)  # order-independent
-    stubbed_fanout(FanoutDegraded("insufficient_budget", "wave"))
+    stub = stubbed_fanout(FanoutDegraded("insufficient_budget", "wave"))
     events, table = [], MutexTable()
     closure = make_closure(events, table)
     content = closure(SHA_B, 0)
     assert REVIEW_TEXT in content
+    assert stub.calls == []
+    assert table.calls == []  # no acquire, no refresh, no release
     assert table.get_item(MUTEX_PK) is None
+
+
+def test_docs_only_takes_no_mutex(multi_agent, stubbed_fanout):
+    """A docs-only PR routes single-pass without taking or holding the
+    global mutex, so its 5–490s LLM call cannot force a concurrent code
+    PR onto the contender path."""
+    stub = stubbed_fanout(REVIEW_TEXT)
+    events, table = [], MutexTable()
+    closure = make_closure(
+        events,
+        table,
+        files=[file_entry("README.md"), file_entry("docs/guide.md")],
+    )
+    content = closure(SHA_B, 0)
+    assert REVIEW_TEXT in content
+    assert stub.calls == []
+    assert table.calls == []  # no acquire, no refresh, no release
+    assert table.get_item(MUTEX_PK) is None
+    (evt,) = events_of_type(events, "concurrency_single_pass")
+    assert evt["reason"] == "docs_only"
 
 
 def test_holder_flag_on_contender_flag_on_interplay(multi_agent, stubbed_fanout):
@@ -659,6 +685,67 @@ def test_failed_refresh_stops_work_and_never_reasserts(multi_agent, stubbed_fano
     acquires = [c for c in table.calls if c.get("UpdateExpression") == ACQUIRE_UPDATE]
     assert len(acquires) == 1
     assert stub.calls and len(stub.calls) == 1
+    # The failed holder's finally-release raced the takeover: release
+    # lost the token condition and the takeover row is untouched.
+    row = table.get_item(MUTEX_PK)
+    assert row is not None
+    assert (row["owner"], row["token"]) == (GUID_2, "tok-takeover")
+
+
+def test_holder_exception_releases_lease(multi_agent, stubbed_fanout):
+    """An exception escaping fan-out/LLM work releases the lease in
+    finally — the row is free immediately, not owned until TTL 900."""
+    stubbed_fanout(LlmError("timeout"))
+    events, table = [], MutexTable()
+    closure = make_closure(events, table)
+    with pytest.raises(LlmError):
+        closure(SHA_B, 0)
+    assert table.get_item(MUTEX_PK) is None
+    deletes = [c for c in table.calls if "UpdateExpression" not in c]
+    assert len(deletes) == 1
+
+
+class ReleaseFailingTable(InMemoryTable):
+    """State table whose mutex-release delete fails (throttle/transport)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.delete_attempts = 0
+
+    def delete_item(self, **kwargs):
+        self.delete_attempts += 1
+        raise RuntimeError("throttled")
+
+
+def test_release_failure_after_llm_still_publishes(multi_agent, stubbed_fanout, caplog):
+    """A failed release after completed LLM work is best-effort: the
+    review still claims/publishes (not discarded), the fault is logged,
+    and the stale row is left to natural expiry."""
+    stubbed_fanout(REVIEW_TEXT)
+    table = ReleaseFailingTable()
+    github = FakeGitHub([])
+    caplog.set_level(logging.WARNING, logger="worker_handler")
+    status = _process_record(
+        {"body": json.dumps(envelope_dict())},
+        table=table,
+        provider=make_provider(),
+        clock=lambda: NOW,
+        diff_transport=FakeDiffTransport([], meta=[(200, SHA_B)]),
+        llm_factory=lambda host, port, *, timeout: FakeLLMConnection([], [], []),
+        github_transport=github,
+        sink=lambda line: None,
+        system_prompt="SYSTEM-PROMPT",
+        remaining_time_ms=lambda: 900_000,
+        events=[],
+    )
+    assert status == "published"
+    assert table.delete_attempts == 1
+    assert MUTEX_PK in table.items  # lease left to expire naturally
+    posts = [c for c in github.calls if c["method"] == "POST"]
+    assert posts and REVIEW_TEXT in posts[0]["body"]["body"]
+    warnings = [r for r in caplog.records if r.message == "mutex_release_failed"]
+    assert len(warnings) == 1
+    assert warnings[0].error_class == "RuntimeError"
 
 
 # --- publication not mutex-protected ------------------------------------------------------------

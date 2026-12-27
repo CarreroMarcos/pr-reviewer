@@ -77,6 +77,7 @@ Pure stdlib + boto3. No secrets in logs or error text (Constitution III).
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -768,6 +769,13 @@ def _default_github_transport(
         return exc.code, exc.read(), dict(exc.headers)
     except (TimeoutError, URLError, OSError) as exc:
         raise GitHubError(None, "transport_error") from exc
+    except http.client.HTTPException as exc:
+        # Pure HTTPException faults escaping urlopen/read (IncompleteRead,
+        # BadStatusLine). Ordered AFTER OSError deliberately:
+        # RemoteDisconnected subclasses both and the OSError path owns it;
+        # this arm covers the rest. Ambiguous write replies (especially
+        # POST/PATCH) must classify as retryable transport_error.
+        raise GitHubError(None, "transport_error") from exc
 
 
 def _comments_url(repo_full_name: str, pr_number: int) -> str:
@@ -1082,9 +1090,11 @@ def _make_review(
     uuid4-hex id (generated per invocation when `None`);
     `fanout_prompts` carries the five production templates (tests inject
     sentinels; production loads `prompts/*.md` from disk).
-    `table` is the state table for the mutex row: acquire after
-    establish, release after the last lease-covered LLM call; `None`
-    skips the mutex entirely (single-pass behavior).
+    `table` is the state table for the mutex row: acquired only when
+    fan-out will be attempted (MULTI_AGENT=1 and a non-docs diff), after
+    the diff fetch, and released in a `finally` after the last
+    lease-covered LLM call; docs-only and MULTI_AGENT!=1 single-pass runs
+    take no lease, and `None` skips the mutex entirely.
     `shadow_stash` is a caller-owned dict that receives the fetched
     `diff_result` under `"diff_result"` so the post-publish shadow can
     run without re-fetching; `None` skips the stash."""
@@ -1301,22 +1311,6 @@ def _make_review(
         now = clock if clock is not None else time.time
         evts.append(checkpoint(stage="established", run_id=rid))
         ma_cfg = multi_agent_config()
-        # Mutex: acquire after validate/hydrate/establish, before any
-        # Z.AI call. The row lives in the state table; a failed acquire
-        # makes this record the contender (single-pass inline or budget
-        # SKIP below). No table → no mutex.
-        lease: Any = None
-        t_acquired: float | None = None
-        contender = False
-        if table is not None:
-            t_acquired = now()
-            lease = mutex_mod.acquire(
-                table,
-                owner=envelope.delivery_guid,
-                now=t_acquired,
-                ttl_s=ma_cfg.mutex_lease_ttl_s,
-            )
-            contender = lease is None
         diff_result = _fetch_diff()
         if shadow_stash is not None:
             shadow_stash["diff_result"] = diff_result
@@ -1333,41 +1327,71 @@ def _make_review(
             )
         )
         evts.append(checkpoint(stage="diff_fetched", run_id=rid))
-        if contender:
-            content = _contender_content(
-                diff_result, head_sha, generation, ma_cfg, rid, evts, now, t_acquired
+        # Mutex: acquired only when fan-out will actually be attempted
+        # (MULTI_AGENT=1 and a non-docs diff), after validate/hydrate/
+        # establish/diff and before any Z.AI call. Docs-only and
+        # MULTI_AGENT!=1 single-pass runs take no lease and cannot block a
+        # code PR's fan-out. The row lives in the state table; a failed
+        # acquire makes this record the contender (single-pass inline or
+        # budget SKIP below). No table → no mutex.
+        attempt_fanout = ma_cfg.multi_agent == 1 and not _docs_only(diff_result)
+        lease: Any = None
+        t_acquired: float | None = None
+        contender = False
+        if attempt_fanout and table is not None:
+            t_acquired = now()
+            lease = mutex_mod.acquire(
+                table,
+                owner=envelope.delivery_guid,
+                now=t_acquired,
+                ttl_s=ma_cfg.mutex_lease_ttl_s,
             )
+            contender = lease is None
+        try:
+            if contender:
+                return _contender_content(
+                    diff_result, head_sha, generation, ma_cfg, rid, evts, now, t_acquired
+                )
+            if attempt_fanout:
+                content = _fanout_content(
+                    diff_result, head_sha, generation, ma_cfg, rid, evts, now, lease, t_acquired
+                )
+            else:
+                if ma_cfg.multi_agent == 1:
+                    # Deliberate docs-only single-pass routing — the
+                    # contender-path event (never degraded_to_single_pass:
+                    # fan-out was not attempted); reason rides the enum
+                    # extended with docs_only.
+                    # Metric-filter signal: the envelope event never reaches
+                    # logs, so a line led by the bare term is logged for the
+                    # runs_docs_only filter — the drift alarm's traffic term
+                    # excludes deliberate docs routes (prose-heavy repos must
+                    # not false-page).
+                    logger.info("docs_only fanout_skip=1")
+                    evts.append(
+                        concurrency_single_pass(reason="docs_only", elapsed_ms=0, run_id=rid)
+                    )
+                content = _single_pass_inline(diff_result, head_sha, generation)
             return content
-        if ma_cfg.multi_agent == 1 and not _docs_only(diff_result):
-            content = _fanout_content(
-                diff_result, head_sha, generation, ma_cfg, rid, evts, now, lease, t_acquired
-            )
-        else:
-            if ma_cfg.multi_agent == 1:
-                # Deliberate docs-only single-pass routing — the
-                # contender-path event (never degraded_to_single_pass:
-                # fan-out was not attempted); reason rides the enum
-                # extended with docs_only.
-                # Metric-filter signal: the envelope event never reaches
-                # logs, so a line led by the bare term is logged for the
-                # runs_docs_only filter — the drift alarm's traffic term
-                # excludes deliberate docs routes (prose-heavy repos must
-                # not false-page).
-                logger.info("docs_only fanout_skip=1")
-                evts.append(concurrency_single_pass(reason="docs_only", elapsed_ms=0, run_id=rid))
-            content = _single_pass_inline(diff_result, head_sha, generation)
-        # Release AFTER the last lease-covered LLM call, BEFORE
-        # claim/fence/publish/finalize (all run after review() returns).
-        # A lost race (False) is ignored — the owner-guard converges.
-        # An exception above skips release BY DESIGN: a failed or
-        # missing release is the crash class — expiry takeover recovers
-        # it, degradation is bounded at one TTL, and the contender path
-        # keeps publishing single-pass reviews throughout (a redelivered
-        # copy starts a fresh invocation budget, so it is viable, not
-        # SKIP-bound).
-        if lease is not None:
-            mutex_mod.release(table, lease=lease)
-        return content
+        finally:
+            # Release AFTER the last lease-covered LLM call, BEFORE
+            # claim/fence/publish/finalize (all run after review() returns),
+            # including on exceptions so a failed fan-out/LLM never leaves
+            # the row owned until TTL. A lost race (False) is ignored — the
+            # owner-guard converges. Release is best-effort: a transport/
+            # throttle fault is logged and the review still publishes; the
+            # lease expires naturally instead of discarding completed work.
+            if lease is not None:
+                try:
+                    mutex_mod.release(table, lease=lease)
+                except Exception as exc:  # noqa: BLE001 (best-effort release)
+                    logger.warning(
+                        "mutex_release_failed",
+                        extra={
+                            "status": "mutex_release_failed",
+                            "error_class": _error_class(exc),
+                        },
+                    )
 
     def _contender_content(
         diff_result: Any,
