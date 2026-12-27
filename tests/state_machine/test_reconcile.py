@@ -51,6 +51,7 @@ from common.reconcile import (
     PER_PAGE,
     CommentNotFound,
     ReconcileError,
+    _clear_dead_comment_id,
     reconcile,
 )
 
@@ -546,3 +547,100 @@ def test_pre_write_patch_failure_propagates():
     with pytest.raises(RuntimeError, match="PATCH 500"):
         _run(table, ports)
     assert ports.created == []
+
+
+def test_post_write_recheck_delete_failure_is_isolated_and_cleanup_continues(caplog):
+    """POST succeeds; the re-check lists the posted comment plus two strays.
+    The first stray's DELETE raises → warning logged, no exception escapes,
+    the posted id is returned, and the second stray's DELETE still runs."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW - 5)
+    ports = ScriptedPorts(
+        list_rounds=[[], [_comment(100), _comment(7), _comment(9)]],
+        post_id=100,
+    )
+    attempted = []
+
+    def flaky_delete(comment_id):
+        attempted.append(comment_id)
+        if comment_id == 7:
+            raise RuntimeError("DELETE 500")
+
+    ports.delete_comment = flaky_delete
+    with caplog.at_level(logging.WARNING, logger="common.reconcile"):
+        assert _run(table, ports) == 100
+    assert ports.created == [CONTENT]
+    assert attempted == [7, 9]  # cleanup continued past the failing first stray
+    assert any(r.message == "reconcile_duplicate_delete_failed" for r in caplog.records)
+
+
+class _RecordingTable:
+    """Minimal table double recording update_item calls; get_item returns a
+    fixed payload (possibly malformed) without applying anything."""
+
+    def __init__(self, item):
+        self._item = item
+        self.updates = []
+
+    def get_item(self, pk):
+        return self._item
+
+    def update_item(self, **kwargs):
+        self.updates.append(kwargs)
+        return {}
+
+
+@pytest.mark.parametrize("bad_item", [[], "not-a-dict", ["record"], None])
+def test_clear_dead_comment_id_non_dict_record_returns_false_no_update(bad_item):
+    table = _RecordingTable(bad_item)
+    assert _clear_dead_comment_id(table, PK) is False
+    assert table.updates == []
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"comment_id": 555, "generation": 2},  # missing head_sha
+        {"comment_id": 555, "head_sha": 123, "generation": 2},  # non-str head_sha
+        {"comment_id": 555, "head_sha": None, "generation": 2},  # absent-ish
+    ],
+)
+def test_clear_dead_comment_id_bad_head_sha_returns_false_no_update(item):
+    table = _RecordingTable(item)
+    assert _clear_dead_comment_id(table, PK) is False
+    assert table.updates == []
+
+
+@pytest.mark.parametrize("bad_generation", ["2", True, None])
+def test_clear_dead_comment_id_bad_generation_returns_false_no_update(bad_generation):
+    table = _RecordingTable({"comment_id": 555, "head_sha": SHA_B, "generation": bad_generation})
+    assert _clear_dead_comment_id(table, PK) is False
+    assert table.updates == []
+
+
+@pytest.mark.parametrize("bad_claim_owner", [None, 123, ["owner"]])
+def test_clear_dead_comment_id_non_str_claim_owner_returns_false_no_update(bad_claim_owner):
+    table = _RecordingTable(
+        {
+            "comment_id": 555,
+            "head_sha": SHA_B,
+            "generation": 2,
+            "claim_owner": bad_claim_owner,
+        }
+    )
+    assert _clear_dead_comment_id(table, PK) is False
+    assert table.updates == []
+
+
+@pytest.mark.parametrize("bad_comment_id", [True, 0])
+def test_clear_dead_comment_id_non_positive_or_bool_returns_true_no_update(bad_comment_id):
+    table = _RecordingTable(
+        {
+            "comment_id": bad_comment_id,
+            "head_sha": SHA_B,
+            "generation": 2,
+            "claim_owner": GUID_A,
+        }
+    )
+    assert _clear_dead_comment_id(table, PK) is True
+    assert table.updates == []
