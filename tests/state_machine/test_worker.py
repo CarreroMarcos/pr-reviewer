@@ -857,6 +857,59 @@ def test_diff_transport_error_raises_for_queue_retry():
     assert line["failure_notice_published"] == "false"
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        http.client.BadStatusLine("HTTP/1.1 ???"),
+        http.client.IncompleteRead(partial=b'{"id":', expected=20),
+    ],
+)
+def test_default_github_transport_wraps_http_exception(monkeypatch, fault):
+    """Pure `http.client.HTTPException` faults (BadStatusLine,
+    IncompleteRead) map to retryable `transport_error` so POST/PATCH
+    ambiguity goes through the boundary retry/notice path."""
+
+    def boom(request, timeout=None):
+        raise fault
+
+    monkeypatch.setattr(worker_handler, "urlopen", boom)
+    with pytest.raises(GitHubError) as exc_info:
+        worker_handler._default_github_transport(
+            "POST", "https://api.github.com/repos/o/r/issues/1/comments", {}, b"{}"
+        )
+    assert exc_info.value.status is None
+    assert exc_info.value.error_class == "transport_error"
+    assert is_retryable(exc_info.value) is True
+
+
+def test_default_github_transport_wraps_read_http_exception(monkeypatch):
+    """An HTTPException during body read (mid-response IncompleteRead)
+    is also a typed transport_error, not a bare exception."""
+
+    class _ExplodingResponse:
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            raise http.client.IncompleteRead(partial=b"", expected=10)
+
+    monkeypatch.setattr(
+        worker_handler, "urlopen", lambda request, timeout=None: _ExplodingResponse()
+    )
+    with pytest.raises(GitHubError) as exc_info:
+        worker_handler._default_github_transport(
+            "PATCH", "https://api.github.com/repos/o/r/issues/comments/1", {}, b"{}"
+        )
+    assert exc_info.value.status is None
+    assert exc_info.value.error_class == "transport_error"
+
+
 def test_diff_403_completes():
     """GitHub 403 on the diff fetch (lost access) → complete, no re-fetch."""
     h = Harness(meta=[(403, None)])
