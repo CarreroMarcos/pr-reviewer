@@ -761,21 +761,52 @@ def _default_github_transport(
     caller raises `GitHubError`); only transport failures raise here.
     Returns response headers as the third element so the worker can honor
     `Retry-After` (ARCHITECTURE.md §2.3 throttling row)."""
-    request = Request(url, data=body, headers=dict(headers), method=method)  # noqa: S310 (https)
     try:
-        with urlopen(request, timeout=GITHUB_TIMEOUT_SECONDS) as response:  # noqa: S310 (https)
-            return response.status, response.read(), dict(response.headers)
+        request = Request(url, data=body, headers=dict(headers), method=method)  # noqa: S310 (https)
+        response = urlopen(request, timeout=GITHUB_TIMEOUT_SECONDS)  # noqa: S310 (https)
     except HTTPError as exc:
-        return exc.code, exc.read(), dict(exc.headers)
+        # A non-2xx body read may itself fail (truncated reply →
+        # `IncompleteRead`): keep the status/headers so the caller's
+        # retry/Retry-After classification survives, with an empty body.
+        # If even the headers are unreadable, surface a typed retryable
+        # transport fault — never the raw exception.
+        try:
+            error_headers = dict(exc.headers) if exc.headers is not None else {}
+        except (http.client.HTTPException, OSError, TypeError, ValueError):
+            raise GitHubError(None, "transport_error") from None
+        try:
+            error_body = exc.read()
+        except (http.client.HTTPException, OSError, TypeError, ValueError):
+            error_body = b""
+        return exc.code, error_body, error_headers
     except (TimeoutError, URLError, OSError) as exc:
         raise GitHubError(None, "transport_error") from exc
     except http.client.HTTPException as exc:
-        # Pure HTTPException faults escaping urlopen/read (IncompleteRead,
-        # BadStatusLine). Ordered AFTER OSError deliberately:
-        # RemoteDisconnected subclasses both and the OSError path owns it;
-        # this arm covers the rest. Ambiguous write replies (especially
-        # POST/PATCH) must classify as retryable transport_error.
+        # Pure HTTPException faults escaping urlopen (BadStatusLine).
+        # Ordered AFTER OSError deliberately: RemoteDisconnected
+        # subclasses both and the OSError path owns it; this arm covers
+        # the rest. Ambiguous write replies (especially POST/PATCH) must
+        # classify as retryable transport_error.
         raise GitHubError(None, "transport_error") from exc
+    except ValueError:
+        # `http.client` rejects header material with CR/LF (or other
+        # invalid control characters) via `ValueError` whose message
+        # embeds the header value — here the bearer token. Fall through
+        # to raise the typed credential fault OUTSIDE the handler so no
+        # `__context__`/cause links the token-bearing ValueError (never
+        # reaches a traceback or log line).
+        pass
+    else:
+        # Response body access lives in its own arm: a malformed chunked
+        # body raises `ValueError` from chunk-size parsing (and reads can
+        # raise `OSError`/`HTTPException`) — those are transient transport
+        # faults, never credential faults.
+        try:
+            with response:
+                return response.status, response.read(), dict(response.headers)
+        except (http.client.HTTPException, OSError, TypeError, ValueError) as exc:
+            raise GitHubError(None, "transport_error") from exc
+    raise GitHubError(401, "http_401") from None
 
 
 def _comments_url(repo_full_name: str, pr_number: int) -> str:
@@ -1979,7 +2010,7 @@ def _notice_trigger(exc: BaseException) -> NoticeTrigger | None:
             return NoticeTrigger.LLM_401
         if exc.error_class == "invalid_key":
             return NoticeTrigger.INVALID_KEY
-        if exc.error_class == "invalid_response":
+        if exc.error_class in ("invalid_response", "length"):
             return NoticeTrigger.LLM_UNUSABLE
         if exc.error_class in (
             "timeout",
