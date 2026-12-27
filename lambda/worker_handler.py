@@ -763,8 +763,7 @@ def _default_github_transport(
     `Retry-After` (ARCHITECTURE.md §2.3 throttling row)."""
     try:
         request = Request(url, data=body, headers=dict(headers), method=method)  # noqa: S310 (https)
-        with urlopen(request, timeout=GITHUB_TIMEOUT_SECONDS) as response:  # noqa: S310 (https)
-            return response.status, response.read(), dict(response.headers)
+        response = urlopen(request, timeout=GITHUB_TIMEOUT_SECONDS)  # noqa: S310 (https)
     except HTTPError as exc:
         # A non-2xx body read may itself fail (truncated reply →
         # `IncompleteRead`): keep the status/headers so the caller's
@@ -777,17 +776,17 @@ def _default_github_transport(
             raise GitHubError(None, "transport_error") from None
         try:
             error_body = exc.read()
-        except (http.client.HTTPException, OSError, ValueError):
+        except (http.client.HTTPException, OSError, TypeError, ValueError):
             error_body = b""
         return exc.code, error_body, error_headers
     except (TimeoutError, URLError, OSError) as exc:
         raise GitHubError(None, "transport_error") from exc
     except http.client.HTTPException as exc:
-        # Pure HTTPException faults escaping urlopen/read (IncompleteRead,
-        # BadStatusLine). Ordered AFTER OSError deliberately:
-        # RemoteDisconnected subclasses both and the OSError path owns it;
-        # this arm covers the rest. Ambiguous write replies (especially
-        # POST/PATCH) must classify as retryable transport_error.
+        # Pure HTTPException faults escaping urlopen (BadStatusLine).
+        # Ordered AFTER OSError deliberately: RemoteDisconnected
+        # subclasses both and the OSError path owns it; this arm covers
+        # the rest. Ambiguous write replies (especially POST/PATCH) must
+        # classify as retryable transport_error.
         raise GitHubError(None, "transport_error") from exc
     except ValueError:
         # `http.client` rejects header material with CR/LF (or other
@@ -797,6 +796,16 @@ def _default_github_transport(
         # `__context__`/cause links the token-bearing ValueError (never
         # reaches a traceback or log line).
         pass
+    else:
+        # Response body access lives in its own arm: a malformed chunked
+        # body raises `ValueError` from chunk-size parsing (and reads can
+        # raise `OSError`/`HTTPException`) — those are transient transport
+        # faults, never credential faults.
+        try:
+            with response:
+                return response.status, response.read(), dict(response.headers)
+        except (http.client.HTTPException, OSError, TypeError, ValueError) as exc:
+            raise GitHubError(None, "transport_error") from exc
     raise GitHubError(401, "http_401") from None
 
 

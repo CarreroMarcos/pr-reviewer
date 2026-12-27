@@ -121,13 +121,30 @@ class _TruncatedBody:
 class _BrokenHeadersHTTPError(HTTPError):
     """HTTPError whose response headers cannot be read either."""
 
+    def __init__(self, *args, error, **kwargs):
+        self._error = error
+        super().__init__(*args, **kwargs)
+
     @property
     def headers(self):
-        raise http.client.HTTPException("headers unreadable")
+        raise self._error
 
     @headers.setter
     def headers(self, value):
         self._headers = value
+
+
+class _FailingBody:
+    """Error-body fp whose read raises the configured exception."""
+
+    def __init__(self, error):
+        self._error = error
+
+    def read(self):
+        raise self._error
+
+    def close(self):
+        pass
 
 
 class _FakeSSM:
@@ -211,6 +228,8 @@ class _FakeLLMConnection:
 class _FakeGitHub:
     def __init__(self):
         self.calls = []
+        self.comments = {}
+        self._next_id = POST_ID
 
     def __call__(self, method, url, headers, body):
         call = {"method": method, "url": url}
@@ -219,11 +238,21 @@ class _FakeGitHub:
         except ValueError:
             call["body"] = None
         self.calls.append(call)
-        if method == "POST":
-            return 201, json.dumps({"id": POST_ID}).encode()
         if method == "GET":
-            return 200, b"[]"
+            listing = [{"id": cid, "body": text} for cid, text in self.comments.items()]
+            return 200, json.dumps(listing).encode()
+        if method == "POST":
+            comment_id = self._next_id
+            self._next_id += 1
+            self.comments[comment_id] = call["body"]["body"]
+            return 201, json.dumps({"id": comment_id}).encode()
+        if method == "PATCH":
+            comment_id = int(url.rsplit("/", 1)[-1])
+            self.comments[comment_id] = call["body"]["body"]
+            return 200, json.dumps({"id": comment_id}).encode()
         if method == "DELETE":
+            comment_id = int(url.rsplit("/", 1)[-1])
+            self.comments.pop(comment_id, None)
             return 204, b""
         return 200, json.dumps({"id": int(url.rsplit("/", 1)[-1])}).encode()
 
@@ -342,13 +371,127 @@ def test_httperror_unreadable_headers_raises_typed_transport_error(monkeypatch):
 
     def open_broken(request, timeout=None):
         raise _BrokenHeadersHTTPError(
-            request.full_url, 502, "Bad Gateway", {"Retry-After": "7"}, _TruncatedBody()
+            request.full_url,
+            502,
+            "Bad Gateway",
+            {"Retry-After": "7"},
+            _TruncatedBody(),
+            error=http.client.HTTPException("headers unreadable"),
         )
 
     monkeypatch.setattr(worker_handler, "urlopen", open_broken)
     with pytest.raises(GitHubError) as exc_info:
         _default_github_transport(
             "POST", "https://api.github.com/repos/o/r/issues/1/comments", {}, b"{}"
+        )
+    exc = exc_info.value
+    assert exc.status is None
+    assert exc.error_class == "transport_error"
+    assert is_retryable(exc) is True
+    assert _notice_trigger(exc) is NoticeTrigger.TRANSIENT
+
+
+def test_httperror_none_headers_keeps_status_classification(monkeypatch):
+    """Absent response headers (`headers is None`) fall back to `{}` while
+    preserving the status — a 401 stays non-retryable `http_401`."""
+
+    def open_401(request, timeout=None):
+        raise HTTPError(request.full_url, 401, "Unauthorized", None, io.BytesIO(b""))
+
+    monkeypatch.setattr(worker_handler, "urlopen", open_401)
+    result = _default_github_transport(
+        "POST",
+        "https://api.github.com/repos/o/r/issues/1/comments",
+        {"Authorization": "Bearer tok"},
+        b"{}",
+    )
+    assert result == (401, b"", {})
+    with pytest.raises(GitHubError) as exc_info:
+        worker_handler._github_write(
+            lambda *args: result,
+            "POST",
+            "https://api.github.com/repos/o/r/issues/1/comments",
+            "tok",
+            "body",
+        )
+    assert exc_info.value.status == 401
+    assert exc_info.value.error_class == "http_401"
+    assert is_retryable(exc_info.value) is False
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError("socket"), TypeError("bad headers"), ValueError("bad header parse")],
+)
+def test_httperror_unreadable_headers_arm_covers_each_exception(monkeypatch, error):
+    """Each exception class in the headers tuple maps to typed retryable
+    `transport_error`."""
+
+    def open_broken(request, timeout=None):
+        raise _BrokenHeadersHTTPError(
+            request.full_url, 502, "Bad Gateway", {}, _TruncatedBody(), error=error
+        )
+
+    monkeypatch.setattr(worker_handler, "urlopen", open_broken)
+    with pytest.raises(GitHubError) as exc_info:
+        _default_github_transport(
+            "POST", "https://api.github.com/repos/o/r/issues/1/comments", {}, b"{}"
+        )
+    assert exc_info.value.status is None
+    assert exc_info.value.error_class == "transport_error"
+    assert is_retryable(exc_info.value) is True
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("socket"),
+        TypeError("bad fp"),
+        ValueError("bad chunk size"),
+        http.client.BadStatusLine("garbled"),
+    ],
+)
+def test_httperror_unreadable_body_arm_covers_each_exception(monkeypatch, error):
+    """Each exception class in the body-read tuple keeps the status and
+    returns an empty body."""
+
+    def open_truncated(request, timeout=None):
+        raise HTTPError(
+            request.full_url, 502, "Bad Gateway", {"Retry-After": "7"}, _FailingBody(error)
+        )
+
+    monkeypatch.setattr(worker_handler, "urlopen", open_truncated)
+    status, body, headers = _default_github_transport(
+        "POST", "https://api.github.com/repos/o/r/issues/1/comments", {}, b"{}"
+    )
+    assert status == 502
+    assert body == b""
+    assert headers == {"Retry-After": "7"}
+
+
+def test_response_body_valueerror_is_retryable_transport_error(monkeypatch):
+    """A malformed chunk-size ValueError during 2xx body read is a
+    transient transport fault, not a misclassified credential fault."""
+
+    class _BadChunkResponse:
+        status = 200
+        headers = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            raise ValueError("bad chunk size")
+
+    monkeypatch.setattr(
+        worker_handler, "urlopen", lambda request, timeout=None: _BadChunkResponse()
+    )
+    with pytest.raises(GitHubError) as exc_info:
+        _default_github_transport(
+            "GET", "https://api.github.com/repos/o/r/issues/42/comments", {}, None
         )
     exc = exc_info.value
     assert exc.status is None
@@ -509,23 +652,16 @@ def test_length_notice_phase_policy_retrying_intermediate_final():
     assert should_publish_notice(trigger, receive_count=3, max_receive_count=3) is True
 
 
-@pytest.mark.parametrize(
-    ("receive_count", "expected_fragment"),
-    [
-        ("1", "retried automatically"),
-        ("3", "3 attempts"),
-    ],
-)
-def test_length_failure_publishes_notice_at_worker_boundary(receive_count, expected_fragment):
+def test_length_failure_publishes_retrying_notice_on_first_delivery():
     """End-to-end: `finish_reason: "length"` raises retryable LlmError
-    'length', logs `retry_queued`, and publishes the canonical notice
-    (RETRYING on first delivery, FINAL at the last attempt)."""
+    'length', logs `retry_queued`, and publishes the RETRYING notice on
+    the first delivery."""
     h = _Harness(
         meta=[(200, SHA_B)],
         llm_script=[("response", 200, _completion(finish_reason="length"))],
     )
     with pytest.raises(LlmError) as exc_info:
-        h.run(_envelope(), receive_count=receive_count)
+        h.run(_envelope(), receive_count="1")
     assert exc_info.value.error_class == "length"
     (line,) = h.log_lines()
     assert line["status"] == "retry_queued"
@@ -533,4 +669,36 @@ def test_length_failure_publishes_notice_at_worker_boundary(receive_count, expec
     assert line["failure_notice_published"] == "true"
     posts = [call for call in h.github.calls if call["method"] == "POST"]
     assert len(posts) == 1
-    assert expected_fragment in posts[0]["body"]["body"]
+    assert "retried automatically" in posts[0]["body"]["body"]
+    assert len(h.github.comments) == 1
+
+
+def test_length_failure_replaces_notice_in_place_at_final_attempt():
+    """Second delivery at `maxReceiveCount` adopts and PATCHes the same
+    notice comment id — never a second POST — and switches it to FINAL."""
+    h = _Harness(
+        meta=[(200, SHA_B)],
+        llm_script=[
+            ("response", 200, _completion(finish_reason="length")),
+            ("response", 200, _completion(finish_reason="length")),
+        ],
+    )
+    with pytest.raises(LlmError):
+        h.run(_envelope(), receive_count="1")
+    (notice_id,) = h.github.comments
+    assert "retried automatically" in h.github.comments[notice_id]
+
+    with pytest.raises(LlmError) as exc_info:
+        h.run(_envelope(), receive_count="3")
+    assert exc_info.value.error_class == "length"
+    lines = h.log_lines()
+    assert lines[-1]["status"] == "retry_queued"
+    assert lines[-1]["failure_notice_published"] == "true"
+    posts = [call for call in h.github.calls if call["method"] == "POST"]
+    patches = [call for call in h.github.calls if call["method"] == "PATCH"]
+    assert len(posts) == 1
+    assert len(patches) == 1
+    assert patches[0]["url"].endswith(f"/issues/comments/{notice_id}")
+    assert "3 attempts" in patches[0]["body"]["body"]
+    assert "retried automatically" not in patches[0]["body"]["body"]
+    assert h.github.comments == {notice_id: patches[0]["body"]["body"]}
