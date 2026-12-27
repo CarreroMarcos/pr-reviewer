@@ -522,6 +522,25 @@ def test_stage_failure_reason_propagates_unchanged(multi_agent, stubbed_fanout):
     ]
 
 
+def test_all_specialists_failed_closure_emits_exactly_one_degraded_event(
+    multi_agent, stubbed_fanout
+):
+    """Positive ownership pin: the wave stage emits no terminal degrade
+    event; the review closure emits exactly one `degraded_to_single_pass`
+    carrying the original (reason, stage)."""
+    stubbed_fanout(FanoutDegraded("all_specialists_failed", "wave"))
+    events = []
+    closure = make_closure(events)
+    content = closure(SHA_B, 0)
+    assert REVIEW_TEXT in content
+    degraded = events_of_type(events, "degraded_to_single_pass")
+    assert len(degraded) == 1
+    assert (degraded[0]["reason"], degraded[0]["failed_stage"]) == (
+        "all_specialists_failed",
+        "wave",
+    )
+
+
 def test_unknown_failed_stage_reraises_loud(multi_agent, stubbed_fanout):
     """An unknown failed_stage is never mislabeled into an event —
     it re-raises with no fallback attempted."""
