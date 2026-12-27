@@ -102,7 +102,13 @@ from common.assemble import (
     render_diff_text,
     render_review_payload,
 )
-from common.config import ConfigError, ConfigProvider, multi_agent_config, replay_base_url
+from common.config import (
+    ConfigError,
+    ConfigProvider,
+    _printable_ascii,
+    multi_agent_config,
+    replay_base_url,
+)
 from common.diff import DiffError, fetch_diff, fetch_pr_head_sha, fetch_pr_meta, post_image_lengths
 from common.envelope import Envelope, EnvelopeError, validate_envelope
 from common.events import (
@@ -754,6 +760,22 @@ def _parse_retry_after(headers: dict[str, str]) -> int | None:
     return seconds
 
 
+def _validate_github_auth_header(headers: dict[str, str]) -> None:
+    """Reject unusable `Authorization` header values before transport.
+
+    Runs outside any exception handler so the raised credential fault has
+    no token-bearing cause/context. Only printable ASCII (0x20..0x7e) is
+    encodable by `http.client`; CR/LF/control/non-ASCII chars are rejected
+    as a deterministic non-retryable auth fault instead of surfacing from
+    `Request`/`urlopen` as an unrelated ValueError.
+    """
+    for name, value in headers.items():
+        if str(name).lower() == "authorization" and (
+            not isinstance(value, str) or not _printable_ascii(value)
+        ):
+            raise GitHubError(401, "http_401") from None
+
+
 def _default_github_transport(
     method: str, url: str, headers: dict[str, str], body: bytes
 ) -> tuple[int, bytes, dict[str, str]]:
@@ -761,6 +783,7 @@ def _default_github_transport(
     caller raises `GitHubError`); only transport failures raise here.
     Returns response headers as the third element so the worker can honor
     `Retry-After` (ARCHITECTURE.md §2.3 throttling row)."""
+    _validate_github_auth_header(headers)
     try:
         request = Request(url, data=body, headers=dict(headers), method=method)  # noqa: S310 (https)
         response = urlopen(request, timeout=GITHUB_TIMEOUT_SECONDS)  # noqa: S310 (https)
@@ -789,13 +812,11 @@ def _default_github_transport(
         # classify as retryable transport_error.
         raise GitHubError(None, "transport_error") from exc
     except ValueError:
-        # `http.client` rejects header material with CR/LF (or other
-        # invalid control characters) via `ValueError` whose message
-        # embeds the header value — here the bearer token. Fall through
-        # to raise the typed credential fault OUTSIDE the handler so no
-        # `__context__`/cause links the token-bearing ValueError (never
-        # reaches a traceback or log line).
-        pass
+        # Any other `ValueError` from `Request`/`urlopen` (non-ASCII URL
+        # path, invalid redirect target, header/transport parse fault) is
+        # an unrelated transient fault — never a credential fault. Map to
+        # retryable `transport_error` without chaining the raw exception.
+        raise GitHubError(None, "transport_error") from None
     else:
         # Response body access lives in its own arm: a malformed chunked
         # body raises `ValueError` from chunk-size parsing (and reads can
@@ -806,7 +827,6 @@ def _default_github_transport(
                 return response.status, response.read(), dict(response.headers)
         except (http.client.HTTPException, OSError, TypeError, ValueError) as exc:
             raise GitHubError(None, "transport_error") from exc
-    raise GitHubError(401, "http_401") from None
 
 
 def _comments_url(repo_full_name: str, pr_number: int) -> str:
