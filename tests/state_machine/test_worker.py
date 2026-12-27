@@ -54,6 +54,7 @@ and nothing raised; a test asserting "raises" also asserts the
 import hashlib
 import http.client
 import json
+from types import SimpleNamespace
 
 import pytest
 from dynamodb_stub import InMemoryTable
@@ -62,6 +63,8 @@ import worker_handler
 from common.assemble import AssembleError
 from common.config import ConfigError, ConfigProvider
 from common.diff import DiffError, HttpResponse
+from common.events import agent_completed, review_synthesized, verification_done
+from common.fanout import FanoutDegraded
 from common.llm import LlmError
 from common.logs import FIXED_FIELDS
 from common.validate import PROMPT_VERSION
@@ -285,7 +288,7 @@ class Harness:
     def _factory(self, host, port, *, timeout):
         return FakeLLMConnection(self.llm_script, self.llm_conns)
 
-    def run(self, payload, **overrides):
+    def run(self, payload, *, context=None, **overrides):
         kwargs = {
             "_table": self.table,
             "_config_provider": self.provider,
@@ -297,10 +300,101 @@ class Harness:
             "_system_prompt": "SYSTEM-PROMPT",
         }
         kwargs.update(overrides)
-        return handler(sqs_event(payload), None, **kwargs)
+        return handler(sqs_event(payload), context, **kwargs)
 
     def log_lines(self):
         return [json.loads(line) for line in self.sink]
+
+
+class ScriptedFanout:
+    """`run_fanout` double (production-faithful required kwargs) that
+    appends scripted stage events carrying real token fields, then either
+    returns a body or raises the configured behavior."""
+
+    def __init__(self, *, body=REVIEW_BODY, behavior=None, events_factory=None):
+        self.body = body
+        self.behavior = behavior
+        self.events_factory = events_factory
+        self.calls = 0
+
+    def __call__(
+        self,
+        diff_result,
+        residuals,
+        cfg,
+        context,
+        *,
+        run_id,
+        api_key,
+        model,
+        endpoint,
+        events,
+        specialist_templates,
+        verifier_template,
+        synth_template,
+        file_lengths=None,
+        review_fn=None,
+        allowed_hosts=None,
+    ):
+        self.calls += 1
+        if self.events_factory is not None:
+            events.extend(self.events_factory(run_id))
+        if self.behavior is not None:
+            raise self.behavior
+        return self.body
+
+
+def _fanout_stage_events(run_id):
+    """Full multi-agent chain: two specialists + verifier + synthesizer,
+    summing to 890 tokens (wave 300, verifier 240, synthesizer 350)."""
+    return [
+        agent_completed(
+            specialty="correctness",
+            findings_n=1,
+            latency_ms=10,
+            tokens_in=100,
+            tokens_out=20,
+            findings=[],
+            run_id=run_id,
+        ),
+        agent_completed(
+            specialty="security",
+            findings_n=0,
+            latency_ms=11,
+            tokens_in=150,
+            tokens_out=30,
+            findings=[],
+            run_id=run_id,
+        ),
+        verification_done(
+            survived_n=1,
+            killed_n=0,
+            escalated_n=0,
+            wave_survivors=2,
+            latency_ms=12,
+            tokens_in=200,
+            tokens_out=40,
+            verified=[],
+            killed=[],
+            escalated=[],
+            run_id=run_id,
+        ),
+        review_synthesized(
+            findings_merged_n=1,
+            dropped_as_duplicate_n=0,
+            latency_ms=13,
+            tokens_in=300,
+            tokens_out=50,
+            findings=[],
+            run_id=run_id,
+        ),
+    ]
+
+
+def _partial_wave_events(run_id):
+    """Partial fan-out spend before a degrade: two specialist completions
+    (300 tokens) with no verifier/synthesizer events."""
+    return _fanout_stage_events(run_id)[:2]
 
 
 def _seed(table, *, head, seen=None, gen=0, owner=GUID_1, until=NOW + 100, comment=None):
@@ -343,6 +437,71 @@ def test_first_delivery_posts_and_finalizes():
     assert line["generation"] == 0
     assert line["token_usage"] == 15
     assert line["stale_discarded"] is False  # nothing stale discarded on this path
+
+
+# --- token_usage rollup: multi-agent stages must reach the emitted log ---
+
+
+def test_pure_single_pass_reports_its_tokens(monkeypatch):
+    monkeypatch.delenv("MULTI_AGENT", raising=False)
+    h = Harness(meta=[(200, SHA_B)])
+    result = h.run(envelope(sha=SHA_B))
+    assert result == {"ok": True, "results": ["published"]}
+    (line,) = h.log_lines()
+    assert line["pipeline"] == "single_pass"
+    assert line["token_usage"] == 15
+
+
+def test_multi_agent_publish_reports_fanout_stage_tokens(monkeypatch):
+    monkeypatch.setenv("MULTI_AGENT", "1")
+    stub = ScriptedFanout(events_factory=_fanout_stage_events)
+    monkeypatch.setattr(worker_handler, "run_fanout", stub)
+    h = Harness(meta=[(200, SHA_B)])
+    result = h.run(envelope(sha=SHA_B))
+    assert result == {"ok": True, "results": ["published"]}
+    assert stub.calls == 1
+    (line,) = h.log_lines()
+    assert line["status"] == "published"
+    assert line["pipeline"] == "multi_agent"
+    # specialist 120 + 180 + verifier 240 + synthesizer 350
+    assert line["token_usage"] == 890
+
+
+def test_degraded_fallback_sums_fanout_and_single_pass_tokens(monkeypatch):
+    monkeypatch.setenv("MULTI_AGENT", "1")
+    stub = ScriptedFanout(
+        behavior=FanoutDegraded("insufficient_budget", "verifier"),
+        events_factory=_partial_wave_events,
+    )
+    monkeypatch.setattr(worker_handler, "run_fanout", stub)
+    h = Harness(meta=[(200, SHA_B)])
+    context = SimpleNamespace(get_remaining_time_in_millis=lambda: 900_000)
+    result = h.run(envelope(sha=SHA_B), context=context)
+    assert result == {"ok": True, "results": ["published"]}
+    assert stub.calls == 1
+    (line,) = h.log_lines()
+    assert line["status"] == "published"
+    assert line["pipeline"] == "multi_agent"
+    # partial fan-out 120 + 180 plus single-pass fallback 15 — not overwritten
+    assert line["token_usage"] == 315
+
+
+def test_retry_queued_after_partial_fanout_reports_spent_tokens(monkeypatch):
+    """Terminal budget raise after partial fan-out spend: the boundary
+    emits `retry_queued` before re-raising, carrying the spent tokens."""
+    monkeypatch.setenv("MULTI_AGENT", "1")
+    stub = ScriptedFanout(
+        behavior=FanoutDegraded("insufficient_budget", "verifier"),
+        events_factory=_partial_wave_events,
+    )
+    monkeypatch.setattr(worker_handler, "run_fanout", stub)
+    h = Harness(meta=[(200, SHA_B)])
+    with pytest.raises(FanoutDegraded):
+        h.run(envelope(sha=SHA_B))  # no remaining-time source → terminal raise
+    (line,) = h.log_lines()
+    assert line["status"] == "retry_queued"
+    assert line["error_class"] == "fanout_insufficient_budget_verifier"
+    assert line["token_usage"] == 300
 
 
 def test_new_revision_posts_pending_reconcile():

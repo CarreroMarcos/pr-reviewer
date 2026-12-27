@@ -1459,7 +1459,9 @@ def _make_review(
             prior_comment=prior_comment,
         )
         result = _call_llm(payload, read_timeout_s=read_timeout_s)
-        usage["tokens"] = result.total_tokens
+        # Accumulate: a degraded fallback already rolled its fan-out
+        # stages' partial spend into `usage`, and both are real cost.
+        usage["tokens"] = usage.get("tokens", 0) + result.total_tokens
         comment = build_comment(
             repo_full_name=repo,
             pr_number=pr_number,
@@ -1508,35 +1510,48 @@ def _make_review(
             if remaining_time_ms is not None
             else None
         )
+        # Pre-call event baseline: the rollup below counts only stage
+        # events appended by THIS fan-out attempt, never prior-review
+        # events (one review per record, but the caller's list is shared).
+        fanout_event_base = len(evts)
         try:
-            fanout_body = run_fanout(
-                diff_result,
-                _load_residuals_for(repo, pr_number),
-                ma_cfg,
-                context,
-                run_id=rid,
-                api_key=cfg_snapshot.glm_api_key,
-                model=cfg_snapshot.glm_model,
-                endpoint=cfg_snapshot.glm_endpoint,
-                events=evts,
-                specialist_templates={
-                    specialty: prompts[specialty] for specialty in _FANOUT_SPECIALTIES
-                },
-                verifier_template=prompts["verifier"],
-                synth_template=prompts["synthesizer"],
-                # Post-image lengths are hunk-derived from the diff
-                # envelope (`post_image_lengths`): the bound is the last
-                # post-image line visible in the reviewed diff, not the
-                # full file length — findings beyond it are unanchored
-                # by construction and clamping+flagging them is the
-                # designed honesty (coordinates_clamped_n surfaces on
-                # agent_completed). Files with no computable span are
-                # omitted — the clamp passes absent files through
-                # untouched by design, so omission is safe. The mapping
-                # itself is always real — never None.
-                file_lengths=post_image_lengths(diff_result),
-                allowed_hosts=allowed_hosts,
-            )
+            try:
+                fanout_body = run_fanout(
+                    diff_result,
+                    _load_residuals_for(repo, pr_number),
+                    ma_cfg,
+                    context,
+                    run_id=rid,
+                    api_key=cfg_snapshot.glm_api_key,
+                    model=cfg_snapshot.glm_model,
+                    endpoint=cfg_snapshot.glm_endpoint,
+                    events=evts,
+                    specialist_templates={
+                        specialty: prompts[specialty] for specialty in _FANOUT_SPECIALTIES
+                    },
+                    verifier_template=prompts["verifier"],
+                    synth_template=prompts["synthesizer"],
+                    # Post-image lengths are hunk-derived from the diff
+                    # envelope (`post_image_lengths`): the bound is the last
+                    # post-image line visible in the reviewed diff, not the
+                    # full file length — findings beyond it are unanchored
+                    # by construction and clamping+flagging them is the
+                    # designed honesty (coordinates_clamped_n surfaces on
+                    # agent_completed). Files with no computable span are
+                    # omitted — the clamp passes absent files through
+                    # untouched by design, so omission is safe. The mapping
+                    # itself is always real — never None.
+                    file_lengths=post_image_lengths(diff_result),
+                    allowed_hosts=allowed_hosts,
+                )
+            finally:
+                # Roll this fan-out's spent stage tokens into the record's
+                # `token_usage` exactly once across EVERY outcome: success,
+                # degrade-with-fallback (the single-pass call accumulates
+                # on top), terminal budget raise, unknown failed_stage
+                # re-raise, or any other fault (partial spend is real).
+                rollup = archive_mod.token_rollup(evts[fanout_event_base:])
+                usage["tokens"] = usage.get("tokens", 0) + rollup["token_usage"]
         except FanoutDegraded as exc:
             if exc.failed_stage not in _FANOUT_KNOWN_STAGES:
                 raise
