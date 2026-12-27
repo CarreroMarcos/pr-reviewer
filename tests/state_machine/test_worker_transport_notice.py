@@ -638,6 +638,32 @@ def test_invalid_authorization_header_maps_to_typed_credential_fault_without_sec
     assert exc.__context__ is None
 
 
+@pytest.mark.parametrize("header_value", [b"Bearer tokens", None, 123])
+def test_non_string_authorization_header_maps_to_typed_credential_fault(monkeypatch, header_value):
+    """A non-string Authorization value is rejected as the same typed
+    non-retryable `http_401` instead of a raw TypeError/AttributeError."""
+
+    def fail_transport(*args, **kwargs):
+        raise AssertionError("transport must not run for an invalid credential header")
+
+    monkeypatch.setattr(worker_handler, "Request", fail_transport)
+    monkeypatch.setattr(worker_handler, "urlopen", fail_transport)
+    with pytest.raises(GitHubError) as exc_info:
+        _default_github_transport(
+            "POST",
+            "https://api.github.com/repos/o/r/issues/1/comments",
+            {"Authorization": header_value},
+            b"{}",
+        )
+    exc = exc_info.value
+    assert type(exc) is GitHubError
+    assert exc.status == 401
+    assert exc.error_class == "http_401"
+    assert is_retryable(exc) is False
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+
+
 def test_unrelated_valueerror_from_request_construction_maps_to_transport_error(monkeypatch):
     """A non-credential ValueError from `Request` construction is a
     retryable `transport_error`, never a credential fault."""
