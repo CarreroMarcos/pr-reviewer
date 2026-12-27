@@ -469,26 +469,73 @@ def test_httperror_unreadable_body_arm_covers_each_exception(monkeypatch, error)
     assert headers == {"Retry-After": "7"}
 
 
-def test_response_body_valueerror_is_retryable_transport_error(monkeypatch):
-    """A malformed chunk-size ValueError during 2xx body read is a
-    transient transport fault, not a misclassified credential fault."""
+class _FaultySuccessResponse:
+    """Fake 2xx urlopen response whose read or headers access can fail."""
 
-    class _BadChunkResponse:
-        status = 200
-        headers = {}
+    status = 200
 
-        def __enter__(self):
-            return self
+    def __init__(self, *, read_error=None, headers_error=None):
+        self._read_error = read_error
+        self._headers_error = headers_error
+        self._headers = {}
 
-        def __exit__(self, *exc):
-            return False
+    @property
+    def headers(self):
+        if self._headers_error is not None:
+            raise self._headers_error
+        return self._headers
 
-        def read(self):
-            raise ValueError("bad chunk size")
+    def __enter__(self):
+        return self
 
-    monkeypatch.setattr(
-        worker_handler, "urlopen", lambda request, timeout=None: _BadChunkResponse()
-    )
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        if self._read_error is not None:
+            raise self._read_error
+        return b"{}"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("bad chunk size"),
+        OSError("connection reset mid-body"),
+        http.client.IncompleteRead(partial=b"x", expected=10),
+        TypeError("bad read target"),
+    ],
+)
+def test_response_read_fault_is_retryable_transport_error(monkeypatch, error):
+    """Any success-path body-read fault (malformed chunk size ValueError,
+    mid-body OSError/IncompleteRead, TypeError) is a transient
+    `transport_error`, never a misclassified credential fault."""
+    response = _FaultySuccessResponse(read_error=error)
+    monkeypatch.setattr(worker_handler, "urlopen", lambda request, timeout=None: response)
+    with pytest.raises(GitHubError) as exc_info:
+        _default_github_transport(
+            "GET", "https://api.github.com/repos/o/r/issues/42/comments", {}, None
+        )
+    exc = exc_info.value
+    assert exc.status is None
+    assert exc.error_class == "transport_error"
+    assert is_retryable(exc) is True
+    assert _notice_trigger(exc) is NoticeTrigger.TRANSIENT
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TypeError("bad headers"),
+        ValueError("bad header parse"),
+        OSError("header read failure"),
+    ],
+)
+def test_response_headers_fault_is_retryable_transport_error(monkeypatch, error):
+    """A success-path response header-conversion fault is retryable
+    `transport_error`, never a credential fault."""
+    response = _FaultySuccessResponse(headers_error=error)
+    monkeypatch.setattr(worker_handler, "urlopen", lambda request, timeout=None: response)
     with pytest.raises(GitHubError) as exc_info:
         _default_github_transport(
             "GET", "https://api.github.com/repos/o/r/issues/42/comments", {}, None
