@@ -154,6 +154,8 @@ Python 3.12 / `worker_handler.handler`; 900 s timeout, 1769 MB (≈ 1 vCPU; DECI
 
 **HTTP timeouts:** GitHub single 10 s socket; LLM connect 2 s / read 240 s default (`SOCKET_READ_TIMEOUT_S`, env-tunable); the 900 s Lambda timeout is a backstop.
 
+**In-request LLM timeout retry:** at most one immediate re-invoke on `LlmError("timeout")` when remaining Lambda time is at least the resolved read timeout plus 90 s headroom; otherwise the timeout raises and the queue owns retry. All other transient faults raise directly for queue redelivery.
+
 ### 2.4 DynamoDB State Store
 
 Table `pr-reviewer-state`, partition key `pk`, PROVISIONED 12/12 + GSI `pr-runs-index` 3/3 (15/15 total = 60% of the Always Free 25 RCU/25 WCU envelope, staying below the 85% / 21.25-unit monthly Free Tier alert email threshold with 10/10 account headroom). Item types: `delivery:{guid}` (TTL 7 days); `review:{repo_full_name}#{pr_number}` (§4.1); `mutex:pr-reviewer-worker` (§6.2). Capacity: ≈ 6–8 WCU + 1.5–2 RCU per new-revision review (items < 1 KB); 300-s burst bucket = 3,600 WCU / 7,200 reads; throttling resolves via the retry path (failure mode 14).
