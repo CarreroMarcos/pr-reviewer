@@ -232,9 +232,13 @@ def _default_transport(url: str, headers: Mapping[str, str]) -> HttpResponse:
       `BadStatusLine`, `LineTooLong` raised by `urlopen`/`read`) →
       RETRYABLE `DiffError("request", "transport_error")` with `status`
       None, so the worker raises for the queue.
+    * Header-validation `ValueError` (e.g. control chars in an injected or
+      corrupt token) → `transport_error`, raised outside the `except` block
+      so no token-bearing cause/context is chained into tracebacks or logs.
     """
-    request = Request(url, headers=dict(headers))  # noqa: S310 (https allow-listed base)
+    failed_validation = False
     try:
+        request = Request(url, headers=dict(headers))  # noqa: S310 (https allow-listed base)
         with urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310 (https only)
             return HttpResponse(
                 status=response.status,
@@ -245,6 +249,12 @@ def _default_transport(url: str, headers: Mapping[str, str]) -> HttpResponse:
         raise DiffError("request", "http_error", status=exc.code) from exc
     except (TimeoutError, URLError, OSError, http.client.HTTPException) as exc:
         raise DiffError("request", "transport_error") from exc
+    except ValueError:
+        # Raise outside the except block so `__context__` (which would
+        # reference the token-bearing ValueError) is not attached.
+        failed_validation = True
+    if failed_validation:
+        raise DiffError("request", "transport_error")
 
 
 def _check_head_sha(payload: Any) -> str:

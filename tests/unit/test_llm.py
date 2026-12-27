@@ -488,6 +488,26 @@ def test_endpoint_without_host_is_bad_endpoint_today():
 @pytest.mark.parametrize(
     "endpoint",
     [
+        "https://api.z.ai/api/coding/paas/v4\u200b",
+        "https://llm.example.test/v1/chat/completions\u200b",
+        "https://llm.example.test/v1/\x01chat",
+        "https://llm.example.test/v1/chat\u00e9",
+    ],
+)
+def test_non_ascii_endpoint_is_bad_endpoint_not_invalid_key(endpoint):
+    """Non-ASCII/control endpoint characters are a permanent endpoint fault
+    (`bad_endpoint`), never misclassified as `invalid_key`, and no
+    connection is attempted."""
+    seen = []
+    with pytest.raises(LlmError) as exc_info:
+        invoke(endpoint=endpoint, _connection_factory=make_factory(seen=seen))
+    assert exc_info.value.error_class == "bad_endpoint"
+    assert seen == []
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
         "https://llm.example.test:not-a-port/v1/chat/completions",
         "https://llm.example.test:99999/v1/chat/completions",
         "https://llm.example.test/v1/chat/completions ",

@@ -211,6 +211,53 @@ def test_endpoint_rejects_whitespace(endpoint):
     )
 
 
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://llm.example.com/v1\u200b",
+        "https://llm.example.com/v1\x01",
+        "https://llm.example.com/v1\u00e9",
+    ],
+)
+def test_endpoint_rejects_non_ascii_and_control_chars(endpoint):
+    """Non-ASCII/control endpoint characters fail at hydration as
+    `bad_chars` instead of surfacing as a call-time ValueError."""
+    _rejected(
+        _provider(FakeSSM(_values(endpoint=endpoint)), FakeClock()),
+        "glm_endpoint",
+        "bad_chars",
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "field"),
+    [
+        (GITHUB_TOKEN, "github_token"),
+        (GLM_API_KEY, "glm_api_key"),
+    ],
+)
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "ghp_clean\nX",
+        "ghp_clean\rX",
+        "ghp_clean\r\nX",
+        "ghp_\x01clean",
+        "ghp_clean\u200bX",
+        "ghp_clean\u00e9X",
+    ],
+)
+def test_secret_rejects_control_and_non_ascii_chars(name, field, bad_value):
+    """Header-invalid token/key chars are rejected with a typed ConfigError
+    at hydration; the secret value never appears in the error text."""
+    values = _values()
+    values[name] = bad_value
+    with pytest.raises(ConfigError) as excinfo:
+        _provider(FakeSSM(values), FakeClock()).get()
+    assert (excinfo.value.field, excinfo.value.reason) == (field, "bad_chars")
+    assert bad_value not in str(excinfo.value)
+
+
 # --- typed rejections ----------------------------------------------------
 
 

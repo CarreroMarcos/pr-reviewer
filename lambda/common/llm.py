@@ -149,6 +149,12 @@ def _split_endpoint(endpoint: Any) -> tuple[str, int, str]:
     # later as an http.client.InvalidURL misclassified as transient.
     if any(ch.isspace() for ch in endpoint):
         raise LlmError("bad_endpoint")
+    # Non-ASCII/control characters cannot be encoded by http.client's
+    # request-line construction (UnicodeEncodeError is a ValueError and
+    # would be misclassified as `invalid_key` at request time); reject the
+    # endpoint as `bad_endpoint` before any connection work.
+    if any(not (" " <= ch <= "~") for ch in endpoint):
+        raise LlmError("bad_endpoint")
     try:
         parts = urlsplit(endpoint)
         if parts.scheme.lower() != "https":
