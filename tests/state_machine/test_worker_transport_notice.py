@@ -601,6 +601,8 @@ def test_truncated_httperror_worker_boundary_is_retry_queued(monkeypatch):
         "ghp_clean-secret-token\nX",
         "ghp_clean-secret-token\rX",
         "ghp_clean-secret-token\x00X",
+        "ghp_token\x1fX",
+        "ghp_token\x7fX",
         "ghp_cléan-secret-token",
     ],
 )
@@ -664,6 +666,31 @@ def test_non_string_authorization_header_maps_to_typed_credential_fault(monkeypa
     assert is_retryable(exc) is False
     assert exc.__cause__ is None
     assert exc.__context__ is None
+
+
+def test_printable_ascii_boundary_authorization_header_reaches_transport(monkeypatch):
+    """The printable-ASCII boundary bytes 0x20 (space) and 0x7e ('~') are
+    accepted and reach transport instead of raising the credential fault."""
+    token = "ghp_token ~"  # noqa: S105 (boundary fixture with space and '~')
+    seen = {}
+
+    def fake_request(url, data=None, headers=None, method=None):
+        seen["headers"] = dict(headers)
+        return object()
+
+    response = _UrlopenResponse(200, b"{}")
+    monkeypatch.setattr(worker_handler, "Request", fake_request)
+    monkeypatch.setattr(worker_handler, "urlopen", lambda request, timeout=None: response)
+    status, body, headers = _default_github_transport(
+        "GET",
+        "https://api.github.com/repos/o/r/issues/1/comments",
+        {"Authorization": f"Bearer {token}"},
+        None,
+    )
+    assert (status, body, headers) == (200, b"{}", {})
+    assert seen["headers"]["Authorization"] == f"Bearer {token}"
+    assert " " in seen["headers"]["Authorization"]
+    assert "~" in seen["headers"]["Authorization"]
 
 
 def test_unrelated_valueerror_from_request_construction_maps_to_transport_error(monkeypatch):
