@@ -1028,10 +1028,13 @@ def test_llm_invalid_output_raises_for_queue_retry():
     assert line["failure_notice_published"] == "true"
 
 
-def _validating_llm_factory(harness):
+def _validating_llm_factory(harness, *, newline_authorization=False):
     """Wrap the harness LLM factory so `request()` runs the REAL stdlib
     header validation first — replays production `putheader` rejection of
-    control-char key material without any network."""
+    control-char key material without any network. With
+    `newline_authorization=True`, a trailing newline is injected into the
+    Authorization header at this seam (SSM hydration now rejects control
+    chars in the key before the LLM is called)."""
     real_factory = harness._factory
 
     def factory(host, port, *, timeout):
@@ -1039,6 +1042,9 @@ def _validating_llm_factory(harness):
         orig_request = conn.request
 
         def request(method, path, body=None, headers=None):
+            if newline_authorization and headers and "Authorization" in headers:
+                headers = dict(headers)
+                headers["Authorization"] += "\n"
             probe = http.client.HTTPConnection(host)
             probe.putrequest(method, path)
             for name, value in (headers or {}).items():
@@ -1052,16 +1058,17 @@ def _validating_llm_factory(harness):
 
 
 def test_newline_key_replays_to_terminal_invalid_key_with_notice():
-    """A trailing-newline GLM key must not crash invisibly (bare
-    ValueError from header validation, retried to the DLQ with no
-    notice). Instead: typed `invalid_key` → non-retryable →
+    """A trailing-newline GLM key injected at the request-header seam must
+    not crash invisibly (bare ValueError from header validation, retried to
+    the DLQ with no notice). Instead: typed `invalid_key` → non-retryable →
     terminal `discarded_error` with `error_class="invalid_key"` and the
     immediate `failure_notice_published="true"` — no raise, no retry/DLQ
     loop (the review itself never publishes; only the fixed template)."""
-    values = dict(SSM_VALUES)
-    values["/pr-reviewer/glm-api-key"] = "glm-key-value\n"  # noqa: S105 (newline-key fixture)
-    h = Harness(meta=[(200, SHA_B)], ssm_values=values)
-    result = h.run(envelope(sha=SHA_B), _llm_factory=_validating_llm_factory(h))
+    h = Harness(meta=[(200, SHA_B)])
+    result = h.run(
+        envelope(sha=SHA_B),
+        _llm_factory=_validating_llm_factory(h, newline_authorization=True),
+    )
     assert result == {"ok": True, "results": ["discarded_error"]}
     assert h.github.methods() == ["GET", "GET", "POST", "GET"]
     (line,) = h.log_lines()

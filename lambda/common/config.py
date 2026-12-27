@@ -57,12 +57,21 @@ _FIELD_BY_NAME = {
 }
 
 
+def _printable_ascii(value: str) -> bool:
+    """True iff every char is printable ASCII (0x20..0x7e).
+
+    Header values and endpoints must be encodable by http.client; control
+    chars/newlines and non-ASCII chars are rejected before transport.
+    """
+    return all(" " <= ch <= "~" for ch in value)
+
+
 class ConfigError(ValueError):
     """Typed config rejection: `field` names the logical parameter
     (`github_token`, `glm_api_key`, `glm_model`, `glm_endpoint`),
     `reason` is a machine-readable code (`missing`,
-    `empty`, `bad_scheme`, `bad_host`, `bad_whitespace`). Never carries
-    secret values."""
+    `empty`, `bad_chars`, `bad_scheme`, `bad_host`, `bad_whitespace`).
+    Never carries secret values."""
 
     def __init__(self, field: str, reason: str) -> None:
         self.field = field
@@ -212,6 +221,12 @@ class ConfigProvider:
         for field in ("github_token", "glm_api_key", "glm_model", "glm_endpoint"):
             if field not in values:
                 raise ConfigError(field, "missing")
+        for field in ("github_token", "glm_api_key"):
+            # Header values must be printable ASCII: control chars/newlines
+            # break http.client header construction (embedding the value in
+            # a raw ValueError), and non-ASCII chars fail ascii encoding.
+            if not _printable_ascii(values[field]):
+                raise ConfigError(field, "bad_chars")
         self._check_endpoint(values["glm_endpoint"])
         return AppConfig(
             github_token=values["github_token"],
@@ -227,6 +242,11 @@ class ConfigProvider:
         # at config validation instead.
         if any(ch.isspace() for ch in endpoint):
             raise ConfigError("glm_endpoint", "bad_whitespace")
+        # Non-ASCII/control characters cannot be encoded by http.client's
+        # request-line construction (UnicodeEncodeError surfaces at call
+        # time as a bare ValueError); reject them at hydration instead.
+        if not _printable_ascii(endpoint):
+            raise ConfigError("glm_endpoint", "bad_chars")
         parts = urlsplit(endpoint)
         if parts.scheme.lower() != "https":
             raise ConfigError("glm_endpoint", "bad_scheme")

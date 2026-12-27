@@ -46,6 +46,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+from common.config import _printable_ascii
+
 TEMPERATURE = 0.2
 USER_AGENT = "serverless-pr-reviewer/1.0"
 # Provider `max_tokens` includes reasoning tokens on thinking-enabled models.
@@ -148,6 +150,12 @@ def _split_endpoint(endpoint: Any) -> tuple[str, int, str]:
     # reject it as a permanent caller fault instead of letting it surface
     # later as an http.client.InvalidURL misclassified as transient.
     if any(ch.isspace() for ch in endpoint):
+        raise LlmError("bad_endpoint")
+    # Non-ASCII/control characters cannot be encoded by http.client's
+    # request-line construction (UnicodeEncodeError is a ValueError and
+    # would be misclassified as `invalid_key` at request time); reject the
+    # endpoint as `bad_endpoint` before any connection work.
+    if not _printable_ascii(endpoint):
         raise LlmError("bad_endpoint")
     try:
         parts = urlsplit(endpoint)

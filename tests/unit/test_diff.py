@@ -11,6 +11,7 @@ import http.client
 import inspect
 import io
 import json
+import traceback
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 
@@ -731,6 +732,48 @@ def test_default_transport_maps_http_404_to_status_taxonomy():
     exc = run_default_transport(boom)
     assert exc.reason == "http_error"
     assert exc.status == 404
+
+
+def test_default_transport_wraps_header_value_error_without_token_leak():
+    """A CR/LF-bearing token trips http.client header validation's raw
+    ValueError, whose message embeds `Bearer <token>`. The transport maps
+    it to a typed DiffError with cause/context suppressed so the token is
+    absent from message, repr, and rendered traceback."""
+    token = "ghp_clean\nX"  # noqa: S105 (dummy fixture, not a credential)
+    try:
+        diff._default_transport(
+            "https://api.github.com/repos/o/r/pulls/1",
+            {"Authorization": f"Bearer {token}"},
+        )
+    except diff.DiffError as exc:
+        assert exc.field == "request"
+        assert exc.reason == "transport_error"
+        assert exc.status is None
+        assert exc.__cause__ is None
+        assert exc.__context__ is None
+        rendered = "".join(traceback.format_exception(exc))
+        for text in (str(exc), repr(exc), rendered):
+            assert "ghp_clean" not in text
+            assert token not in text
+    else:
+        raise AssertionError("expected DiffError")
+
+
+def test_default_transport_wraps_non_ascii_header_value_error_without_token_leak():
+    token = "ghp_clean\u200bX"  # noqa: S105 (dummy fixture, not a credential)
+    try:
+        diff._default_transport(
+            "https://api.github.com/repos/o/r/pulls/1",
+            {"Authorization": f"Bearer {token}"},
+        )
+    except diff.DiffError as exc:
+        assert (exc.field, exc.reason, exc.status) == ("request", "transport_error", None)
+        assert exc.__cause__ is None
+        assert exc.__context__ is None
+        assert token not in str(exc)
+        assert "ghp_clean" not in "".join(traceback.format_exception(exc))
+    else:
+        raise AssertionError("expected DiffError")
 
 
 # --- PR metadata (title/body from the same meta GET) ----------------------------
