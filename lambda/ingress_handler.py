@@ -20,9 +20,13 @@ Injection points (parallel-safe, no module-global state in tests):
 `handler(..., _ssm, _table, _sqs, _now, _secret)`. Production passes
 nothing and boto3 clients are built lazily. An explicitly injected `_ssm`
 always fetches (cache bypassed) so tests stay deterministic; an explicitly
-injected `_secret` skips SSM entirely. The warm-container cache
-(`_SECRET_CACHE`) is used ONLY on the uninjected production path; tests can
-`reset_secret_cache()` if they ever touch it.
+injected `_secret` skips SSM entirely. The warm-container caches
+(`_SECRET_CACHE`, `_SSM_CLIENT`, `_TABLE`, `_SQS_CLIENT`) are used ONLY on
+the uninjected production path; tests can `reset_secret_cache()` /
+`reset_client_cache()` if they touch them. Production AWS clients carry a
+bounded botocore config (connect/read timeouts + bounded retries) so a
+throttle or 5xx returns a 500 inside the 5 s Lambda budget instead of being
+killed mid-request; GitHub redelivery is the recovery path (§2.1).
 
 Ports (duck-typed boto3 shapes — fakes mirror these exactly):
 - table: `get_item(Key={"pk": ...})` → `{"Item": ...}` or `{}`;
@@ -61,10 +65,24 @@ ALLOWED_ACTIONS = frozenset({"opened", "synchronize", "ready_for_review", "reope
 
 SECRET_TTL_SECONDS = 30 * 60  # warm-container refresh (ARCH §2.1)
 
+# Bounded per-call AWS budget (the ingress Lambda timeout is 5 s). Botocore
+# defaults allow 60 s connect/read and retry backoff far beyond the function
+# budget; failing fast lets the handler answer 500 (recoverable via GitHub
+# redelivery, ARCH §2.1) instead of being killed mid-flight.
+AWS_CONNECT_TIMEOUT_SECONDS = 0.5
+AWS_READ_TIMEOUT_SECONDS = 1.0
+AWS_MAX_ATTEMPTS = 2  # initial attempt + one bounded retry
+
 _SIGNATURE_PREFIX = "sha256="
 
 # Warm-container secret cache — production path only (see module docstring).
 _SECRET_CACHE: dict[str, Any] = {"value": None, "fetched_at": 0.0}
+
+# Warm-container AWS client/table caches — production path only (injected
+# `_ssm` / `_table` / `_sqs` always bypass these; see module docstring).
+_SSM_CLIENT: Any = None
+_TABLE: Any = None
+_SQS_CLIENT: Any = None
 
 
 class BodyTooLarge(ValueError):
@@ -75,6 +93,29 @@ def reset_secret_cache() -> None:
     """Drop the warm-container secret cache (tests / rotation drills)."""
     _SECRET_CACHE["value"] = None
     _SECRET_CACHE["fetched_at"] = 0.0
+
+
+def reset_client_cache() -> None:
+    """Drop the warm-container AWS client/table caches (tests / drills)."""
+    global _SSM_CLIENT, _TABLE, _SQS_CLIENT
+    _SSM_CLIENT = None
+    _TABLE = None
+    _SQS_CLIENT = None
+
+
+def _client_config() -> Any:
+    """Bounded botocore client config for production-built AWS clients.
+
+    Built via `boto3.session.Config` (botocore is a boto3 dependency) so the
+    deployed import surface stays stdlib + boto3 only.
+    """
+    import boto3  # deferred: import-time must not require credentials
+
+    return boto3.session.Config(
+        connect_timeout=AWS_CONNECT_TIMEOUT_SECONDS,
+        read_timeout=AWS_READ_TIMEOUT_SECONDS,
+        retries={"total_max_attempts": AWS_MAX_ATTEMPTS, "mode": "standard"},
+    )
 
 
 def get_header(headers: Any, name: str) -> str | None:
@@ -130,6 +171,10 @@ def verify_signature(secret: str | bytes, raw: bytes, provided: Any) -> bool:
     """
     if not isinstance(provided, str) or not provided.startswith(_SIGNATURE_PREFIX):
         return False
+    if not provided.isascii():
+        # compare_digest raises TypeError on non-ASCII str — malformed input
+        # fails closed like any other bad signature.
+        return False
     key = secret.encode("utf-8") if isinstance(secret, str) else secret
     expected = _SIGNATURE_PREFIX + hmac.new(key, raw, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, provided)
@@ -147,12 +192,23 @@ def get_webhook_secret(
     secret_name: str = WEBHOOK_SECRET_NAME,
     now: float | None = None,
 ) -> str:
-    """Cold-start fetch + 30-minute warm-container cache (ARCH §2.1)."""
+    """Cold-start fetch + 30-minute warm-container cache (ARCH §2.1).
+
+    Stale-if-error: if the TTL expired and the refresh fails, a cached secret
+    value still verifies HMAC and is served instead of failing every request
+    with 500. `fetched_at` stays expired so the next request retries the
+    refresh; only a cold container with no cached value raises.
+    """
     current = time.time() if now is None else now
     cached = _SECRET_CACHE["value"]
     if cached is not None and (current - _SECRET_CACHE["fetched_at"]) < SECRET_TTL_SECONDS:
         return cached
-    secret = _fetch_secret(ssm, secret_name)
+    try:
+        secret = _fetch_secret(ssm, secret_name)
+    except Exception:
+        if cached is not None:
+            return cached
+        raise
     _SECRET_CACHE["value"] = secret
     _SECRET_CACHE["fetched_at"] = current
     return secret
@@ -250,6 +306,10 @@ def handler(
     event_type = get_header(headers, "x-github-event")
     delivery_guid = get_header(headers, "x-github-delivery")
 
+    # --- step 2a: missing auth headers → 401 before any SSM work -------------
+    if not signature or not event_type or not delivery_guid:
+        return _respond(401, decision="rejected", reason="missing_auth_headers")
+
     # --- secret (cold-start fetch, warm cache; injected secret bypasses) -----
     secret_name = os.environ.get("WEBHOOK_SECRET_NAME", WEBHOOK_SECRET_NAME)
     if _secret is not None:
@@ -260,16 +320,17 @@ def handler(
         except Exception:
             return _respond(500, decision="error", reason="secret_unavailable")
     else:
-        import boto3  # deferred: import-time must not require credentials
-
+        global _SSM_CLIENT
         try:
-            secret = get_webhook_secret(boto3.client("ssm"), secret_name)
+            if _SSM_CLIENT is None:
+                import boto3  # deferred: import-time must not require credentials
+
+                _SSM_CLIENT = boto3.client("ssm", config=_client_config())
+            secret = get_webhook_secret(_SSM_CLIENT, secret_name)
         except Exception:
             return _respond(500, decision="error", reason="secret_unavailable")
 
-    # --- step 2: HMAC (missing/malformed signature or event headers → 401) ---
-    if not signature or not event_type or not delivery_guid:
-        return _respond(401, decision="rejected", reason="missing_auth_headers")
+    # --- step 2b: HMAC (missing/malformed signature → 401) -------------------
     if not verify_signature(secret, raw, signature):
         return _respond(401, decision="rejected", reason="bad_signature")
 
@@ -286,17 +347,23 @@ def handler(
     if envelope_body is None:
         return _respond(200, decision="discarded", reason="not_actionable")
 
-    # --- clients (lazy production wiring; injected doubles in tests) --------
+    # --- clients (lazy production wiring, warm-cached; injected doubles) -----
+    global _TABLE, _SQS_CLIENT
     table = _table
-    sqs = _sqs
-    if table is None or sqs is None:
-        import boto3  # deferred: import-time must not require credentials
+    if table is None:
+        if _TABLE is None:
+            import boto3  # deferred: import-time must not require credentials
 
-        if table is None:
             table_name = os.environ.get("STATE_TABLE_NAME", "pr-reviewer-state")
-            table = boto3.resource("dynamodb").Table(table_name)
-        if sqs is None:
-            sqs = boto3.client("sqs")
+            _TABLE = boto3.resource("dynamodb", config=_client_config()).Table(table_name)
+        table = _TABLE
+    sqs = _sqs
+    if sqs is None:
+        if _SQS_CLIENT is None:
+            import boto3  # deferred: import-time must not require credentials
+
+            _SQS_CLIENT = boto3.client("sqs", config=_client_config())
+        sqs = _SQS_CLIENT
     queue_url = os.environ.get("WORK_QUEUE_URL", "")
     clock = _now if _now is not None else time.time
 

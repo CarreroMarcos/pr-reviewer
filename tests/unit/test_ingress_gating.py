@@ -10,6 +10,8 @@ failure → 500 without marking.
 import base64
 import json
 
+import pytest
+
 import ingress_handler
 import ingress_handler as ingress_module
 from ingress_handler import (
@@ -19,11 +21,23 @@ from ingress_handler import (
     get_webhook_secret,
     handler,
     normalize_body,
+    reset_client_cache,
     reset_secret_cache,
     verify_signature,
 )
 
 FIXED_SECRET = "unit-test-secret-not-a-credential"  # noqa: S105 (dummy fixture)
+
+
+@pytest.fixture(autouse=True)
+def _reset_warm_caches():
+    """Keep production-path client/secret caches test-local."""
+    reset_secret_cache()
+    reset_client_cache()
+    yield
+    reset_secret_cache()
+    reset_client_cache()
+
 
 GUID_NEW = "11111111-1111-4111-8111-111111111111"
 GUID_SEEN = "22222222-2222-4222-8222-222222222222"
