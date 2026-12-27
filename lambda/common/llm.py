@@ -48,6 +48,11 @@ from urllib.parse import urlsplit
 
 TEMPERATURE = 0.2
 USER_AGENT = "serverless-pr-reviewer/1.0"
+# Provider `max_tokens` includes reasoning tokens on thinking-enabled models.
+# 16384 truncated multi-agent specialists (correctness/tests hit
+# `finish_reason: "length"`) after the DeepSeek switch; 32768 covers ~2x
+# observed completion usage while keeping generation inside the read budget.
+MAX_TOKENS = 32768
 CONNECT_TIMEOUT_S = 2
 # Default server-wait budget (s): observed endpoint latency straddles a
 # 45 s budget, so the default covers the observed p99 with headroom.
@@ -291,7 +296,7 @@ def review_diff(
         "temperature": TEMPERATURE,
         # Explicit ceiling so truncation surfaces as
         # `LlmError("length")` instead of silent success.
-        "max_tokens": 16384,
+        "max_tokens": MAX_TOKENS,
     }
     if model.startswith("glm") and host.lower() in (
         GLM_ALLOWED_HOSTS if allowed_hosts is None else allowed_hosts
