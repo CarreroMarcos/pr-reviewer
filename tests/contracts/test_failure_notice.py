@@ -112,6 +112,10 @@ _CREATION_LEASE = (
     "AND (claim_until < :now OR attribute_not_exists(claim_owner) "
     "OR claim_owner = :owner) AND attribute_not_exists(comment_id)"
 )
+_CLEAR_COMMENT = (
+    "head_sha = :reviewed AND generation = :gen AND comment_id = :dead "
+    "AND claim_owner = :claim_owner"
+)
 
 
 class FakeTable:
@@ -141,16 +145,20 @@ class FakeTable:
         if not self._holds(ConditionExpression, current, values):
             raise ConditionalCheckFailed(f"condition not met: {ConditionExpression}")
         names = ExpressionAttributeNames or {}
-        if not UpdateExpression.startswith("SET "):
-            raise ValueError(f"unsupported update: {UpdateExpression!r}")
-        set_part, sep, remove_part = UpdateExpression[4:].partition(" REMOVE ")
         item = dict(current) if current is not None else {"pk": pk}
-        for clause in set_part.split(", "):
-            attr, _, placeholder = clause.partition(" = ")
-            item[names.get(attr, attr)] = values[placeholder]
-        if sep:
-            for attr in remove_part.split(", "):
+        if UpdateExpression.startswith("REMOVE "):
+            for attr in UpdateExpression[len("REMOVE ") :].split(", "):
                 item.pop(names.get(attr, attr), None)
+        else:
+            if not UpdateExpression.startswith("SET "):
+                raise ValueError(f"unsupported update: {UpdateExpression!r}")
+            set_part, sep, remove_part = UpdateExpression[4:].partition(" REMOVE ")
+            for clause in set_part.split(", "):
+                attr, _, placeholder = clause.partition(" = ")
+                item[names.get(attr, attr)] = values[placeholder]
+            if sep:
+                for attr in remove_part.split(", "):
+                    item.pop(names.get(attr, attr), None)
         self.items[pk] = item
         return {"Attributes": dict(item)}
 
@@ -186,6 +194,14 @@ class FakeTable:
                     or current.get("claim_owner") == values[":owner"]
                 )
                 and "comment_id" not in current
+            )
+        if condition == _CLEAR_COMMENT:
+            return (
+                current is not None
+                and current.get("head_sha") == values[":reviewed"]
+                and current.get("generation") == values[":gen"]
+                and current.get("comment_id") == values[":dead"]
+                and current.get("claim_owner") == values[":claim_owner"]
             )
         raise ValueError(f"unsupported condition: {condition!r}")
 
@@ -489,6 +505,50 @@ def test_unpublishable_list_returns_false():
     result = _publish(table, github)
     assert result.disposition == NoticeDisposition.PUBLISHED_FALSE
     assert result.comment_id is None
+
+
+def test_deleted_stored_comment_notice_posts_via_cleared_lease():
+    """ACTIVE record whose stored comment was deleted on GitHub → the notice
+    path's listing finds no marker; reconcile clears the dead stored id
+    under a guarded REMOVE, wins the creation lease, POSTs the notice and
+    finalizes ACTIVE with the new id (disposition `true`)."""
+    table, github = FakeTable(), ScriptedGitHub(comments=[])
+    _seed_active(table, head=SHA_B, gen=2, comment=STORED_ID)
+    result = _publish(table, github)
+    assert result.disposition == NoticeDisposition.PUBLISHED_TRUE
+    assert result.comment_id == POST_ID
+    assert [c for c in github.calls if c[0] == "POST"]
+    assert len(github.comments) == 1
+    assert table.items[PK]["comment_id"] == POST_ID
+    assert table.items[PK]["status"] == "ACTIVE"
+    assert _CLEAR_COMMENT in table.updates
+
+
+def test_deleted_comment_clear_race_never_clobbers_concurrent_comment():
+    """Between the clear read and REMOVE a concurrent publisher persists a
+    live comment 777: the guard fails (no clobber), the lease loses, the
+    next listing round adopts + PATCHes 777 — the notice lands `true` on
+    the winner, never overwriting the newer record."""
+    table, github = FakeTable(), ScriptedGitHub(comments=[])
+    _seed_active(table, head=SHA_B, gen=2, comment=STORED_ID)
+    original_update = table.update_item
+    raced = {"done": False}
+
+    def racing_update(**kwargs):
+        if not raced["done"] and kwargs.get("UpdateExpression") == "REMOVE comment_id":
+            raced["done"] = True
+            table.items[PK]["comment_id"] = 777
+            github.comments.append({"id": 777, "body": "live " + MARKER})
+        return original_update(**kwargs)
+
+    table.update_item = racing_update
+    result = _publish(table, github)
+    assert raced["done"]
+    assert result.disposition == NoticeDisposition.PUBLISHED_TRUE
+    assert result.comment_id == 777
+    assert table.items[PK]["comment_id"] == 777
+    assert [c[0] for c in github.calls if c[0] == "POST"] == []
+    assert ("PATCH", 777) in github.calls
 
 
 def test_transport_failure_returns_false_never_raises():

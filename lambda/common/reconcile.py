@@ -16,10 +16,16 @@ the caller's fresh `content`, returning its comment id. One bounded call:
    the review). A vanished winner (`CommentNotFound`) re-runs the listing
    round — bounded by `max_rounds`, exhaustion raises
    `ReconcileError("reconcile_contention")`, non-retryable.
-4. None found → **creation lease**: a conditional write on the review
-   record requiring `attribute_not_exists(comment_id)` plus the claim
-   condition of ARCHITECTURE.md §3.2 step 3 — two concurrent
-   first-posters cannot both
+4. None found → a stored `comment_id` points at a comment the listing
+   shows is gone (deleted on GitHub, or no longer carrying the marker) —
+   the failure-notice path calls this module directly without the worker's
+   PATCH-404 recovery, so the dead id is cleared first via a guarded
+   conditional REMOVE (`head_sha`/`generation`/`claim_owner`/exact
+   `comment_id` at the read values): a concurrently moved or re-persisted
+   record never matches and is never overwritten. Then the **creation
+   lease**: a conditional write on the review record requiring
+   `attribute_not_exists(comment_id)` plus the claim condition of
+   ARCHITECTURE.md §3.2 step 3 — two concurrent first-posters cannot both
    POST; the loser re-runs reconciliation and adopts the winner's comment.
    Lease won → POST → persist → re-check (re-list; stray marker comments
    deleted). Lease lost → next round (re-list, adopt the winner).
@@ -61,9 +67,18 @@ Only shape failures become `ReconcileError`. The caller maps a provider
 404 on PATCH to `CommentNotFound` and a provider 404 on DELETE to silence
 (already converged); any other provider failure propagates.
 
+Post-write rule: once the PATCH/POST has landed, the content is published.
+Failures in the convergence steps that follow — persist, the re-check
+listing, duplicate cleanup — are logged (warning, opaque event name) and
+swallowed so the successful comment id is still returned. Escaping would
+turn a published comment into a retryable worker error (the retry path
+then publishes a failure notice over the review and re-runs the LLM).
+Faults BEFORE the write still propagate untouched.
+
 Pure stdlib, no I/O, no boto3 import.
 """
 
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -76,6 +91,8 @@ from common.state import (
     build_persist_expressions,
     expression_names,
 )
+
+logger = logging.getLogger(__name__)
 
 PER_PAGE = 100
 MAX_PAGES = 10
@@ -141,6 +158,72 @@ def _list_all(list_page: Callable[[int], Any]) -> list[dict[str, Any]]:
         if len(items) < PER_PAGE:
             break
     return comments
+
+
+def _best_effort(event: str, action: Callable[[], Any]) -> None:
+    """Run a post-write convergence step; a fault is logged and swallowed.
+
+    Called only after the create/update write succeeded — the review is
+    already published, so no failure here may mask that success.
+    """
+    try:
+        action()
+    except Exception:
+        logger.warning(event, extra={"status": "post_write_best_effort_failed"})
+
+
+def _clear_dead_comment_id(table: Any, pk: str) -> bool:
+    """Clear a stored `comment_id` when the listing found no marker comment.
+
+    The failure-notice path reconciles directly (no worker PATCH-404
+    recovery), so an ACTIVE record whose stored comment was deleted would
+    otherwise block the creation lease forever (`attribute_not_exists(
+    comment_id)` false → contention). The REMOVE is guarded on the values
+    read right now — `head_sha`, `generation`, `claim_owner` (or its
+    absence), and the exact `comment_id` — so a concurrently moved or
+    re-persisted record loses the guard and is never overwritten.
+    Returns False when that guard lost the race (nothing was cleared).
+    """
+    item = table.get_item(pk)
+    if not isinstance(item, dict):
+        return False
+    comment_id = item.get("comment_id")
+    if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id < 1:
+        return True
+    head_sha = item.get("head_sha")
+    generation = item.get("generation")
+    if (
+        not isinstance(head_sha, str)
+        or isinstance(generation, bool)
+        or not isinstance(generation, int)
+    ):
+        return False
+    update = "REMOVE comment_id"
+    condition = "head_sha = :reviewed AND generation = :gen AND comment_id = :dead"
+    values: dict[str, Any] = {
+        ":reviewed": head_sha,
+        ":gen": generation,
+        ":dead": comment_id,
+    }
+    if "claim_owner" in item:
+        claim_owner = item["claim_owner"]
+        if not isinstance(claim_owner, str):
+            return False
+        condition += " AND claim_owner = :claim_owner"
+        values[":claim_owner"] = claim_owner
+    else:
+        condition += " AND attribute_not_exists(claim_owner)"
+    try:
+        table.update_item(
+            Key={"pk": pk},
+            UpdateExpression=update,
+            ConditionExpression=condition,
+            ExpressionAttributeNames=expression_names(update, condition),
+            ExpressionAttributeValues=values,
+        )
+    except ConditionalCheckFailed:
+        return False
+    return True
 
 
 def _persist(table: Any, pk: str, owner: str, comment_id: int, now: Callable[[], int]) -> bool:
@@ -244,19 +327,42 @@ def reconcile(
                 update_comment(winner, content)
             except CommentNotFound:
                 continue  # winner vanished mid-round — re-list and converge
+            # The PATCH landed: content is published. Convergence work is
+            # best-effort so a fault here never masks the successful write.
             for comment in matches:
                 if comment["id"] != winner:
-                    delete_comment(comment["id"])
-            _persist(table, pk, owner, winner, now)
+                    _best_effort(
+                        "reconcile_duplicate_delete_failed",
+                        lambda target_id=comment["id"]: delete_comment(target_id),
+                    )
+            _best_effort(
+                "reconcile_persist_failed",
+                lambda winner_id=winner: _persist(table, pk, owner, winner_id, now),
+            )
             return winner
+        # No marker comment in the listing: clear a dead stored id so the
+        # creation lease (`attribute_not_exists(comment_id)`) can be won.
+        _clear_dead_comment_id(table, pk)
         if _try_creation_lease(table, pk, owner, now):
             comment_id = create_comment(content)
-            _persist(table, pk, owner, comment_id, now)
-            # Re-check: a concurrent poster outside the lease (or manual
-            # duplication) must not leave a second marker comment behind.
-            for comment in _list_all(list_page):
-                if marker in comment["body"] and comment["id"] != comment_id:
-                    delete_comment(comment["id"])
+            # The POST landed: published. Persistence + re-check are
+            # best-effort so a fault here never masks the successful write.
+            _best_effort(
+                "reconcile_persist_failed",
+                lambda posted_id=comment_id: _persist(table, pk, owner, posted_id, now),
+            )
+
+            def _recheck(posted_id: int = comment_id) -> None:
+                # Re-check: a concurrent poster outside the lease (or manual
+                # duplication) must not leave a second marker comment behind.
+                for comment in _list_all(list_page):
+                    if marker in comment["body"] and comment["id"] != posted_id:
+                        _best_effort(
+                            "reconcile_duplicate_delete_failed",
+                            lambda target_id=comment["id"]: delete_comment(target_id),
+                        )
+
+            _best_effort("reconcile_post_write_recheck_failed", _recheck)
             return comment_id
         # Lease lost — the winner's comment should be visible on re-list.
     raise ReconcileError("reconcile_contention")
