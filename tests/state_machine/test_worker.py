@@ -68,7 +68,7 @@ from common.fanout import FanoutDegraded
 from common.llm import LlmError
 from common.logs import FIXED_FIELDS
 from common.validate import PROMPT_VERSION
-from worker_handler import GitHubError, handler, is_retryable
+from worker_handler import GitHubError, _process_record, handler, is_retryable
 
 REPO = "octo-org/hello-world"
 PR_NUMBER = 42
@@ -501,6 +501,76 @@ def test_retry_queued_after_partial_fanout_reports_spent_tokens(monkeypatch):
     (line,) = h.log_lines()
     assert line["status"] == "retry_queued"
     assert line["error_class"] == "fanout_insufficient_budget_verifier"
+    assert line["token_usage"] == 300
+
+
+def test_fanout_rollup_excludes_preexisting_events(monkeypatch):
+    """The pre-call baseline keeps shared pre-existing token events out of
+    this fan-out's rollup (no double-counting prior-review events)."""
+    monkeypatch.setenv("MULTI_AGENT", "1")
+    stub = ScriptedFanout(events_factory=_fanout_stage_events)
+    monkeypatch.setattr(worker_handler, "run_fanout", stub)
+    h = Harness(meta=[(200, SHA_B)])
+    prior = agent_completed(
+        specialty="tests",
+        findings_n=0,
+        latency_ms=1,
+        tokens_in=700,
+        tokens_out=77,
+        findings=[],
+        run_id="0123456789abcdef0123456789abcdef",
+    )
+    events = [prior]
+    status = _process_record(
+        {"body": json.dumps(envelope(sha=SHA_B))},
+        table=h.table,
+        provider=h.provider,
+        clock=lambda: NOW,
+        diff_transport=h.diff,
+        llm_factory=h._factory,
+        github_transport=h.github,
+        sink=h.sink.append,
+        system_prompt="SYSTEM-PROMPT",
+        remaining_time_ms=lambda: 900_000,
+        events=events,
+    )
+    assert status == "published"
+    (line,) = h.log_lines()
+    assert line["pipeline"] == "multi_agent"
+    # 890 from this fan-out only; the pre-existing 777-token event is excluded
+    assert line["token_usage"] == 890
+
+
+def test_unknown_failed_stage_reraises_with_partial_tokens_reported(monkeypatch):
+    monkeypatch.setenv("MULTI_AGENT", "1")
+    stub = ScriptedFanout(
+        behavior=FanoutDegraded("boom", "bogus_stage"),
+        events_factory=_partial_wave_events,
+    )
+    monkeypatch.setattr(worker_handler, "run_fanout", stub)
+    h = Harness(meta=[(200, SHA_B)])
+    with pytest.raises(FanoutDegraded) as exc_info:
+        h.run(envelope(sha=SHA_B))
+    assert exc_info.value.failed_stage == "bogus_stage"
+    (line,) = h.log_lines()
+    assert line["status"] == "retry_queued"
+    assert line["error_class"] == "fanout_boom_bogus_stage"
+    assert line["token_usage"] == 300
+
+
+def test_unexpected_fanout_fault_still_reports_partial_tokens(monkeypatch):
+    monkeypatch.setenv("MULTI_AGENT", "1")
+    stub = ScriptedFanout(
+        behavior=LlmError("timeout"),
+        events_factory=_partial_wave_events,
+    )
+    monkeypatch.setattr(worker_handler, "run_fanout", stub)
+    h = Harness(meta=[(200, SHA_B)])
+    with pytest.raises(LlmError):
+        h.run(envelope(sha=SHA_B))
+    (line,) = h.log_lines()
+    assert line["status"] == "retry_queued"
+    assert line["error_class"] == "timeout"
     assert line["token_usage"] == 300
 
 
