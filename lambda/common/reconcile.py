@@ -16,8 +16,19 @@ the caller's fresh `content`, returning its comment id. One bounded call:
    the review). A vanished winner (`CommentNotFound`) re-runs the listing
    round — bounded by `max_rounds`, exhaustion raises
    `ReconcileError("reconcile_contention")`, non-retryable.
-4. None found → a stored `comment_id` points at a comment the listing
-   shows is gone (deleted on GitHub, or no longer carrying the marker) —
+4. Listing completeness is tracked: the listing is bounded at `MAX_PAGES`
+   pages of `PER_PAGE` entries, so exhausting `MAX_PAGES` with full pages
+   means there may be more comments beyond page 10. With no marker found and
+   an incomplete listing, the absence of a marker is NOT proof the canonical
+   comment is gone (it may sit on a later page): reconciliation fails closed
+   immediately with `ReconcileError("list_truncated")` — no dead-id REMOVE,
+   no creation lease, no POST, no record mutation. This fires on the first
+   round (no side effects, no retry loop). If a marker was found in a
+   truncated listing, the normal adopt/PATCH path still runs (duplicate
+   cleanup from the partial view is best-effort).
+5. None found in a complete listing → a stored `comment_id` points at a
+   comment the listing shows is gone (deleted on GitHub, or no longer
+   carrying the marker) —
    the failure-notice path calls this module directly without the worker's
    PATCH-404 recovery, so the dead id is cleared first via a guarded
    conditional REMOVE (`head_sha`/`generation`/`claim_owner`/exact
@@ -101,7 +112,8 @@ DEFAULT_MAX_ROUNDS = 3
 
 class ReconcileError(Exception):
     """Typed reconciliation failure — always non-retryable (the worker
-    completes: `list_unreadable`, `reconcile_contention`)."""
+    completes: `list_unreadable`, `list_truncated`,
+    `reconcile_contention`)."""
 
     def __init__(self, error_class: str) -> None:
         self.error_class = error_class
@@ -144,19 +156,30 @@ def validate_page(payload: Any) -> list[dict[str, Any]]:
     return payload
 
 
-def _list_all(list_page: Callable[[int], Any]) -> list[dict[str, Any]]:
-    """Fully-paginated, shape-validated listing (ARCHITECTURE.md §3.3).
+def _list_all_with_completeness(
+    list_page: Callable[[int], Any],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fully-paginated (bounded), shape-validated listing plus a completeness
+    flag (ARCHITECTURE.md §3.3).
 
-    A full page implies more pages; a short page ends the listing. Bounded
-    at `MAX_PAGES` — PRs beyond 1000 comments are pathological, and an
-    unbounded crawl would blow the worker budget.
+    A full page implies more pages; a short page ends the listing and proves
+    completeness. Bounded at `MAX_PAGES` — PRs beyond 1000 comments are
+    pathological, and an unbounded crawl would blow the worker budget. A
+    short final page (even the 10th) is complete; a full 10th page is
+    incomplete — there may be an 11th page (no extra page request is made).
     """
     comments: list[dict[str, Any]] = []
     for page in range(1, MAX_PAGES + 1):
         items = validate_page(list_page(page))
         comments.extend(items)
         if len(items) < PER_PAGE:
-            break
+            return comments, True
+    return comments, False
+
+
+def _list_all(list_page: Callable[[int], Any]) -> list[dict[str, Any]]:
+    """Listing without the completeness flag (post-write re-check path)."""
+    comments, _ = _list_all_with_completeness(list_page)
     return comments
 
 
@@ -320,7 +343,8 @@ def reconcile(
     """
     marker = build_marker(repo_full_name, pr_number)
     for _ in range(max_rounds):
-        matches = [c for c in _list_all(list_page) if marker in c["body"]]
+        comments, complete = _list_all_with_completeness(list_page)
+        matches = [c for c in comments if marker in c["body"]]
         if matches:
             winner = min(c["id"] for c in matches)
             try:
@@ -340,6 +364,11 @@ def reconcile(
                 lambda winner_id=winner: _persist(table, pk, owner, winner_id, now),
             )
             return winner
+        if not complete:
+            # Truncated listing with no marker: absence of a marker is not
+            # proof the canonical comment is gone (it may sit beyond page
+            # MAX_PAGES). Fail closed before any destructive/creation work.
+            raise ReconcileError("list_truncated")
         # No marker comment in the listing: clear a dead stored id so the
         # creation lease (`attribute_not_exists(comment_id)`) can be won.
         _clear_dead_comment_id(table, pk)
