@@ -594,6 +594,7 @@ def test_truncated_httperror_worker_boundary_is_retry_queued(monkeypatch):
 # --- header-injection ValueError credential leak ---
 
 
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
 @pytest.mark.parametrize(
     "token",
     [
@@ -604,11 +605,12 @@ def test_truncated_httperror_worker_boundary_is_retry_queued(monkeypatch):
     ],
 )
 def test_invalid_authorization_header_maps_to_typed_credential_fault_without_secret(
-    monkeypatch, token
+    monkeypatch, token, header_name
 ):
     """An unusable bearer token (CR/LF, control, non-ASCII) is rejected
     before `Request`/`urlopen` as a typed non-retryable `http_401` with the
-    token absent from message, repr, traceback, cause and context."""
+    token absent from message, repr, traceback, cause and context — for
+    any case variant of the case-insensitive `Authorization` header name."""
 
     def fail_transport(*args, **kwargs):
         raise AssertionError("transport must not run for an invalid credential header")
@@ -619,7 +621,7 @@ def test_invalid_authorization_header_maps_to_typed_credential_fault_without_sec
         _default_github_transport(
             "POST",
             "https://api.github.com/repos/o/r/issues/1/comments",
-            {"Authorization": f"Bearer {token}"},
+            {header_name: f"Bearer {token}"},
             b"{}",
         )
     exc = exc_info.value
@@ -686,7 +688,10 @@ def test_unrelated_valueerror_from_request_construction_maps_to_transport_error(
     assert is_retryable(exc) is True
     assert _notice_trigger(exc) is NoticeTrigger.TRANSIENT
     assert exc.__cause__ is None
-    assert "ghp_valid-token" not in str(exc) + repr(exc)
+    assert exc.__suppress_context__ is True
+    rendered = "".join(traceback.format_exception(exc))
+    assert "unrelated request construction fault" not in rendered
+    assert "ghp_valid-token" not in str(exc) + repr(exc) + rendered
 
 
 @pytest.mark.parametrize(
@@ -721,7 +726,10 @@ def test_unrelated_valueerror_from_urlopen_maps_to_retryable_transport_error(mon
     assert _error_class(exc) == "transport_error"
     assert _notice_trigger(exc) is NoticeTrigger.TRANSIENT
     assert exc.__cause__ is None
-    assert token not in str(exc) + repr(exc)
+    assert exc.__suppress_context__ is True
+    rendered = "".join(traceback.format_exception(exc))
+    assert str(error) not in rendered
+    assert token not in str(exc) + repr(exc) + rendered
 
 
 def test_unrelated_valueerror_worker_boundary_is_retry_queued(monkeypatch):
