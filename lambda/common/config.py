@@ -19,12 +19,15 @@ Secrets never appear in `repr()` or error text (Constitution III).
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
+
+logger = logging.getLogger(__name__)
 
 TTL_SECONDS = 30 * 60
 
@@ -65,6 +68,17 @@ class ConfigError(ValueError):
         self.field = field
         self.reason = reason
         super().__init__(f"invalid config: {field}: {reason}")
+
+
+class ConfigFetchError(Exception):
+    """SSM accessor failure during a config fetch (provider/network
+    exception not expressible without importing botocore — house rule is
+    stdlib + boto3 only). Carries only the wrapped exception's class name,
+    never its message (which could embed account/parameter detail)."""
+
+    def __init__(self, error_class: str) -> None:
+        self.error_class = error_class
+        super().__init__(f"config fetch failed: {error_class}")
 
 
 @dataclass(frozen=True, repr=False)
@@ -139,11 +153,27 @@ class ConfigProvider:
         elif (now - self._fetched_at) >= TTL_SECONDS:
             try:
                 fresh = self._fetch()
-            except Exception:  # noqa: BLE001 (serve stale on TTL refresh failure)
+            except (ConfigError, ConfigFetchError, OSError) as exc:
+                self._log_refresh_failure(exc)
                 return self._cached
             self._cached = fresh
             self._fetched_at = now
         return self._cached
+
+    @staticmethod
+    def _log_refresh_failure(exc: Exception) -> None:
+        """Surface a stale-serving refresh failure without secret values;
+        only the class/field/reason codes reach the log record."""
+        if isinstance(exc, ConfigError):
+            error_class = f"config_{exc.field}_{exc.reason}"
+        elif isinstance(exc, ConfigFetchError):
+            error_class = f"config_fetch_{exc.error_class}"
+        else:
+            error_class = type(exc).__name__
+        logger.warning(
+            "config_refresh_failed",
+            extra={"status": "config_stale", "error_class": error_class},
+        )
 
     def invalidate(self) -> None:
         """Drop the cache (401 path, ARCHITECTURE.md §2.3): the next `get()`
@@ -155,7 +185,19 @@ class ConfigProvider:
         self.invalidate()
 
     def _fetch(self) -> AppConfig:
-        response = self._ssm(Names=list(self._names), WithDecryption=True)
+        try:
+            response = self._ssm(Names=list(self._names), WithDecryption=True)
+        except OSError:
+            # Standard network/IO failure: propagated as-is and absorbed
+            # by the TTL stale fallback.
+            raise
+        except (TypeError, AttributeError, NameError, KeyError, IndexError):
+            # Programming/shape faults stay loud — never masked as stale.
+            raise
+        except Exception as exc:  # noqa: BLE001 (boto3/botocore provider error boundary)
+            # Provider-defined transient errors (botocore ClientError /
+            # BotoCoreError et al.) without importing botocore.
+            raise ConfigFetchError(type(exc).__name__) from exc
         invalid = set(response.get("InvalidParameters", []))
         by_name = {p["Name"]: p["Value"] for p in response.get("Parameters", [])}
         values: dict[str, str] = {}

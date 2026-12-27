@@ -8,6 +8,8 @@ is typed: tests assert `ConfigError` plus its machine-readable
 injected — the config module never constructs clients itself.
 """
 
+import logging
+
 import pytest
 
 from common.config import (
@@ -15,6 +17,7 @@ from common.config import (
     PARAMETER_NAMES,
     TTL_SECONDS,
     ConfigError,
+    ConfigFetchError,
     ConfigProvider,
 )
 
@@ -54,11 +57,14 @@ class FakeSSM:
         self.values = dict(values)
         self.calls = []
         self.fail = False
+        self.fail_with: BaseException | None = None
 
     def get_parameters(self, Names, WithDecryption=False):  # noqa: N803 (boto3 shape)
         self.calls.append({"Names": list(Names), "WithDecryption": WithDecryption})
         if self.fail:
             raise OSError("ssm unavailable")
+        if self.fail_with is not None:
+            raise self.fail_with
         params = [
             {"Name": name, "Value": self.values[name]} for name in Names if name in self.values
         ]
@@ -330,6 +336,67 @@ def test_ttl_refresh_config_error_serves_last_good_cached_config():
     clock.advance(TTL_SECONDS + 1)
     ssm.values[GLM_ENDPOINT] = "http://llm.example.com/v1"
     assert provider.get() is first
+
+
+def test_ttl_refresh_provider_error_wrapped_served_stale_and_logged(caplog):
+    """A botocore-style provider failure (not OSError) is wrapped, still
+    serves stale, and emits a warning with safe fields only."""
+    ssm = FakeSSM(_values())
+    clock = FakeClock()
+    provider = _provider(ssm, clock)
+    first = provider.get()
+
+    clock.advance(TTL_SECONDS + 1)
+    ssm.fail_with = RuntimeError(f"provider failed for {GLM_API_KEY_VALUE}")
+    with caplog.at_level(logging.WARNING, logger="common.config"):
+        stale = provider.get()
+
+    assert stale is first
+    records = [r for r in caplog.records if r.name == "common.config"]
+    assert len(records) == 1
+    assert records[0].status == "config_stale"
+    assert records[0].error_class == "config_fetch_RuntimeError"
+    assert GLM_API_KEY_VALUE not in records[0].getMessage()
+    assert GLM_API_KEY_VALUE not in str(records[0].__dict__)
+
+
+def test_ttl_refresh_config_error_logs_warning(caplog):
+    ssm = FakeSSM(_values())
+    clock = FakeClock()
+    provider = _provider(ssm, clock)
+    first = provider.get()
+
+    clock.advance(TTL_SECONDS + 1)
+    ssm.values[GLM_ENDPOINT] = "http://llm.example.com/v1"
+    with caplog.at_level(logging.WARNING, logger="common.config"):
+        stale = provider.get()
+
+    assert stale is first
+    (record,) = [r for r in caplog.records if r.name == "common.config"]
+    assert record.status == "config_stale"
+    assert record.error_class == "config_glm_endpoint_bad_scheme"
+
+
+def test_ttl_refresh_unexpected_fetch_bug_propagates():
+    """Programming/response-shape faults are never swallowed as stale."""
+    ssm = FakeSSM(_values())
+    clock = FakeClock()
+    provider = _provider(ssm, clock)
+    provider.get()
+
+    clock.advance(TTL_SECONDS + 1)
+    ssm.fail_with = AttributeError("changed response shape")
+    with pytest.raises(AttributeError):
+        provider.get()
+
+
+def test_provider_error_is_typed_fetch_error_on_cold_start():
+    ssm = FakeSSM(_values())
+    ssm.fail_with = RuntimeError("provider down")
+    with pytest.raises(ConfigFetchError) as excinfo:
+        _provider(ssm, FakeClock()).get()
+    assert excinfo.value.error_class == "RuntimeError"
+    assert GLM_API_KEY_VALUE not in str(excinfo.value)
 
 
 @pytest.mark.parametrize("method", ["invalidate", "bust"])
