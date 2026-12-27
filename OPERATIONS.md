@@ -256,7 +256,7 @@ aws lambda get-function-url-config \
   --query FunctionUrl --output text
 ```
 
-Every canonical review comment ends with a `[🔬 Full agent replay]` footer linking `<endpoint>/runs/{pr}/{sha}/` for that exact run (the worker resolves the base from its `REPLAY_BASE_URL` env — set in compute.tf from the viewer Function URL, never committed), followed by the run's pipeline and configured model (e.g. `multi-agent · glm-5.3-flash`).
+Every canonical review comment ends with a `[🔬 Full agent replay]` footer linking `<endpoint>/runs/{pr}/{sha}/` for that exact run (the worker resolves the base from its `REPLAY_BASE_URL` env — set in compute.tf from the viewer Function URL, never committed), followed by the run's pipeline and configured model (e.g. `multi-agent · deepseek-v4.1-flash`).
 
 Routes (all others → 404, all public): `/runs/{pr}/{sha}/` (shell), `/static/{file}`, `/api/runs/{pr}/latest`, `/runs/{pr}/{sha}/{run_id}/{file}` (`run_id` = 32 hex).
 
