@@ -7,9 +7,11 @@ Pins three correctness fixes at the worker boundary:
   transport result so the worker's retry/`Retry-After` classification
   still runs — never a raw exception escaping the record boundary.
 * Header-injection rejection (`ValueError` from `http.client` header
-  validation embedding the bearer token) maps to a typed non-retryable
-  `http_401` credential fault with no token in the message or chained
-  cause/context.
+  validation embedding the bearer token) is prevented before transport:
+  the `Authorization` header is validated as printable ASCII and invalid
+  material maps to a typed non-retryable `http_401` credential fault with
+  no token in the message or chained cause/context. Any other `ValueError`
+  from `Request`/`urlopen` maps to retryable `transport_error`.
 * `LlmError("length")` (provider output truncated at max_tokens) maps to
   the `LLM_UNUSABLE` notice row, so transient failure notices publish on
   the first delivery and replace in place at the final attempt.
@@ -592,22 +594,36 @@ def test_truncated_httperror_worker_boundary_is_retry_queued(monkeypatch):
 # --- header-injection ValueError credential leak ---
 
 
-def test_valueerror_from_urlopen_maps_to_typed_credential_fault_without_secret(monkeypatch):
-    """A header-validation ValueError embedding the token becomes a typed
-    non-retryable `http_401` with the token absent from message, repr,
-    traceback, cause and context."""
-    token = "ghp_clean-secret-token\nX"  # noqa: S105 (header-injection fixture)
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+@pytest.mark.parametrize(
+    "token",
+    [
+        "ghp_clean-secret-token\nX",
+        "ghp_clean-secret-token\rX",
+        "ghp_clean-secret-token\x00X",
+        "ghp_token\x1fX",
+        "ghp_token\x7fX",
+        "ghp_cléan-secret-token",
+    ],
+)
+def test_invalid_authorization_header_maps_to_typed_credential_fault_without_secret(
+    monkeypatch, token, header_name
+):
+    """An unusable bearer token (CR/LF, control, non-ASCII) is rejected
+    before `Request`/`urlopen` as a typed non-retryable `http_401` with the
+    token absent from message, repr, traceback, cause and context — for
+    any case variant of the case-insensitive `Authorization` header name."""
 
-    def open_with_bad_header(request, timeout=None):
-        auth = request.get_header("Authorization") or ""
-        raise ValueError(f"Invalid header value {auth!r}")
+    def fail_transport(*args, **kwargs):
+        raise AssertionError("transport must not run for an invalid credential header")
 
-    monkeypatch.setattr(worker_handler, "urlopen", open_with_bad_header)
+    monkeypatch.setattr(worker_handler, "Request", fail_transport)
+    monkeypatch.setattr(worker_handler, "urlopen", fail_transport)
     with pytest.raises(GitHubError) as exc_info:
         _default_github_transport(
             "POST",
             "https://api.github.com/repos/o/r/issues/1/comments",
-            {"Authorization": f"Bearer {token}"},
+            {header_name: f"Bearer {token}"},
             b"{}",
         )
     exc = exc_info.value
@@ -626,14 +642,102 @@ def test_valueerror_from_urlopen_maps_to_typed_credential_fault_without_secret(m
     assert exc.__context__ is None
 
 
-def test_valueerror_from_request_construction_maps_to_typed_fault(monkeypatch):
-    """Request-construction ValueError is contained the same way."""
-    token = "ghp_clean-secret-token\nX"  # noqa: S105 (header-injection fixture)
+@pytest.mark.parametrize("header_value", [b"Bearer tokens", None, 123])
+def test_non_string_authorization_header_maps_to_typed_credential_fault(monkeypatch, header_value):
+    """A non-string Authorization value is rejected as the same typed
+    non-retryable `http_401` instead of a raw TypeError/AttributeError."""
+
+    def fail_transport(*args, **kwargs):
+        raise AssertionError("transport must not run for an invalid credential header")
+
+    monkeypatch.setattr(worker_handler, "Request", fail_transport)
+    monkeypatch.setattr(worker_handler, "urlopen", fail_transport)
+    with pytest.raises(GitHubError) as exc_info:
+        _default_github_transport(
+            "POST",
+            "https://api.github.com/repos/o/r/issues/1/comments",
+            {"Authorization": header_value},
+            b"{}",
+        )
+    exc = exc_info.value
+    assert type(exc) is GitHubError
+    assert exc.status == 401
+    assert exc.error_class == "http_401"
+    assert is_retryable(exc) is False
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+
+
+def test_printable_ascii_boundary_authorization_header_reaches_transport(monkeypatch):
+    """The printable-ASCII boundary bytes 0x20 (space) and 0x7e ('~') are
+    accepted and reach transport instead of raising the credential fault."""
+    token = "ghp_token ~"  # noqa: S105 (boundary fixture with space and '~')
+    seen = {}
+
+    def fake_request(url, data=None, headers=None, method=None):
+        seen["headers"] = dict(headers)
+        return object()
+
+    response = _UrlopenResponse(200, b"{}")
+    monkeypatch.setattr(worker_handler, "Request", fake_request)
+    monkeypatch.setattr(worker_handler, "urlopen", lambda request, timeout=None: response)
+    status, body, headers = _default_github_transport(
+        "GET",
+        "https://api.github.com/repos/o/r/issues/1/comments",
+        {"Authorization": f"Bearer {token}"},
+        None,
+    )
+    assert (status, body, headers) == (200, b"{}", {})
+    assert seen["headers"]["Authorization"] == f"Bearer {token}"
+    assert " " in seen["headers"]["Authorization"]
+    assert "~" in seen["headers"]["Authorization"]
+
+
+def test_unrelated_valueerror_from_request_construction_maps_to_transport_error(monkeypatch):
+    """A non-credential ValueError from `Request` construction is a
+    retryable `transport_error`, never a credential fault."""
 
     def bad_request(*args, **kwargs):
-        raise ValueError(f"Invalid header value Bearer {token}")
+        raise ValueError("unrelated request construction fault")
 
     monkeypatch.setattr(worker_handler, "Request", bad_request)
+    with pytest.raises(GitHubError) as exc_info:
+        _default_github_transport(
+            "POST",
+            "https://api.github.com/repos/o/r/issues/1/comments",
+            {"Authorization": "Bearer ghp_valid-token"},
+            b"{}",
+        )
+    exc = exc_info.value
+    assert type(exc) is GitHubError
+    assert exc.status is None
+    assert exc.error_class == "transport_error"
+    assert is_retryable(exc) is True
+    assert _notice_trigger(exc) is NoticeTrigger.TRANSIENT
+    assert exc.__cause__ is None
+    assert exc.__suppress_context__ is True
+    rendered = "".join(traceback.format_exception(exc))
+    assert "unrelated request construction fault" not in rendered
+    assert "ghp_valid-token" not in str(exc) + repr(exc) + rendered
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("unrelated transport fault"),
+        UnicodeEncodeError("ascii", "https://api.github.com/é", 0, 1, "not in range(128)"),
+    ],
+)
+def test_unrelated_valueerror_from_urlopen_maps_to_retryable_transport_error(monkeypatch, error):
+    """Any non-credential ValueError escaping `urlopen` (unrelated parse
+    fault, non-ASCII URL path) is retryable `transport_error`, never the
+    old broad catch-all `http_401`."""
+    token = "ghp_valid-token"  # noqa: S105 (fake fixture)
+
+    def open_with_fault(request, timeout=None):
+        raise error
+
+    monkeypatch.setattr(worker_handler, "urlopen", open_with_fault)
     with pytest.raises(GitHubError) as exc_info:
         _default_github_transport(
             "POST",
@@ -642,34 +746,68 @@ def test_valueerror_from_request_construction_maps_to_typed_fault(monkeypatch):
             b"{}",
         )
     exc = exc_info.value
-    assert exc.status == 401
-    assert exc.error_class == "http_401"
-    rendered = "".join(traceback.format_exception(exc))
-    assert token not in str(exc) + repr(exc) + rendered
+    assert type(exc) is GitHubError
+    assert exc.status is None
+    assert exc.error_class == "transport_error"
+    assert is_retryable(exc) is True
+    assert _error_class(exc) == "transport_error"
+    assert _notice_trigger(exc) is NoticeTrigger.TRANSIENT
     assert exc.__cause__ is None
-    assert exc.__context__ is None
+    assert exc.__suppress_context__ is True
+    rendered = "".join(traceback.format_exception(exc))
+    assert str(error) not in rendered
+    assert token not in str(exc) + repr(exc) + rendered
 
 
-def test_newline_token_worker_boundary_is_typed_without_secret(monkeypatch, caplog):
+def test_unrelated_valueerror_worker_boundary_is_retry_queued(monkeypatch):
+    """End-to-end: an unrelated `ValueError` from the production transport
+    surfaces at the worker boundary as retryable `transport_error` →
+    `retry_queued`, never `discarded_error`."""
+    monkeypatch.setenv("WORK_QUEUE_URL", QUEUE_URL)
+    posts = []
+
+    def open_github(request, timeout=None):
+        if request.get_method() == "POST":
+            posts.append(request)
+            if len(posts) == 1:
+                raise ValueError("unrelated transport fault")
+            return _UrlopenResponse(201, json.dumps({"id": NOTICE_ID}).encode())
+        return _UrlopenResponse(200, b"[]")
+
+    monkeypatch.setattr(worker_handler, "urlopen", open_github)
+    h = _Harness(meta=[(200, SHA_B)])
+    with pytest.raises(GitHubError) as exc_info:
+        h.run(_envelope(), use_production_github=True, receive_count="1")
+    exc = exc_info.value
+    assert type(exc) is GitHubError
+    assert exc.status is None
+    assert exc.error_class == "transport_error"
+    assert is_retryable(exc) is True
+    (line,) = h.log_lines()
+    assert line["status"] == "retry_queued"
+    assert line["error_class"] == "transport_error"
+    assert line["failure_notice_published"] == "true"
+
+
+def test_newline_token_worker_boundary_rejected_without_secret(monkeypatch, caplog):
     """End-to-end: a CR/LF bearer token never escapes as ValueError and
-    never reaches a log line or sink event; the record completes as a
-    typed non-retryable auth fault."""
+    never reaches a log line or sink event; config hydration rejects it as
+    a typed non-retryable fault before transport."""
     token = "ghp_clean\nX"  # noqa: S105 (header-injection fixture)
     values = dict(SSM_VALUES)
     values["/pr-reviewer/github-token"] = token
 
-    def open_with_bad_header(request, timeout=None):
-        auth = request.get_header("Authorization") or ""
-        raise ValueError(f"Invalid header value {auth!r}")
+    def fail_transport(*args, **kwargs):
+        raise AssertionError("transport must not run for an invalid credential header")
 
-    monkeypatch.setattr(worker_handler, "urlopen", open_with_bad_header)
+    monkeypatch.setattr(worker_handler, "urlopen", fail_transport)
     caplog.set_level("INFO", logger="worker_handler")
     h = _Harness(meta=[(200, SHA_B)], ssm_values=values)
     result = h.run(_envelope(), use_production_github=True)
     assert result == {"ok": True, "results": ["discarded_error"]}
     (line,) = h.log_lines()
     assert line["status"] == "discarded_error"
-    assert line["error_class"] == "http_401"
+    assert line["error_class"] == "config_github_token_bad_chars"
     assert token not in json.dumps(h.sink)
     assert "ghp_clean" not in caplog.text
 
