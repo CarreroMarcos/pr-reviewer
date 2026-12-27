@@ -448,6 +448,109 @@ def test_distinct_live_lease_still_blocks_after_dead_id_clear():
     assert "comment_id" not in table.items[PK]
 
 
+# --- issue 3: truncated listing (MAX_PAGES full) must fail closed ---
+
+
+def _full_pages(count, *, start=10_000):
+    """`count` full (PER_PAGE-entry) plain pages with distinct ids."""
+    pages = []
+    next_id = start
+    for _ in range(count):
+        pages.append([{"id": next_id + i, "body": "plain"} for i in range(PER_PAGE)])
+        next_id += PER_PAGE
+    return pages
+
+
+def test_truncated_listing_with_live_marker_on_page_11_fails_closed():
+    """>1000 comments: 10 full pages with the live canonical comment on page
+    11 (stored comment_id 2041). The truncated listing must NOT be mistaken
+    for proof of death: fail closed with `list_truncated`, never clear the
+    stored id, never POST a second canonical comment, never retry the loop."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW + 100, comment=2041)
+    table.items[PK]["status"] = "ACTIVE"
+    pages = _full_pages(10)
+    page11 = [_comment(2041)]  # live canonical marker sits beyond MAX_PAGES
+    ports = ScriptedPorts(list_rounds=[*pages, page11], post_id=9000)
+    with pytest.raises(ReconcileError) as exc_info:
+        _run(table, ports)
+    assert exc_info.value.error_class == "list_truncated"
+    assert table.updates == []  # no REMOVE / lease / persist
+    assert ports.created == []  # no duplicate canonical POST
+    assert ports.updated == []
+    assert ports.deleted == []
+    assert table.items[PK]["comment_id"] == 2041  # stored live id untouched
+    assert ports.list_calls == list(range(1, 11))  # stopped at MAX_PAGES
+
+
+def test_truncated_listing_with_absent_record_never_posts():
+    """Truncated listing with no stored record still fails closed: direct
+    POST is forbidden when absence of a marker is unproven."""
+    table = FakeTable()
+    pages = _full_pages(10)
+    ports = ScriptedPorts(list_rounds=[*pages, [_comment(2041)]], post_id=9000)
+    with pytest.raises(ReconcileError) as exc_info:
+        _run(table, ports)
+    assert exc_info.value.error_class == "list_truncated"
+    assert table.updates == []
+    assert ports.created == []
+    assert ports.list_calls == list(range(1, 11))
+    assert PK not in table.items
+
+
+def test_ten_full_pages_with_dead_stored_id_fails_closed():
+    """Exactly 1000 comments with no marker and a stored dead id: page 10 is
+    full so the listing is incomplete — clear+POST must not run (the marker
+    could be on page 11), fail closed instead."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW - 5, comment=555)
+    table.items[PK]["status"] = "ACTIVE"
+    ports = ScriptedPorts(list_rounds=_full_pages(10), post_id=100)
+    with pytest.raises(ReconcileError) as exc_info:
+        _run(table, ports)
+    assert exc_info.value.error_class == "list_truncated"
+    assert table.updates == []
+    assert ports.created == []
+    assert ports.updated == []
+    assert table.items[PK]["comment_id"] == 555  # dead id not cleared
+    assert ports.list_calls == list(range(1, 11))
+
+
+def test_truncated_listing_with_marker_found_still_adopts():
+    """A marker found within the first MAX_PAGES pages of a truncated
+    listing is still adopted/PATCHed (only the no-marker case fails closed)."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW + 100)
+    pages = _full_pages(10)
+    pages[0][0] = _comment(5)  # marker on page 1
+    ports = ScriptedPorts(list_rounds=pages)
+    assert _run(table, ports) == 5
+    assert ports.updated == [(5, CONTENT)]
+    assert ports.created == []
+    assert table.items[PK]["comment_id"] == 5
+    assert ports.list_calls == list(range(1, 11))
+
+
+@pytest.mark.parametrize("page10_size", [0, 1, PER_PAGE - 1])
+def test_short_tenth_page_is_complete_and_dead_id_recovery_still_works(page10_size):
+    """Boundary: 9 full pages followed by a short 10th page ends the listing
+    as COMPLETE. With no marker, dead-id clear + creation lease + POST
+    recovery still work as before."""
+    table = FakeTable()
+    _seed(table, owner=GUID_A, until=NOW + 100, comment=555)
+    table.items[PK]["status"] = "ACTIVE"
+    page10 = [{"id": 50_000 + i, "body": "plain"} for i in range(page10_size)]
+    ports = ScriptedPorts(
+        list_rounds=[*_full_pages(9), page10, [_comment(100)]],
+        post_id=100,
+    )
+    assert _run(table, ports) == 100
+    assert ports.created == [CONTENT]
+    assert table.items[PK]["comment_id"] == 100
+    assert _CLEAR_COMMENT_WITH_OWNER in table.updates
+    assert ports.list_calls == [*range(1, 11), 1]
+
+
 # --- issue 1: post-write faults never mask a successful write ---
 
 
