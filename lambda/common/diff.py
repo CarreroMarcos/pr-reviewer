@@ -424,8 +424,10 @@ def fetch_diff(
 
     Pagination stops at the meta `changed_files` count when available
     (exact-multiple PRs avoid an extra empty GET), then at a short page, the
-    `MAX_FILES` cap, or the page safety cap. Stopping at a cap, or receiving
-    fewer files than `changed_files`, sets `truncated=True` even when the
+    `MAX_FILES` cap, or the page safety cap. Reaching `MAX_FILES` sets
+    `truncated=True` when the meta count says more remain or, if the count is
+    unknown, when a one-page probe finds leftover entries. Receiving fewer
+    files than `changed_files` also sets `truncated=True`, even when the
     fetched subset itself fits `apply_budget`.
 
     Raises `DiffError` with the same field/reason contract as
@@ -445,7 +447,9 @@ def fetch_diff(
         # empty /files GET when the PR has an exact multiple of per_page).
         if changed_files is not None and len(raw) >= changed_files:
             break
-        if len(raw) >= MAX_FILES:
+        at_file_cap = len(raw) >= MAX_FILES
+        if at_file_cap and (changed_files is not None or page >= MAX_FILE_PAGES):
+            # Known count still exceeds fetched, or no budget to probe.
             fetch_truncated = True
             break
         if page >= MAX_FILE_PAGES:
@@ -461,8 +465,18 @@ def fetch_diff(
         except (ValueError, UnicodeDecodeError):
             raise DiffError("files", "bad_shape") from None
         batch = parse_files(payload)
+        if at_file_cap:
+            # Unknown meta count at the exact cap: probe one page to
+            # distinguish a complete diff from leftover files.
+            if batch:
+                fetch_truncated = True
+            break
         raw.extend(batch)
-        if len(batch) < FILES_PER_PAGE:
+        if len(raw) > MAX_FILES:
+            # Over-delivery past the requested page size/fetch cap.
+            fetch_truncated = True
+            break
+        if len(batch) != FILES_PER_PAGE:
             break
     if changed_files is not None and len(raw) < changed_files:
         fetch_truncated = True
