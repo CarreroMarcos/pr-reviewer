@@ -308,7 +308,7 @@ def test_connect_timeout_is_2s():
 
 
 def test_read_timeout_defaults_to_240s_after_connect(monkeypatch):
-    monkeypatch.delenv("GLM_READ_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("SOCKET_READ_TIMEOUT_S", raising=False)
     seen = []
     invoke(_connection_factory=make_factory(seen=seen))
     assert seen[0].sock.settimeout_calls == [240]
@@ -482,6 +482,33 @@ def test_non_string_endpoint_is_bad_endpoint_today():
 def test_endpoint_without_host_is_bad_endpoint_today():
     with pytest.raises(LlmError) as exc_info:
         invoke(endpoint="https:///no-host-here")
+    assert exc_info.value.error_class == "bad_endpoint"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://llm.example.test:not-a-port/v1/chat/completions",
+        "https://llm.example.test:99999/v1/chat/completions",
+        "https://llm.example.test/v1/chat/completions ",
+        " https://llm.example.test/v1/chat/completions",
+        "https://llm.example.test/v1/chat completions",
+    ],
+)
+def test_malformed_endpoint_port_or_whitespace_is_bad_endpoint(endpoint):
+    """Bad ports must not escape as raw ValueError, and whitespace-bearing
+    endpoints must not reach http.client as transient InvalidURL."""
+    with pytest.raises(LlmError) as exc_info:
+        invoke(endpoint=endpoint)
+    assert exc_info.value.error_class == "bad_endpoint"
+
+
+def test_invalid_url_construction_is_bad_endpoint_not_transient():
+    """`http.client.InvalidURL` is deterministic caller/config fault —
+    classified permanent `bad_endpoint`, never retryable `connection_error`."""
+    factory = make_factory(behavior={"raise_on_request": http_client.InvalidURL("invalid path")})
+    with pytest.raises(LlmError) as exc_info:
+        invoke(_connection_factory=factory)
     assert exc_info.value.error_class == "bad_endpoint"
 
 

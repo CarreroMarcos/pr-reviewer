@@ -58,7 +58,8 @@ class ConfigError(ValueError):
     """Typed config rejection: `field` names the logical parameter
     (`github_token`, `glm_api_key`, `glm_model`, `glm_endpoint`),
     `reason` is a machine-readable code (`missing`,
-    `empty`, `bad_scheme`, `bad_host`). Never carries secret values."""
+    `empty`, `bad_scheme`, `bad_host`, `bad_whitespace`). Never carries
+    secret values."""
 
     def __init__(self, field: str, reason: str) -> None:
         self.field = field
@@ -118,12 +119,29 @@ class ConfigProvider:
 
     def get(self) -> AppConfig:
         """Return the cached config, re-fetching on cold start, TTL expiry,
-        or after `invalidate()`/`bust()`. A backwards clock (negative
-        elapsed) simply yields no refetch — accepted; no spec governs
-        clock behavior, so this documents rather than fixes it."""
+        or after `invalidate()`/`bust()`.
+
+        A TTL refresh failure (SSM outage or a bad refreshed value) falls
+        back to the last good cached config so a warm container that
+        already hydrated good config keeps serving it; the fetch timestamp
+        is not advanced, so a later `get()` re-attempts the refresh. Cold
+        start and post-`invalidate()`/`bust()` fetches have no cached value
+        to fall back to and still propagate — the 401 path must observe
+        the refresh failure instead of serving rejected credentials.
+
+        A backwards clock (negative elapsed) simply yields no refetch —
+        accepted; no spec governs clock behavior, so this documents
+        rather than fixes it."""
         now = self._clock()
-        if self._cached is None or (now - self._fetched_at) >= TTL_SECONDS:
+        if self._cached is None:
             self._cached = self._fetch()
+            self._fetched_at = now
+        elif (now - self._fetched_at) >= TTL_SECONDS:
+            try:
+                fresh = self._fetch()
+            except Exception:  # noqa: BLE001 (serve stale on TTL refresh failure)
+                return self._cached
+            self._cached = fresh
             self._fetched_at = now
         return self._cached
 
@@ -161,6 +179,12 @@ class ConfigProvider:
         )
 
     def _check_endpoint(self, endpoint: str) -> None:
+        # Raw whitespace (trailing-space typo, newline, embedded space) is
+        # invalid in a URL and would otherwise survive hydration to surface
+        # as an http.client.InvalidURL at call time; reject it permanently
+        # at config validation instead.
+        if any(ch.isspace() for ch in endpoint):
+            raise ConfigError("glm_endpoint", "bad_whitespace")
         parts = urlsplit(endpoint)
         if parts.scheme.lower() != "https":
             raise ConfigError("glm_endpoint", "bad_scheme")

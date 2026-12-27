@@ -211,7 +211,7 @@ def test_429_without_1302_stays_http_429():
 def test_read_timeout_s_default_resolved_exactly_once(monkeypatch):
     """The `_read_timeout_s()` default is evaluated at most once per call —
     one resolution at entry feeds both the default and the socket."""
-    monkeypatch.delenv("GLM_READ_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("SOCKET_READ_TIMEOUT_S", raising=False)
     calls = []
     real = llm._read_timeout_s
 
@@ -229,7 +229,7 @@ def test_read_timeout_s_default_resolved_exactly_once(monkeypatch):
 def test_read_timeout_s_override_sets_socket_timeout(monkeypatch):
     """Override: the passed value wins over env, and no
     env resolution happens on the override path."""
-    monkeypatch.setenv("GLM_READ_TIMEOUT_S", "300")
+    monkeypatch.setenv("SOCKET_READ_TIMEOUT_S", "300")
     calls = []
     real = llm._read_timeout_s
 

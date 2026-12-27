@@ -584,7 +584,7 @@ def test_off_loop_resolved_timeout_and_stripped_effort(monkeypatch):
         return real()
 
     monkeypatch.setattr(llm_mod, "_read_timeout_s", counting)
-    monkeypatch.delenv("GLM_READ_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("SOCKET_READ_TIMEOUT_S", raising=False)
     call = ScriptedSynth(("ok", "c"))
     invoke(call, cfg=make_cfg(reasoning_effort="  low\t"))
     assert len(calls) == 1

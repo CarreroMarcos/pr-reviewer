@@ -53,9 +53,12 @@ class FakeSSM:
     def __init__(self, values):
         self.values = dict(values)
         self.calls = []
+        self.fail = False
 
     def get_parameters(self, Names, WithDecryption=False):  # noqa: N803 (boto3 shape)
         self.calls.append({"Names": list(Names), "WithDecryption": WithDecryption})
+        if self.fail:
+            raise OSError("ssm unavailable")
         params = [
             {"Name": name, "Value": self.values[name]} for name in Names if name in self.values
         ]
@@ -183,6 +186,25 @@ def test_endpoint_missing_path_still_validates_host():
     assert config.glm_endpoint == "https://llm.example.com"
 
 
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://llm.example.com/v1 ",
+        " https://llm.example.com/v1",
+        "https://llm.example.com/v1\n",
+        "https://llm.example.com/v 1",
+    ],
+)
+def test_endpoint_rejects_whitespace(endpoint):
+    """Trailing-space/embedded-whitespace typos fail permanently at config
+    hydration instead of surfacing as transient InvalidURL at call time."""
+    _rejected(
+        _provider(FakeSSM(_values(endpoint=endpoint)), FakeClock()),
+        "glm_endpoint",
+        "bad_whitespace",
+    )
+
+
 # --- typed rejections ----------------------------------------------------
 
 
@@ -274,3 +296,51 @@ def test_access_exactly_at_ttl_refetches():
     provider.get()
 
     assert len(ssm.calls) == 2
+
+
+# --- TTL refresh failure: serve stale last-good config --------------------
+
+
+def test_ttl_refresh_failure_serves_last_good_cached_config():
+    ssm = FakeSSM(_values())
+    clock = FakeClock()
+    provider = _provider(ssm, clock)
+    first = provider.get()
+
+    clock.advance(TTL_SECONDS + 1)
+    ssm.fail = True
+    stale = provider.get()
+
+    assert stale is first
+    assert len(ssm.calls) == 2
+    # Timestamp was not advanced: a later get retries the refresh.
+    ssm.fail = False
+    ssm.values[GLM_MODEL] = "glm-5.3-flash-rotated"
+    fresh = provider.get()
+    assert fresh.glm_model == "glm-5.3-flash-rotated"
+    assert len(ssm.calls) == 3
+
+
+def test_ttl_refresh_config_error_serves_last_good_cached_config():
+    ssm = FakeSSM(_values())
+    clock = FakeClock()
+    provider = _provider(ssm, clock)
+    first = provider.get()
+
+    clock.advance(TTL_SECONDS + 1)
+    ssm.values[GLM_ENDPOINT] = "http://llm.example.com/v1"
+    assert provider.get() is first
+
+
+@pytest.mark.parametrize("method", ["invalidate", "bust"])
+def test_invalidate_clears_cache_so_refresh_failure_propagates(method):
+    """Explicit 401 cache-bust must not fall back to the rejected config."""
+    ssm = FakeSSM(_values())
+    clock = FakeClock()
+    provider = _provider(ssm, clock)
+    provider.get()
+
+    getattr(provider, method)()
+    ssm.fail = True
+    with pytest.raises(OSError):
+        provider.get()

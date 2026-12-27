@@ -8,7 +8,7 @@ hydration (`common.config`), but this module performs no SSM access
 itself — the worker injects the hydrated values, keeping the client pure.
 
 Timeout policy (ARCHITECTURE.md §2.3): connect 2 s, read env-configurable
-(`GLM_READ_TIMEOUT_S`, default 240 s, clamped to [30, 600] — see
+(`SOCKET_READ_TIMEOUT_S`, default 240 s, clamped to [30, 600] — see
 `_read_timeout_s`) with an explicit per-call `read_timeout_s` override
 (resolved once at entry, applied at the socket switch below). stdlib
 exposes a single socket timeout, so the connection is opened with
@@ -51,12 +51,15 @@ USER_AGENT = "serverless-pr-reviewer/1.0"
 CONNECT_TIMEOUT_S = 2
 # Default server-wait budget (s): observed endpoint latency straddles a
 # 45 s budget, so the default covers the observed p99 with headroom.
-# Override per deploy via `GLM_READ_TIMEOUT_S`; resolved at request
-# time (not import time) so tests can monkeypatch cleanly.
+# Override per deploy via `SOCKET_READ_TIMEOUT_S` (one of the 12 declared
+# multi-agent env knobs, pinned in terraform/compute.tf); resolved at
+# request time (not import time) so tests can monkeypatch cleanly. The
+# deployed 240 s default is <= the 300 s wave window, so a wave-expired
+# abandoned pool thread is bounded inside the window.
 DEFAULT_READ_TIMEOUT_S = 240
 READ_TIMEOUT_MIN_S = 30
 READ_TIMEOUT_MAX_S = 600
-READ_TIMEOUT_ENV_VAR = "GLM_READ_TIMEOUT_S"
+READ_TIMEOUT_ENV_VAR = "SOCKET_READ_TIMEOUT_S"
 
 # Thinking portability gate: the `"thinking": {"type": "disabled"}`
 # payload key is GLM-specific and is sent ONLY when the model looks like
@@ -120,11 +123,11 @@ def _default_factory(host: str, port: int, *, timeout: int) -> http.client.HTTPS
 def _read_timeout_s() -> int:
     """Resolve the read (server-wait) budget in seconds, at request time.
 
-    `GLM_READ_TIMEOUT_S` parsed as int; missing/unparseable → the
-    documented default; clamped to `[READ_TIMEOUT_MIN_S,
-    READ_TIMEOUT_MAX_S]`. Import-time resolution would freeze the value
-    for the container lifetime — request-time keeps env-override and
-    test monkeypatching clean.
+    `SOCKET_READ_TIMEOUT_S` (the declared multi-agent knob, terraform
+    pinned) parsed as int; missing/unparseable → the documented default;
+    clamped to `[READ_TIMEOUT_MIN_S, READ_TIMEOUT_MAX_S]`. Import-time
+    resolution would freeze the value for the container lifetime —
+    request-time keeps env-override and test monkeypatching clean.
     """
     try:
         value = int(os.environ.get(READ_TIMEOUT_ENV_VAR, ""))
@@ -136,13 +139,23 @@ def _read_timeout_s() -> int:
 def _split_endpoint(endpoint: Any) -> tuple[str, int, str]:
     if not isinstance(endpoint, str):
         raise LlmError("bad_endpoint")
-    parts = urlsplit(endpoint)
-    if parts.scheme.lower() != "https":
+    # Raw whitespace is never valid in a URL (trailing-space config typo);
+    # reject it as a permanent caller fault instead of letting it surface
+    # later as an http.client.InvalidURL misclassified as transient.
+    if any(ch.isspace() for ch in endpoint):
         raise LlmError("bad_endpoint")
-    host = parts.hostname or ""
-    if not host:
-        raise LlmError("bad_endpoint")
-    port = parts.port or 443
+    try:
+        parts = urlsplit(endpoint)
+        if parts.scheme.lower() != "https":
+            raise LlmError("bad_endpoint")
+        host = parts.hostname or ""
+        if not host:
+            raise LlmError("bad_endpoint")
+        # `parts.port` raises ValueError for non-numeric/out-of-range ports;
+        # contain it as a typed permanent bad_endpoint.
+        port = parts.port or 443
+    except ValueError:
+        raise LlmError("bad_endpoint") from None
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
@@ -397,6 +410,24 @@ def review_diff(
             },
         )
         raise LlmError("invalid_key") from None
+    except http.client.InvalidURL:
+        # Request-construction fault (malformed path/URL escaping the
+        # pre-flight `_split_endpoint` checks): deterministic caller/config
+        # fault, NEVER transient `connection_error` (which would burn queue
+        # redeliveries and DLQ on a typo).
+        elapsed_ms = max(0, int((clock() - start) * 1000))
+        logger.warning(
+            "llm_review",
+            extra={
+                "status": "llm_error",
+                "error_class": "bad_endpoint",
+                "duration_ms": elapsed_ms,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+        )
+        raise LlmError("bad_endpoint") from None
     except http.client.HTTPException:
         # Transport faults escaping the typed handlers above (BadStatusLine,
         # IncompleteRead). Ordered AFTER `OSError` deliberately:

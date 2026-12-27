@@ -571,7 +571,7 @@ def test_off_loop_call_and_resolved_timeout(monkeypatch):
         return real()
 
     monkeypatch.setattr(llm_mod, "_read_timeout_s", counting)
-    monkeypatch.delenv("GLM_READ_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("SOCKET_READ_TIMEOUT_S", raising=False)
     call = ScriptedVerifierCall(("ok", {"verified": [], "killed": [], "escalated": []}))
     result_of(call, candidates=[])
     assert len(calls) == 1
@@ -712,6 +712,18 @@ def test_invalid_response_twice_fails_loud():
     failed = failed_events(captured, "verification_failed")
     assert len(failed) == 1
     assert failed[0]["error_class"] == "invalid_response"
+
+
+def test_attempt_two_failure_reports_total_stage_elapsed_latency():
+    """The final failed attempt's event carries total stage elapsed time
+    (both attempts), not just attempt-2's leg latency."""
+    call = SequentialVerifierCall([("sleep_raw", 0.2, BAD_JSON), ("sleep_raw", 0.2, BAD_JSON)])
+    captured = []
+    with pytest.raises(FanoutDegraded):
+        invoke(call, candidates=ONE_CANDIDATE, events=captured)
+    failed = failed_events(captured, "verification_failed")
+    assert len(failed) == 1
+    assert failed[0]["latency_ms"] >= 300
 
 
 def test_invalid_shape_reasks_once_then_succeeds():

@@ -574,9 +574,17 @@ def test_all_401_wave_maps_to_all_specialists_failed():
         "all_specialists_failed",
         "wave",
     )
-    degraded = events_of_type(events, "degraded_to_single_pass")
-    assert len(degraded) == 1
-    assert degraded[0]["reason"] == "all_specialists_failed"
+    # The sequencer/stages emit no terminal degraded event; the review
+    # closure in worker_handler owns the single degraded_to_single_pass.
+    assert events_of_type(events, "degraded_to_single_pass") == []
+
+
+def test_non_positive_concurrency_fails_typed_before_dispatch():
+    double = ScriptedFanoutCall()
+    with pytest.raises(FanoutDegraded) as exc_info:
+        invoke(double, cfg=make_cfg(fanout_concurrency=0))
+    assert (exc_info.value.reason, exc_info.value.failed_stage) == ("invalid_config", "wave")
+    assert double.calls == []
 
 
 def test_verifier_failure_propagates_and_synth_never_runs():

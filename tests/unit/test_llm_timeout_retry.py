@@ -1,6 +1,6 @@
 """LLM read-timeout configurability + one budgeted in-executor retry.
 
-`common.llm._read_timeout_s` resolves `GLM_READ_TIMEOUT_S` at request
+`common.llm._read_timeout_s` resolves `SOCKET_READ_TIMEOUT_S` at request
 time (default 240, clamped to [30, 600]); `worker_handler._call_llm`
 re-invokes EXACTLY ONCE on `LlmError("timeout")` when the remaining
 Lambda budget covers read_timeout + 90 s headroom — immediately, no
@@ -97,9 +97,9 @@ def invoke_llm(**overrides):
 def read_timeout_seen(monkeypatch, env_value):
     """Run one stubbed call and return the socket read timeout applied."""
     if env_value is None:
-        monkeypatch.delenv("GLM_READ_TIMEOUT_S", raising=False)
+        monkeypatch.delenv("SOCKET_READ_TIMEOUT_S", raising=False)
     else:
-        monkeypatch.setenv("GLM_READ_TIMEOUT_S", env_value)
+        monkeypatch.setenv("SOCKET_READ_TIMEOUT_S", env_value)
     seen = []
 
     def factory(host, port, *, timeout):
@@ -150,7 +150,18 @@ def test_read_timeout_constants_document_default():
     assert llm.DEFAULT_READ_TIMEOUT_S == 240
     assert llm.READ_TIMEOUT_MIN_S == 30
     assert llm.READ_TIMEOUT_MAX_S == 600
-    assert llm.READ_TIMEOUT_ENV_VAR == "GLM_READ_TIMEOUT_S"
+    assert llm.READ_TIMEOUT_ENV_VAR == "SOCKET_READ_TIMEOUT_S"
+
+
+def test_read_timeout_is_the_declared_knob_and_fits_the_wave_window():
+    """The live read-timeout env var is the declared multi-agent knob,
+    shares its default, and the default stays inside the wave window so a
+    wave-expired abandoned pool thread cannot outlive the window."""
+    from common.config import DEFAULT_SOCKET_READ_TIMEOUT_S, DEFAULT_WAVE_WAIT_FOR_S
+
+    assert llm.READ_TIMEOUT_ENV_VAR == "SOCKET_READ_TIMEOUT_S"
+    assert llm.DEFAULT_READ_TIMEOUT_S == DEFAULT_SOCKET_READ_TIMEOUT_S
+    assert llm.DEFAULT_READ_TIMEOUT_S <= DEFAULT_WAVE_WAIT_FOR_S
 
 
 # --- worker single-pass retry -------------------------------------------------
@@ -422,7 +433,7 @@ def test_401_then_two_timeouts_raise_after_three_invocations(caplog):
 def test_retry_gate_uses_request_time_read_timeout(monkeypatch, caplog):
     """Same remaining budget retries under a small env read timeout but
     not under the default — the gate resolves `_read_timeout_s()` live."""
-    monkeypatch.setenv("GLM_READ_TIMEOUT_S", "30")
+    monkeypatch.setenv("SOCKET_READ_TIMEOUT_S", "30")
     with caplog.at_level(logging.WARNING, logger="worker_handler"):
         content, seen = _run_review(
             script=[_timeout(), *_ok_script()], remaining_ms=(30 + 90) * 1000
@@ -430,6 +441,6 @@ def test_retry_gate_uses_request_time_read_timeout(monkeypatch, caplog):
     assert REVIEW_BODY.strip() in content
     assert len(seen) == 2
 
-    monkeypatch.delenv("GLM_READ_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("SOCKET_READ_TIMEOUT_S", raising=False)
     with pytest.raises(LlmError):
         _run_review(script=[_timeout()], remaining_ms=(30 + 90) * 1000)
