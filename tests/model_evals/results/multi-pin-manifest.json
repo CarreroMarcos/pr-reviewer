@@ -1,6 +1,8 @@
 {
   "artifact": "tests/model_evals/pinned_multi_agent.json",
   "tracked": false,
+  "fixtures_commit": "8b11b53",
+  "pre_registration": "fixtures baseline 8b11b53 (eval-corpus lane A) merges before the new-prompt eval; a new-prompt re-vet must update prompt_vetting_record.json and fixtures._PROMPT_SHAS together",
   "reason": "exceeds check-added-large-files --maxkb=512 (raw 4.9MB, gzip 966KB); capture-box artifact \u2014 this manifest is the durable in-repo pointer",
   "artifact_location": {
     "machine": "mars-net",
@@ -22,7 +24,7 @@
   },
   "reproduction": {
     "full_corpus_pass": {
-      "command": "eval \"$(aws configure export-credentials --format env)\" && uv run --frozen python tests/model_evals/capture_multi_agent.py --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json --force",
+      "command": "AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_multi_agent.py --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json --force",
       "captured_at": "2026-09-28T21:49:21.181333+00:00",
       "wall_s": 3266.8,
       "stats": {
@@ -33,7 +35,7 @@
       "note": "single residual (split_lock_race#0, verifier:invalid_response) \u2014 superseded by the top-up pass below"
     },
     "topup_pass": {
-      "command": "eval \"$(aws configure export-credentials --format env)\" && uv run --frozen python tests/model_evals/capture_multi_agent.py --cases split_lock_race --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json --resume",
+      "command": "AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_multi_agent.py --cases split_lock_race --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json --resume",
       "captured_at": "2026-09-28T21:54:13.862999+00:00",
       "wall_s": 167.0,
       "stats": {
@@ -43,6 +45,14 @@
       },
       "note": "checkpoint deleted pre-run so no pairs were marked completed; harness merge (merged = dict(prior.cases)) replaced split_lock_race only"
     }
+  },
+  "capture_authorization": "authorized operators only: captures read SSM credentials and call the live model on the capture box; CI never runs captures and contributors must not run them without operator authorization",
+  "kill_gate_ruling": {
+    "ruled_at": "2026-12-27",
+    "ruling": "eval-harness-fixes ruling 3",
+    "kills_checked_min": 3,
+    "full_subtle_coverage_required": true,
+    "r7_status": "inconclusive-pending-new-prompt-re-vet"
   },
   "meta_invocations": [
     {
@@ -95,7 +105,7 @@
     "tests/model_evals/results/multi-run-20260928-pin-first-window-15-verifier-errors.json (pre-#138 first window: 15/72 verifier errors)",
     "tests/model_evals/results/multi-run-20260928-window2-36runs-5errored.json (pre-#138 targeted re-run: 5/36)"
   ],
-  "note": "verifier format-fumble rate across windows: 15/72 -> 5/36 -> 1/72 (fixed by PR #138: fence-tolerant parse + one bounded re-ask) | related: pinned_outputs.json naive_aware_datetime retains a capture-time markdown fence (verifier fence-tolerant since #138; scored unaffected \u2014 see PR #139 body) | 2026-09-30 promotion: r7 record (wrongful 0, subtle 0, fidelity 0/0, floors 0, recall_d +0.0185); precision band resolved by T071 mechanics: mean(r6 0.0856, r7 0.1019) = 0.0937 >= 0.08; r6 retained as paired-round evidence (wrongful 1 vs prior-record 3, Mars same-or-better directive 2026-09-29) | kills_checked is capture-dependent by design: the kill gate checks only killed candidates that actually surfaced in the capture (multi_agent_scoring.py:258-260); r7 surfaced 1 and kept it correctly \u2014 0-wrongful is a deterministic bar, not a rate; discrimination evidence: r5-control killed 8 of 14 under unhardened prompts",
+  "note": "verifier format-fumble rate across windows: 15/72 -> 5/36 -> 1/72 (fixed by PR #138: fence-tolerant parse + one bounded re-ask) | related: pinned_outputs.json naive_aware_datetime retains a capture-time markdown fence (verifier fence-tolerant since #138; scored unaffected \u2014 see PR #139 body) | 2026-09-30 promotion: r7 record (wrongful 0, subtle 0, fidelity 0/0, floors 0, recall_d +0.0185); precision band resolved by T071 mechanics: mean(r6 0.0856, r7 0.1019) = 0.0937 >= 0.08; r6 retained as paired-round evidence (wrongful 1 vs prior-record 3, Mars same-or-better directive 2026-09-29) | kills_checked is capture-dependent by design: the kill gate checks only killed candidates that actually surfaced in the capture (multi_agent_scoring.py:258-260); r7 surfaced 1 and kept it correctly \u2014 0-wrongful is a deterministic bar, not a rate; discrimination evidence: r5-control killed 8 of 14 under unhardened prompts | superseded 2026-12-27 (ruling 3, eval-harness-fixes): the kill gate now requires kills_checked >= 3 AND full subtle coverage (subtle_checked == len(subtle_ids) * runs_per_case); capture-dependent kills_checked is no longer a valid pass basis \u2014 r7 is inconclusive pending the new-prompt re-vet",
   "verification_mode": "manual-only: recompute sha256 on the capture box against pin.sha256 \u2014 the artifact is intentionally outside CI reach; no automated check exists",
   "rebaseline_aggregate_scope": "results/baseline.json aggregate intentionally covers the original 13-case set; the 11 corpus additions since then have single-case pins in pinned_outputs.json but no baseline aggregate rows \u2014 extending the aggregate is future capture work"
 }
