@@ -5,7 +5,8 @@ is the render boundary for model-controlled archive bytes:
 every reasoning excerpt, finding field, and raw archive byte passes
 through the JS four-phase span-preserving sanitizer (mirroring
 lambda/common/sanitize.py phase-4 redaction plus the comment path's
-HTML/control neutralization) and reaches the DOM via textContent-backed
+HTML/control neutralization; phase 4 intentionally crosses code spans
+and fenced blocks too) and reaches the DOM via textContent-backed
 nodes only. The replay surface is public: fetches carry no credentials
 and no client-side token storage exists. No third-party assets.
 
@@ -97,6 +98,9 @@ def test_sanitizer_three_phases_present_and_ordered():
         "sanitizer phases out of order — must be fences, inline, neutralize, "
         "restore, redact/neutralize"
     )
+    assert "redactAndNeutralize(restored)" in body.group(1), (
+        "phase 4 must run on the fully restored text (code spans included)"
+    )
 
 
 def test_archive_key_validation_before_interpolation():
@@ -155,6 +159,10 @@ def test_sanitizer_neutralization_semantics():
     assert "on(?:load|click|error|mouseover|focus)" in JS, "event-handler neutralization missing"
     assert "ignore\\s+(all\\s+)?previous\\s+instructions" in JS, (
         "control-directive neutralization missing"
+    )
+    # Doc-comments must state the intentional code-span redaction trade-off.
+    assert "code spans" in JS and "intentionally" in JS, (
+        "phase-4 code-span redaction trade-off must be documented"
     )
 
 

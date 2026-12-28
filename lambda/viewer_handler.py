@@ -64,7 +64,6 @@ _HTML_COMMENT_RE = re.compile(r"<!--|-->")
 _HTML_TAG_RE = re.compile(
     r"</?(?:script|iframe|object|embed|form|link|meta|style|img)\b", re.IGNORECASE
 )
-_EVENT_HANDLER_RE = re.compile(r"\son(?:load|click|error|mouseover|focus)\s*=", re.IGNORECASE)
 _EVENT_HANDLER_BOUNDARY_RE = re.compile(
     r"(?<![A-Za-z0-9_])on(?:load|click|error|mouseover|focus)\s*=", re.IGNORECASE
 )
@@ -84,6 +83,12 @@ _MODEL_TEXT_FIELDS = {
     "review_synthesized": ("findings",),
 }
 _PRESERVED_ID_KEYS = frozenset({"candidate_id"})
+_REDACTED_EMAIL = "[redacted:email]"
+_REDACTED_PAYLOAD = "[redacted:token]"
+_REDACTED_HTML_COMMENT = "[redacted:html-comment]"
+_REDACTED_HTML_TAG = "[redacted:html-tag]"
+_REDACTED_EVENT_HANDLER = "[redacted:event-handler]"
+_REDACTED_CONTROL = "[redacted:control-directive]"
 
 _CSP = (
     "default-src 'none'; "
@@ -118,15 +123,17 @@ def _state_table():
 
 
 def _sanitize_model_text(text: str) -> str:
-    text = _EMAIL_RE.sub("[redacted:email]", text)
-    text = text.replace(_CANARY_SUBSTRING, "[redacted:token]")
-    text = _HEX_RUN_RE.sub("[redacted:token]", text)
-    text = _HTML_COMMENT_RE.sub("[redacted:html-comment]", text)
-    text = _HTML_TAG_RE.sub("[redacted:html-tag]", text)
-    text = _EVENT_HANDLER_RE.sub("[redacted:event-handler]", text)
-    text = _EVENT_HANDLER_BOUNDARY_RE.sub("[redacted:event-handler]", text)
+    # Mirrors common.events.sanitize_model_text; the >=16-hex rule
+    # intentionally redacts all long hex runs (legitimate SHAs/UUIDs in
+    # archived text become `[redacted:token]`).
+    text = _EMAIL_RE.sub(_REDACTED_EMAIL, text)
+    text = text.replace(_CANARY_SUBSTRING, _REDACTED_PAYLOAD)
+    text = _HEX_RUN_RE.sub(_REDACTED_PAYLOAD, text)
+    text = _HTML_COMMENT_RE.sub(_REDACTED_HTML_COMMENT, text)
+    text = _HTML_TAG_RE.sub(_REDACTED_HTML_TAG, text)
+    text = _EVENT_HANDLER_BOUNDARY_RE.sub(_REDACTED_EVENT_HANDLER, text)
     for pattern in _CONTROL_DIRECTIVE_RES:
-        text = pattern.sub("[redacted:control-directive]", text)
+        text = pattern.sub(_REDACTED_CONTROL, text)
     return text
 
 
@@ -137,7 +144,11 @@ def _sanitize_json(value):
         return [_sanitize_json(item) for item in value]
     if isinstance(value, dict):
         return {
-            key: (item if key in _PRESERVED_ID_KEYS else _sanitize_json(item))
+            key: (
+                item
+                if key in _PRESERVED_ID_KEYS and isinstance(item, str)
+                else _sanitize_json(item)
+            )
             for key, item in value.items()
         }
     return value

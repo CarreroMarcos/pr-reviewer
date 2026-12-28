@@ -30,7 +30,7 @@ import uuid
 from typing import Any
 
 from common.sanitize import _EMAIL_RE, _HEX_RUN_RE
-from common.validate import _CONTROL_DIRECTIVE_RES, _EVENT_HANDLER_RE, CANARY_SUBSTRING
+from common.validate import _CONTROL_DIRECTIVE_RES, CANARY_SUBSTRING
 
 EVENT_VERSION = 1
 
@@ -52,9 +52,9 @@ _HTML_COMMENT_RE = re.compile(r"<!--|-->")
 _HTML_TAG_RE = re.compile(
     r"</?(?:script|iframe|object|embed|form|link|meta|style|img)\b", re.IGNORECASE
 )
-# validate's handler pattern requires leading whitespace; the archive
-# boundary also catches a handler at the start of a field or after
-# punctuation (same handler names and placeholder).
+# Superset of validate's handler pattern: the same handler names and
+# placeholder, but also catches a handler at field start or after
+# punctuation (validate's pattern requires leading whitespace).
 _EVENT_HANDLER_BOUNDARY_RE = re.compile(
     r"(?<![A-Za-z0-9_])on(?:load|click|error|mouseover|focus)\s*=", re.IGNORECASE
 )
@@ -72,13 +72,18 @@ def sanitize_model_text(text: str) -> str:
     Mirrors the comment path's phase-4 redaction (emails, canary literal,
     >=16-char hex runs) followed by the same HTML/comment/event-handler/
     control-directive neutralization used by `common.fanout`.
+
+    Intentional trade-off: the >=16-hex rule runs over all archived
+    model text, so legitimate SHAs, UUIDs, and long hex identifiers (or
+    quoted code containing them) are replaced with `[redacted:token]`.
+    This matches the comment path's disclosed limit and prevents a
+    payload token from hiding in a hash-shaped value.
     """
     text = _EMAIL_RE.sub(_REDACTED_EMAIL, text)
     text = text.replace(CANARY_SUBSTRING, _REDACTED_PAYLOAD)
     text = _HEX_RUN_RE.sub(_REDACTED_PAYLOAD, text)
     text = _HTML_COMMENT_RE.sub(_REDACTED_HTML_COMMENT, text)
     text = _HTML_TAG_RE.sub(_REDACTED_HTML_TAG, text)
-    text = _EVENT_HANDLER_RE.sub(_REDACTED_EVENT_HANDLER, text)
     text = _EVENT_HANDLER_BOUNDARY_RE.sub(_REDACTED_EVENT_HANDLER, text)
     for pattern in _CONTROL_DIRECTIVE_RES:
         text = pattern.sub(_REDACTED_CONTROL, text)
@@ -103,7 +108,11 @@ def _sanitize_json(value: Any) -> Any:
         return [_sanitize_json(item) for item in value]
     if isinstance(value, dict):
         return {
-            key: (item if key in _PRESERVED_ID_KEYS else _sanitize_json(item))
+            key: (
+                item
+                if key in _PRESERVED_ID_KEYS and isinstance(item, str)
+                else _sanitize_json(item)
+            )
             for key, item in value.items()
         }
     return value

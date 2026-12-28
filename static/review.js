@@ -27,8 +27,11 @@ var NUL = "\x00";
  *   3.  restoreSpans        — splice the stashed spans back byte-identical
  *   4.  redactAndNeutralize — phase-4 payload-token redaction (emails,
  *       >=16-hex runs) plus HTML/comment/event-handler/control-directive
- *       neutralization (the canary literal stays backend-redacted, never
- *       hardcoded in public JS)
+ *       neutralization, applied to the FULL restored text: code spans
+ *       and fenced blocks are intentionally redacted too (matching the
+ *       backend sanitizer/archive behavior; SHAs/UUIDs/quoted payload
+ *       tokens in code get placeholders). The canary literal stays
+ *       backend-redacted, never hardcoded in public JS.
  * Code spans survive as code; everything else renders as inert text. */
 
 function stashPlaceholder(index) {
@@ -154,8 +157,10 @@ function restoreSpans(prose, stash) {
 
 function redactPayloadTokens(text) {
   // Phase 4 redaction mirrors sanitize.py: emails then >=16-hex runs.
-  // The runtime canary literal is redacted server-side and is
-  // intentionally not embedded in public JS.
+  // Runs on the fully restored text, so code spans/fences are redacted
+  // too (intentional trade-off: SHAs/UUIDs in quoted code get
+  // placeholders). The runtime canary literal is redacted server-side
+  // and is intentionally not embedded in public JS.
   var out = text.replace(
     /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
     "[redacted:email]"
@@ -198,7 +203,8 @@ function redactAndNeutralize(text) {
 
 function sanitizeMarkdown(text) {
   // Total on strings; fails closed on non-strings and on NUL bytes (the
-  // placeholder-collision domain) — mirrors sanitize().
+  // placeholder-collision domain) — mirrors sanitize(). Phase 4 runs
+  // after span restoration and intentionally redacts code spans too.
   if (typeof text !== "string") {
     throw sanitizeError("bad_type");
   }

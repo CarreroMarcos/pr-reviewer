@@ -14,9 +14,12 @@ import pytest
 import viewer_handler
 from common.archive import render_events_jsonl
 from common.events import (
+    _FIELD_SETS,
+    _MODEL_TEXT_FIELDS,
     agent_completed,
     agent_reasoning,
     review_synthesized,
+    sanitize_model_text,
     to_jsonl,
     verification_done,
 )
@@ -292,6 +295,116 @@ def test_events_sanitize_event_non_string_type_unchanged():
     event = {"v": 1, "run_id": RUN_ID, "ts": 1, "type": ["x"], "findings": [EMAIL]}
     assert sanitize_event(event) == event
     assert sanitize_event({"type": {"x": "y"}}) == {"type": {"x": "y"}}
+
+
+def test_structured_candidate_id_is_recursed_and_sanitized():
+    """Only a string scalar candidate_id is preserved unchanged; a
+    structured value must still have nested strings sanitized."""
+    from common.events import sanitize_event
+
+    event = agent_completed(
+        specialty="security",
+        findings_n=1,
+        latency_ms=1,
+        tokens_in=1,
+        tokens_out=1,
+        findings=[
+            _malware_finding(candidate_id={"nested": PAYLOAD}),
+            _malware_finding(candidate_id=[PAYLOAD]),
+            _malware_finding(candidate_id="security:0"),
+        ],
+        run_id=RUN_ID,
+        ts=1,
+    )
+    parsed = json.loads(to_jsonl(event))
+    nested = parsed["findings"][0]["candidate_id"]
+    listed = parsed["findings"][1]["candidate_id"]
+    assert nested["nested"] == sanitize_model_text(PAYLOAD)
+    assert listed == [sanitize_model_text(PAYLOAD)]
+    assert parsed["findings"][2]["candidate_id"] == "security:0"
+    _assert_clean(parsed["findings"][0]["candidate_id"]["nested"])
+    _assert_clean(parsed["findings"][1]["candidate_id"][0])
+    assert sanitize_event(event)["findings"][0]["candidate_id"]["nested"] != PAYLOAD
+
+
+def test_viewer_structured_candidate_id_sanitized(monkeypatch):
+    key = f"runs/{PR}/{SHA}/{RUN_ID}/events.jsonl"
+    line = json.dumps(
+        {
+            "v": 1,
+            "run_id": RUN_ID,
+            "ts": 1,
+            "type": "agent_completed",
+            "findings": [
+                {"candidate_id": {"nested": PAYLOAD}},  # structured id
+                {"candidate_id": [PAYLOAD]},
+                {"candidate_id": "security:0"},  # scalar id preserved
+            ],
+        }
+    )
+    resp = _viewer_get(monkeypatch, key, (line + "\n").encode())
+    assert resp["statusCode"] == 200
+    parsed = json.loads(resp["body"])
+    assert parsed["findings"][0]["candidate_id"]["nested"] == sanitize_model_text(PAYLOAD)
+    assert parsed["findings"][1]["candidate_id"] == [sanitize_model_text(PAYLOAD)]
+    assert parsed["findings"][2]["candidate_id"] == "security:0"
+    _assert_clean(resp["body"])
+
+
+def _pattern_key(pattern):
+    return (pattern.pattern, pattern.flags)
+
+
+def test_viewer_duplicate_sanitizer_matches_common_sources():
+    """viewer_handler duplicates the sanitizer because viewer.zip packages
+    only that module; pin every effective pattern/placeholder/canary/model
+    field map to the common source so drift fails loudly."""
+    from common import events as events_mod
+    from common import sanitize as sanitize_mod
+    from common import validate as validate_mod
+
+    assert viewer_handler._CANARY_SUBSTRING == validate_mod.CANARY_SUBSTRING
+    assert _pattern_key(viewer_handler._EMAIL_RE) == _pattern_key(sanitize_mod._EMAIL_RE)
+    assert _pattern_key(viewer_handler._HEX_RUN_RE) == _pattern_key(sanitize_mod._HEX_RUN_RE)
+    for name in (
+        "_HTML_COMMENT_RE",
+        "_HTML_TAG_RE",
+        "_EVENT_HANDLER_BOUNDARY_RE",
+    ):
+        assert _pattern_key(getattr(viewer_handler, name)) == _pattern_key(
+            getattr(events_mod, name)
+        ), f"viewer {name} drifted from common.events"
+    assert [_pattern_key(p) for p in viewer_handler._CONTROL_DIRECTIVE_RES] == [
+        _pattern_key(p) for p in validate_mod._CONTROL_DIRECTIVE_RES
+    ]
+    for name in (
+        "_REDACTED_EMAIL",
+        "_REDACTED_PAYLOAD",
+        "_REDACTED_HTML_COMMENT",
+        "_REDACTED_HTML_TAG",
+        "_REDACTED_EVENT_HANDLER",
+        "_REDACTED_CONTROL",
+    ):
+        assert getattr(viewer_handler, name) == getattr(events_mod, name), (
+            f"viewer {name} drifted from common.events"
+        )
+    assert viewer_handler._MODEL_TEXT_FIELDS == events_mod._MODEL_TEXT_FIELDS
+    assert viewer_handler._PRESERVED_ID_KEYS == events_mod._PRESERVED_ID_KEYS
+    assert viewer_handler._sanitize_model_text(PAYLOAD) == events_mod.sanitize_model_text(PAYLOAD)
+
+
+def test_model_text_field_map_covers_model_bearing_event_types():
+    """All event types carrying model-derived free text are mapped, and
+    every mapped field exists in the event schema."""
+    assert _MODEL_TEXT_FIELDS == {
+        "agent_reasoning": ("reasoning_excerpt",),
+        "agent_completed": ("findings",),
+        "verification_done": ("verified", "killed", "escalated"),
+        "review_synthesized": ("findings",),
+    }
+    for type_name, fields in _MODEL_TEXT_FIELDS.items():
+        assert type_name in _FIELD_SETS
+        assert set(fields) <= _FIELD_SETS[type_name]
 
 
 def test_viewer_response_headers_on_all_outcomes(monkeypatch):
