@@ -47,6 +47,7 @@ from zoneinfo import ZoneInfo
 from common.diff import DiffResult
 from common.marker import build_marker
 from common.neutralize import neutralize_section
+from common.sanitize import SanitizeError
 from common.validate import ValidationVerdict, validate_comment
 
 # Worker-injected review header stamps in America/Los_Angeles.
@@ -197,7 +198,17 @@ def build_comment(
     form.
     """
     marker = build_marker(repo_full_name, pr_number)
-    body = neutralize_section(review_content.strip()) if isinstance(review_content, str) else ""
+    if isinstance(review_content, str):
+        try:
+            body = neutralize_section(review_content.strip())
+        except SanitizeError:
+            # Fail closed as a deterministic, non-retryable refusal
+            # (same contract as a failing validate gate): NUL bytes are
+            # the sanitizer's placeholder-collision domain, never text
+            # publishable as a review comment.
+            raise AssembleError(ValidationVerdict(False, ("not_text",))) from None
+    else:
+        body = ""
     chunks = [marker]
     if review_number is not None:
         stamp = format_stamp(time() if now is None else now)

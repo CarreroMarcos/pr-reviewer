@@ -252,6 +252,23 @@ def test_whitespace_refusal_is_non_retryable_validation_failure():
     assert "missing_sections" in exc_info.value.verdict.reasons
 
 
+def test_nul_byte_single_pass_refused_as_assemble_error():
+    """A NUL byte trips sanitize()'s fail-closed domain guard; build_comment
+    converts the SanitizeError into the same deterministic AssembleError
+    refusal as a failing validate gate (non-retryable, never generic)."""
+    from common.sanitize import SanitizeError, sanitize
+
+    with pytest.raises(SanitizeError):
+        sanitize("bad\x00content")
+    hostile = review_body().replace(_SUMMARY, _SUMMARY + " bad\x00content")
+    with pytest.raises(assemble.AssembleError) as exc_info:
+        build(body=hostile)
+    exc = exc_info.value
+    assert isinstance(exc, ValueError)
+    assert exc.verdict.ok is False
+    assert exc.verdict.reasons == ("not_text",)
+
+
 # --- review header -----------------------------------------------------------
 # Stamp literals below were computed once via `TZ=America/Los_Angeles date
 # -d @EPOCH "+%b %-d, %-I:%M %p"` and cross-checked against python/zoneinfo.

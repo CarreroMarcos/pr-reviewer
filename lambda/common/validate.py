@@ -136,17 +136,51 @@ class ValidationVerdict:
     reasons: tuple[str, ...] = ()
 
 
-def _top_level_h2_headings(content: str) -> list[tuple[int, int, str]]:
-    """Every top-level `##` ATX heading line as (start, end, name).
+# Markdown code fences (CommonMark): an opening line is a run of >=3
+# backticks (info string must not contain a backtick) or >=3 tildes; a
+# closing line is the same character repeated >= the opening run length
+# with only trailing whitespace.
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+
+
+def _h2_headings(content: str, *, respect_fences: bool) -> list[tuple[int, int, str]]:
+    """Every `##` ATX heading line as (start, end, name).
 
     Only `##` headings starting at column 0 with whitespace/end after the
     hashes count (`###` and `##name` are not top-level `##` headings).
-    Offsets are content offsets; `end` excludes the line terminator.
+    With `respect_fences`, lines inside fenced code blocks (```/~~~
+    fences, including longer fence runs and info strings) are code
+    content, not headings, so a quoted file/config heading inside a
+    fence is ignored. Offsets are content offsets; `end` excludes the
+    line terminator.
     """
     headings: list[tuple[int, int, str]] = []
     offset = 0
+    fence_char: str | None = None
+    fence_len = 0
     for raw in content.splitlines(keepends=True):
         line = raw.rstrip("\r\n")
+        if respect_fences:
+            if fence_char is None:
+                opened = _FENCE_OPEN_RE.match(line)
+                if opened is not None:
+                    marker = opened.group(1)
+                    if not (marker[0] == "`" and "`" in opened.group(2)):
+                        fence_char = marker[0]
+                        fence_len = len(marker)
+                        offset += len(raw)
+                        continue
+            else:
+                closed = _FENCE_CLOSE_RE.match(line)
+                if (
+                    closed is not None
+                    and closed.group(1)[0] == fence_char
+                    and len(closed.group(1)) >= fence_len
+                ):
+                    fence_char = None
+                offset += len(raw)
+                continue
         if line.startswith("##") and not line.startswith("###"):
             rest = line[2:]
             if rest == "" or rest[0] in " \t":
@@ -158,10 +192,16 @@ def _top_level_h2_headings(content: str) -> list[tuple[int, int, str]]:
 def _sections_in_order(content: str) -> tuple[int, int] | None:
     """Return the (findings_start, risk_start) offsets when the comment
     carries EXACTLY the three expected top-level `##` headings in order,
-    else None. Any extra or duplicate `##` heading (e.g. a second spoofed
-    `## Findings` after `## Risk Notes`) rejects; trailing prose or the
-    truncation note (non-heading lines) remain allowed."""
-    headings = _top_level_h2_headings(content)
+    else None. Any extra or duplicate real `##` heading (e.g. a second
+    spoofed `## Findings` after `## Risk Notes`) rejects; trailing prose,
+    the truncation note, and `##` lines inside fenced code blocks remain
+    allowed. Legacy compatibility: when there are NO unfenced headings at
+    all (a reply wrapped entirely in one markdown fence, as retained in
+    pinned single-pass output), headings inside the fence are used; they
+    still must be exactly the three expected ones in order."""
+    headings = _h2_headings(content, respect_fences=True)
+    if not headings:
+        headings = _h2_headings(content, respect_fences=False)
     if [name for _, _, name in headings] != list(_EXPECTED_SECTIONS):
         return None
     return (headings[1][1], headings[2][0])

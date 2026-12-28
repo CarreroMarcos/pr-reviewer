@@ -402,6 +402,62 @@ def test_accept_appended_prose_and_truncation_note_after_risk_notes():
     assert verdict.reasons == ()
 
 
+def test_accept_h2_lines_inside_backtick_fenced_code_block():
+    body = (
+        make_valid() + "\nSee:\n```markdown\n## Heading in quoted file\n\n"
+        "## Findings\n## Risk Notes\n```\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_h2_lines_inside_longer_backtick_fence_variation():
+    body = (
+        make_valid() + "\nSee:\n````markdown\n```\nnested fence\n```\n"
+        "## Heading in quoted file\n````\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_h2_lines_inside_tilde_fenced_code_block():
+    body = make_valid() + "\nSee:\n~~~markdown\n## Heading in quoted file\n## Findings\n~~~\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_reject_real_h2_heading_after_closed_fence():
+    body = (
+        make_valid() + "\nSee:\n```markdown\n## Heading in quoted file\n```\n\n"
+        "## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_accept_legacy_reply_wrapped_entirely_in_one_fence():
+    body = "```markdown\n" + make_valid() + "\n```\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_reject_fully_fenced_reply_with_duplicate_section():
+    spoofed = (
+        "```markdown\n"
+        + make_valid()
+        + "\n## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+        + "```\n"
+    )
+    verdict = check(spoofed)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
 def test_accept_sufficiently_spaced_and_tabbed_section_headings():
     body = (
         f"{build_marker(REPO, PR)}\n"
