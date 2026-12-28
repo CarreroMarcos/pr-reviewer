@@ -236,6 +236,111 @@ def test_socket_guard_blocks_until_acceptance_live(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+def test_socket_guard_repoints_sockettype_raw_alias():
+    """Runtime where `socket.SocketType` initially aliases the raw
+    `_socket.socket` type: install must repoint it at the guarding type."""
+    conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
+    code = (
+        "import _socket, runpy, socket\n"
+        f"conftest = {str(conftest_path)!r}\n"
+        "ns = runpy.run_path(conftest)\n"
+        "raw = _socket.socket\n"
+        "socket.SocketType = raw\n"
+        "ns['_install_socket_guard']()\n"
+        "assert socket.SocketType is not raw\n"
+        "assert socket.SocketType is _socket.socket\n"
+        "sock = socket.SocketType(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "try:\n"
+        "    for call in (\n"
+        "        lambda: sock.connect(('127.0.0.1', 9)),\n"
+        "        lambda: sock.send(b'probe'),\n"
+        "    ):\n"
+        "        try:\n"
+        "            call()\n"
+        "        except RuntimeError as exc:\n"
+        "            assert 'ACCEPTANCE_LIVE' in str(exc), exc\n"
+        "        else:\n"
+        "            raise AssertionError('socket.SocketType not guarded')\n"
+        "finally:\n"
+        "    sock.close()\n"
+    )
+    env = {**os.environ, "ACCEPTANCE_LIVE": "1"}
+    result = subprocess.run(  # noqa: S603 — fixed interpreter + literal code, no shell
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_socket_guard_installs_without_sendmsg():
+    """Runtime whose raw socket type has no `sendmsg` (like non-Linux
+    platforms): install must succeed without exposing a sendmsg guard
+    branch, while AF_UNIX sends still work and network sends stay blocked."""
+    conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
+    code = (
+        "import _socket, runpy, socket\n"
+        f"conftest = {str(conftest_path)!r}\n"
+        "ns = runpy.run_path(conftest)\n"
+        "orig = _socket.socket\n"
+        "class _AbsentDescriptor:\n"
+        "    def __get__(self, obj, objtype=None):\n"
+        "        raise AttributeError('sendmsg')\n"
+        "class _NoSendmsgMeta(type):\n"
+        "    def __getattribute__(cls, name):\n"
+        "        if name == 'sendmsg':\n"
+        "            raise AttributeError(name)\n"
+        "        return super().__getattribute__(name)\n"
+        "class _NoSendmsgSocket(orig, metaclass=_NoSendmsgMeta):\n"
+        "    __slots__ = ()\n"
+        "    sendmsg = _AbsentDescriptor()\n"
+        "assert not hasattr(_NoSendmsgSocket, 'sendmsg')\n"
+        "_socket.socket = _NoSendmsgSocket\n"
+        "_socket.SocketType = _NoSendmsgSocket\n"
+        "socket.SocketType = _NoSendmsgSocket\n"
+        "ns['_install_socket_guard']()\n"
+        "assert not hasattr(_socket.socket, 'sendmsg')\n"
+        "assert not hasattr(socket.socket, 'sendmsg')\n"
+        "left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "try:\n"
+        "    assert left.send(b'ok') == 2\n"
+        "    assert right.recv(2) == b'ok'\n"
+        "    left.sendall(b'ok2')\n"
+        "    assert right.recv(3) == b'ok2'\n"
+        "    assert not hasattr(left, 'sendmsg')\n"
+        "finally:\n"
+        "    left.close()\n"
+        "    right.close()\n"
+        "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "try:\n"
+        "    for call in (\n"
+        "        lambda: sock.send(b'probe'),\n"
+        "        lambda: sock.sendall(b'probe'),\n"
+        "    ):\n"
+        "        try:\n"
+        "            call()\n"
+        "        except RuntimeError as exc:\n"
+        "            assert 'ACCEPTANCE_LIVE' in str(exc), exc\n"
+        "        else:\n"
+        "            raise AssertionError('no-sendmsg guard did not block send')\n"
+        "finally:\n"
+        "    sock.close()\n"
+    )
+    env = {**os.environ, "ACCEPTANCE_LIVE": "1"}
+    result = subprocess.run(  # noqa: S603 — fixed interpreter + literal code, no shell
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_async_self_wakeup_under_socket_guard():
     """asyncio's self-pipe uses AF_UNIX send; `call_soon_threadsafe` from a
     worker thread must wake a fresh event loop while the guard is active."""
