@@ -524,3 +524,40 @@ def test_resume_refuses_prior_invocation_corpus_drift_and_missing_provenance():
     )
     with pytest.raises(SystemExit, match="missing corpus_fingerprint"):
         cma._assert_resume_compatible(_pin(missing), _CURRENT)
+
+
+def test_resume_unresolvable_prior_case_id_refuses_cleanly_additive():
+    """Removed/renamed prior case id in an additive batch is refused with a
+    clean SystemExit (no raw UnknownCaseError traceback)."""
+    prior_meta = _meta(cases=["removed_case"], corpus_fingerprint="stale")
+    current = {
+        **_CURRENT,
+        "cases": ["representative"],
+        "corpus_fingerprint": fixtures.corpus_fingerprint(["representative"]),
+    }
+    with pytest.raises(SystemExit, match="unresolvable case id"):
+        cma._assert_resume_compatible(_pin(prior_meta), current)
+
+
+def test_resume_unresolvable_prior_invocation_case_id_refuses_cleanly():
+    """Removed/renamed prior invocation case id is refused with a clean
+    SystemExit (no raw UnknownCaseError traceback)."""
+    current_corpus = fixtures.corpus_fingerprint(["representative"])
+    prior_meta = _meta(
+        cases=["representative"],
+        corpus_fingerprint=current_corpus,
+        invocations=[
+            {
+                "effort": "low",
+                "cases": ["removed_case"],
+                "corpus_fingerprint": "stale",
+            }
+        ],
+    )
+    current = {
+        **_CURRENT,
+        "cases": ["representative"],
+        "corpus_fingerprint": current_corpus,
+    }
+    with pytest.raises(SystemExit, match=r"meta\.invocations\[0\]"):
+        cma._assert_resume_compatible(_pin(prior_meta), current)

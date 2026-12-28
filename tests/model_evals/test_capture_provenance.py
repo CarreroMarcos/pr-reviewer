@@ -238,6 +238,7 @@ def test_variant_capture_writes_raw_pin_and_scores_non_seeded(tmp_path, monkeypa
     assert pin_path.exists()
 
     pin = json.loads(pin_path.read_text(encoding="utf-8"))
+    assert pin["meta"]["floors_passed"] is False
     assert set(pin["cases"]) == set(fixtures.HOLDOUT)
     for case_id, entry in pin["cases"].items():
         diff_text, _manifest, meta = fixtures.resolve(case_id)()
@@ -472,3 +473,58 @@ def test_default_cases_and_explicit_all_select_same_corpus(tmp_path, monkeypatch
     assert default_pin["meta"]["payload"]["cases"] == "all"
     assert all_pin["meta"]["payload"]["cases"] == "all"
     assert default_pin["meta"]["corpus_fingerprint"] == all_pin["meta"]["corpus_fingerprint"]
+
+
+def test_errored_case_marks_floors_passed_false_and_skips_baseline(tmp_path, monkeypatch):
+    """Completeness: any errored case is a floor/completeness failure —
+    meta.floors_passed is false, the diagnostics pin still lands (existing
+    record-and-continue semantics), no baseline is written, and the run
+    exits non-zero (default and --eval-arm alike)."""
+    manifest = {"expected_findings": [], "changed_paths": ["a.py"]}
+    case_meta = {"title": "t", "body": "b", "prior_comment": ""}
+
+    def _builder(filename):
+        def build():
+            return (
+                f"diff --git a/{filename} b/{filename}\n+++ b/{filename}\n@@ -1 +1 @@\n-a\n+b\n",
+                manifest,
+                case_meta,
+            )
+
+        return build
+
+    corpus = {"ok-case": _builder("ok.py"), "bad-case": _builder("bad.py")}
+    monkeypatch.setattr(fixtures, "CORPUS", corpus)
+    monkeypatch.setattr(fixtures, "REGISTRIES", {"corpus": corpus, "holdout": fixtures.HOLDOUT})
+
+    def review_diff(**kwargs):
+        if "bad.py" in kwargs["diff_text"]:
+            raise TimeoutError("GLM read timed out")
+        return _result(_NO_FINDINGS)
+
+    _patch_ssm(monkeypatch, review_diff)
+    out = tmp_path / "pinned.json"
+    results = tmp_path / "baseline.json"
+    rc = capture.main(["--output", str(out), "--results", str(results)])
+    assert rc == 1
+    assert out.exists()
+    assert not results.exists()
+    pinned = json.loads(out.read_text(encoding="utf-8"))
+    assert pinned["meta"]["floors_passed"] is False
+    assert "error" in pinned["cases"]["bad-case"]
+
+    out2 = tmp_path / "pinned_eval_arm.json"
+    results2 = tmp_path / "baseline_eval_arm.json"
+    rc2 = capture.main(
+        [
+            "--eval-arm",
+            "--output",
+            str(out2),
+            "--results",
+            str(results2),
+        ]
+    )
+    assert rc2 == 1
+    assert out2.exists()
+    assert not results2.exists()
+    assert json.loads(out2.read_text(encoding="utf-8"))["meta"]["floors_passed"] is False

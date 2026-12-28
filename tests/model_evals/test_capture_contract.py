@@ -162,7 +162,9 @@ def test_capture_length_finish_reason_surfaces_as_case_error(tmp_path, monkeypat
         "error": "LlmError: llm request failed: length",
     }
     assert pinned["cases"]["ok-case"]["output"].startswith("## Findings")
+    assert pinned["meta"]["floors_passed"] is False
     captured = capsys.readouterr()
     assert "recorded, continuing" in captured.err
+    assert "capture incomplete" in captured.err
     assert "1 errored" in captured.out
-    assert results.exists()
+    assert not results.exists()

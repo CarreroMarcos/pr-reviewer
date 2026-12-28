@@ -518,9 +518,12 @@ def main(argv: list[str] | None = None) -> int:
         "errors": sum(1 for entry in cases.values() if "error" in entry),
     }
     lat_values = [latencies[name] for name in wanted]
-    violations = floor_violations(aggregate)
+    quality_violations = floor_violations(aggregate)
     if not variant and selector not in ("all", "seeded") and not scored:
-        violations.append("no scorable captured cases")
+        quality_violations.append("no scorable captured cases")
+    errored_names = sorted(name for name in wanted if "error" in cases.get(name, {}))
+    completeness_violations = [f"errored cases: {errored_names}"] if errored_names else []
+    violations = quality_violations + completeness_violations
     meta = {
         "prompt_version": PROMPT_VERSION,
         "prompt_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
@@ -564,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
             f" -> {results_path} + {variant_pin_path}"
         )
         return 1 if n_err else 0
-    if violations:
+    if quality_violations:
         if not args.eval_arm:
             print(
                 "pin refused: quality floors failed ("
@@ -581,6 +584,25 @@ def main(argv: list[str] | None = None) -> int:
             + "); wrote pin with floors_passed=false -> "
             + f"{output_path} (baseline not written)",
             file=sys.stderr,
+        )
+        return 1
+    if completeness_violations:
+        # Incomplete capture: keep the existing record-and-continue
+        # diagnostics pin (no baseline promotion), but mark floors_passed
+        # false so the flag reflects completeness alongside the non-zero exit.
+        pinned = {"meta": meta, "cases": cases}
+        output_path.write_text(json.dumps(pinned, indent=2) + "\n", encoding="utf-8")
+        print(
+            "WARNING: capture incomplete ("
+            + "; ".join(violations)
+            + "); wrote pin with floors_passed=false -> "
+            + f"{output_path} (baseline not written)",
+            file=sys.stderr,
+        )
+        total = len(cases)
+        print(
+            f"pinned {total}/{total} cases, {len(errored_names)} errored"
+            f" (floors_passed=false; baseline not written) -> {output_path}"
         )
         return 1
     pinned = {"meta": meta, "cases": cases}

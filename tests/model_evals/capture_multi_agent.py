@@ -242,6 +242,18 @@ def _normalize_prompt_shas(shas) -> dict[str, str] | None:
     return normalized
 
 
+def _resume_corpus_fingerprint(case_ids, context: str) -> str:
+    """Fingerprint prior-pin case ids; convert removed/renamed case ids
+    into a clean resume refusal instead of a raw UnknownCaseError."""
+    try:
+        return fixtures.corpus_fingerprint(case_ids)
+    except fixtures.UnknownCaseError as exc:
+        raise SystemExit(
+            "refusing --resume: prior pin references unresolvable case id(s) "
+            f"in {context} ({exc}) — start a new pin instead"
+        ) from None
+
+
 def _assert_resume_compatible(prior, current: dict) -> None:
     """Refuse `--resume` unless prior pin provenance matches the current run.
 
@@ -320,7 +332,7 @@ def _assert_resume_compatible(prior, current: dict) -> None:
         # Additive batch top-up: validate the prior fingerprint over the
         # prior case ids against current fixture bytes instead of comparing
         # two different case-set digests.
-        expected_prior_corpus = fixtures.corpus_fingerprint(prior_meta_cases)
+        expected_prior_corpus = _resume_corpus_fingerprint(prior_meta_cases, "meta.cases")
         if prior_corpus != expected_prior_corpus:
             raise SystemExit(
                 "refusing --resume: corpus_fingerprint changed since prior pin "
@@ -366,7 +378,9 @@ def _assert_resume_compatible(prior, current: dict) -> None:
                 f"{index} is missing corpus_fingerprint/cases provenance — "
                 "start a new pin instead"
             )
-        expected_invocation_corpus = fixtures.corpus_fingerprint(invocation_cases)
+        expected_invocation_corpus = _resume_corpus_fingerprint(
+            invocation_cases, f"meta.invocations[{index}].cases"
+        )
         if invocation_corpus != expected_invocation_corpus:
             raise SystemExit(
                 "refusing --resume: corpus_fingerprint changed since prior pin "
