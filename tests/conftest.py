@@ -48,10 +48,6 @@ def _blocked_sendmsg(self, *args, **kwargs):
     raise RuntimeError(_BLOCK_MESSAGE)
 
 
-def _blocked_send(self, *args, **kwargs):
-    raise RuntimeError(_BLOCK_MESSAGE)
-
-
 def _blocked_getaddrinfo(*args, **kwargs):
     raise RuntimeError(_BLOCK_MESSAGE)
 
@@ -68,22 +64,38 @@ def _install_socket_guard() -> None:
     users unguarded. Replace the `_socket` module's socket type with a
     guarding subclass; `socket.socket` still inherits/instantiates as before.
     Connected send/sendall paths are blocked on the raw type too so a
-    datagram socket cannot egress after a connection.
+    datagram socket cannot egress after a connection. Local AF_UNIX IPC
+    (e.g. asyncio's self-pipe) remains permitted through the real C methods.
     """
+    original_send = _socket.socket.send
+    original_sendall = _socket.socket.sendall
+
+    def _is_local_unix(sock) -> bool:
+        return getattr(sock, "family", None) == socket.AF_UNIX
+
+    def _guarded_send(self, *args, **kwargs):
+        if _is_local_unix(self):
+            return original_send(self, *args, **kwargs)
+        raise RuntimeError(_BLOCK_MESSAGE)
+
+    def _guarded_sendall(self, *args, **kwargs):
+        if _is_local_unix(self):
+            return original_sendall(self, *args, **kwargs)
+        raise RuntimeError(_BLOCK_MESSAGE)
 
     class _BlockedSocket(_socket.socket):
         connect = _blocked_connect
         connect_ex = _blocked_connect_ex
-        send = _blocked_send
-        sendall = _blocked_send
+        send = _guarded_send
+        sendall = _guarded_sendall
         sendto = _blocked_sendto
         if hasattr(_socket.socket, "sendmsg"):
             sendmsg = _blocked_sendmsg
 
     socket.socket.connect = _blocked_connect
     socket.socket.connect_ex = _blocked_connect_ex
-    socket.socket.send = _blocked_send
-    socket.socket.sendall = _blocked_send
+    socket.socket.send = _guarded_send
+    socket.socket.sendall = _guarded_sendall
     socket.socket.sendto = _blocked_sendto
     if hasattr(socket.socket, "sendmsg"):
         socket.socket.sendmsg = _blocked_sendmsg

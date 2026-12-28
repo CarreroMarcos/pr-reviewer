@@ -8,11 +8,13 @@ stubbed at the boto3 client seam.
 from __future__ import annotations
 
 import _socket
+import asyncio
 import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import boto3
@@ -119,20 +121,22 @@ def test_socket_guard_blocks_until_acceptance_live():
         raw_udp.close()
 
     # Wrapper sockets created already connected (socketpair/fileno) inherit
-    # send/sendall from the original C base; those paths must be blocked too.
+    # send/sendall from the original C base. Local AF_UNIX IPC (asyncio's
+    # self-pipe) is permitted; network families stay blocked.
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        for probe in (
-            lambda: left.send(b"probe"),
-            lambda: left.sendall(b"probe"),
-            lambda: right.send(b"probe"),
-            lambda: right.sendall(b"probe"),
-        ):
-            with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
-                probe()
+        assert left.send(b"probe") == 5
+        assert right.recv(5) == b"probe"
+        left.sendall(b"probe2")
+        assert right.recv(6) == b"probe2"
     finally:
         left.close()
         right.close()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            tcp.send(b"probe")
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            tcp.sendall(b"probe")
 
     # `_socket.SocketType` is the raw C type alias: it must be repointed at
     # the guarding subclass and every construction path blocked. The public
@@ -198,6 +202,34 @@ def test_socket_guard_blocks_until_acceptance_live():
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_async_self_wakeup_under_socket_guard():
+    """asyncio's self-pipe uses AF_UNIX send; `call_soon_threadsafe` from a
+    worker thread must wake a fresh event loop while the guard is active."""
+    if getattr(socket.socket.connect, "__name__", "") != "_blocked_connect":
+        pytest.skip("ACCEPTANCE_LIVE=1: offline socket guard intentionally disabled")
+    errors: list[BaseException] = []
+
+    async def _main() -> str:
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+
+        def _wake() -> None:
+            try:
+                loop.call_soon_threadsafe(fut.set_result, "woken")
+            except BaseException as exc:  # pragma: no cover - regression signal
+                errors.append(exc)
+
+        thread = threading.Thread(target=_wake)
+        thread.start()
+        try:
+            return await asyncio.wait_for(fut, timeout=5.0)
+        finally:
+            thread.join(timeout=5.0)
+
+    assert asyncio.run(_main()) == "woken"
+    assert errors == []
 
 
 def test_rescore_rebuilds_baseline_deterministically(tmp_path, monkeypatch):
