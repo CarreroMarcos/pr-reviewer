@@ -11,9 +11,11 @@ fails there (forcing re-vet) without duplicating a live-bytes red test here.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import fixtures
+import pytest
 
 EVAL_DIR = Path(__file__).resolve().parent
 MANIFEST_PATH = EVAL_DIR / "results" / "multi-pin-manifest.json"
@@ -21,6 +23,23 @@ VETTING_RECORD_PATH = EVAL_DIR / "prompt_vetting_record.json"
 GITIGNORE_PATH = EVAL_DIR.parent.parent / ".gitignore"
 
 SOURCE_PIN_SHA256 = "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9"
+_EVAL_COMMAND_TOKEN_RE = re.compile(r"(^|[;&|]\s*)eval(?:\s|$)")
+_PROFILE_PLACEHOLDER = "AWS_PROFILE=<capture-profile>"
+
+
+def _assert_capture_command_safe(command: str) -> None:
+    assert not _EVAL_COMMAND_TOKEN_RE.search(command), f"contains eval command token: {command!r}"
+    assert "$(" not in command, "contains $( command substitution"
+    assert "`" not in command, "contains backtick command substitution"
+    assert "export-credentials" not in command, "exports creds via shell"
+    assert _PROFILE_PLACEHOLDER in command, "missing explicit profile placeholder"
+    assert "capture_multi_agent.py" in command, "not a multi-agent capture command"
+
+
+def _assert_capture_policy(policy: str) -> None:
+    assert re.search(r"\bauthorized operators\b", policy), "missing authorized-operators wording"
+    assert re.search(r"\bCI never runs captures\b", policy), "missing word-boundary CI policy"
+    assert re.search(r"\bcontributors must not\b", policy), "missing contributors-must-not wording"
 
 
 def _manifest() -> dict:
@@ -69,10 +88,29 @@ def test_manifest_pin_provenance_matches_vetting_record():
     assert pin["sha256"] == record["source_pin_sha256"] == SOURCE_PIN_SHA256
     assert len(pin["sha256"]) == 64
     assert isinstance(pin["bytes"], int) and pin["bytes"] > 0
-    first_invocation = manifest["meta_invocations"][0]
-    assert set(first_invocation["cases"]) == set(fixtures.CORPUS)
-    assert len(first_invocation["cases"]) == len(fixtures.CORPUS)
-    assert first_invocation["runs_per_case"] == 3
+    invocations = manifest["meta_invocations"]
+    assert invocations
+    corpus_ids = set(fixtures.CORPUS)
+    expected_runs_per_case = dict.fromkeys(fixtures.CORPUS, 0)
+    for invocation in invocations:
+        cases = invocation["cases"]
+        assert cases
+        assert set(cases) <= corpus_ids, (
+            f"unexpected invocation cases: {sorted(set(cases) - corpus_ids)}"
+        )
+        assert set(cases).isdisjoint(fixtures.HOLDOUT)
+        assert invocation["runs_per_case"] == 3
+        assert invocation["runs_completed"] == len(cases) * invocation["runs_per_case"]
+        for case_id in cases:
+            expected_runs_per_case[case_id] = max(
+                expected_runs_per_case[case_id], invocation["runs_per_case"]
+            )
+    # Every CORPUS case is covered at 3 runs (full pass covers all; a
+    # top-up invocation may run a subset), and the pin total equals the
+    # sum of expected final runs per case.
+    assert set(expected_runs_per_case) == corpus_ids
+    assert all(count == 3 for count in expected_runs_per_case.values())
+    assert pin["runs_total"] == sum(expected_runs_per_case.values())
     assert pin["runs_total"] == len(fixtures.CORPUS) * 3
     ruling = manifest["kill_gate_ruling"]
     assert ruling == {
@@ -93,15 +131,38 @@ def test_manifest_reproduction_commands_are_eval_free():
     passes = manifest["reproduction"]
     assert set(passes) == {"full_corpus_pass", "topup_pass"}
     for name in sorted(passes):
-        command = passes[name]["command"]
-        assert "eval " not in command, f"{name}: contains eval"
-        assert "$(" not in command, f"{name}: contains command substitution"
-        assert "export-credentials" not in command, f"{name}: exports creds via shell"
-        assert "AWS_PROFILE=<capture-profile>" in command
-        assert "capture_multi_agent.py" in command
-    policy = manifest["capture_authorization"].lower()
-    assert "authorized" in policy
-    assert "ci" in policy
+        _assert_capture_command_safe(passes[name]["command"])
+    _assert_capture_policy(manifest["capture_authorization"])
+
+
+def test_capture_safety_and_policy_checks_reject_unsafe_variants():
+    """The strengthened command/policy guards reject shell-eval, command
+    substitution, missing profile placeholders, and weak CI wording."""
+    bad_commands = (
+        'eval "$(aws configure export-credentials --format env)" && '
+        "uv run --frozen python tests/model_evals/capture_multi_agent.py",
+        "true; eval uv run --frozen python tests/model_evals/capture_multi_agent.py",
+        "AWS_PROFILE=<capture-profile> uv run --frozen python "
+        "tests/model_evals/capture_multi_agent.py $(aws configure export-credentials)",
+        "AWS_PROFILE=<capture-profile> uv run --frozen python "
+        "tests/model_evals/capture_multi_agent.py `aws configure export-credentials`",
+        "AWS_PROFILE=real-profile uv run --frozen python tests/model_evals/capture_multi_agent.py",
+        "AWS_PROFILE=<capture-profile> uv run --frozen python "
+        "tests/model_evals/capture_multi_agent.py && aws configure export-credentials",
+    )
+    for command in bad_commands:
+        with pytest.raises(AssertionError):
+            _assert_capture_command_safe(command)
+    bad_policies = (
+        # "ci" inside "official" must not satisfy the word-boundary check.
+        "authorized operators only: official pipeline never runs captures; "
+        "contributors must not run them",
+        "authorized operators only: CI never runs captures; anyone may run them",
+        "CI never runs captures; contributors must not run them",
+    )
+    for policy in bad_policies:
+        with pytest.raises(AssertionError):
+            _assert_capture_policy(policy)
 
 
 def test_gitignore_durably_covers_capture_artifacts():
