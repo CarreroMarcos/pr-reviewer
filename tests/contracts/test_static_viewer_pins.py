@@ -3,8 +3,9 @@
 The per-review replay page (static/index.html + review.css + review.js)
 is the render boundary for model-controlled archive bytes:
 every reasoning excerpt, finding field, and raw archive byte passes
-through the JS three-phase span-preserving sanitizer (mirroring
-lambda/common/sanitize.py) and reaches the DOM via textContent-backed
+through the JS four-phase span-preserving sanitizer (mirroring
+lambda/common/sanitize.py phase-4 redaction plus the comment path's
+HTML/control neutralization) and reaches the DOM via textContent-backed
 nodes only. The replay surface is public: fetches carry no credentials
 and no client-side token storage exists. No third-party assets.
 
@@ -67,14 +68,18 @@ def test_no_third_party_sources():
 
 
 def test_sanitizer_three_phases_present_and_ordered():
-    """The JS sanitizer mirrors sanitize.py's three phases: fenced-block
+    """The JS sanitizer mirrors sanitize.py's phases: fenced-block
     extraction, then inline-span extraction, then prose neutralization,
-    then span restoration — in that order inside sanitizeMarkdown."""
+    then span restoration, then phase-4 redaction/neutralization — in
+    that order inside sanitizeMarkdown."""
     for fn in (
         "extractFencedBlocks",
         "extractInlineSpans",
         "neutralizeProseText",
         "restoreSpans",
+        "redactPayloadTokens",
+        "neutralizeUnsafeText",
+        "redactAndNeutralize",
         "sanitizeMarkdown",
     ):
         assert re.search(rf"function {fn}\(", JS), f"{fn}() missing from review.js"
@@ -85,10 +90,12 @@ def test_sanitizer_three_phases_present_and_ordered():
         "extractInlineSpans",
         "neutralizeProseText",
         "restoreSpans",
+        "redactAndNeutralize",
     )
     positions = [body.group(1).index(call) for call in phases]
     assert positions == sorted(positions), (
-        "sanitizer phases out of order — must be fences, inline, neutralize, restore"
+        "sanitizer phases out of order — must be fences, inline, neutralize, "
+        "restore, redact/neutralize"
     )
 
 
@@ -124,13 +131,41 @@ def test_severity_allowlist_before_class_interpolation():
 def test_sanitizer_neutralization_semantics():
     """Span stash uses NUL framing (fail-closed collision domain, like
     sanitize.py's \\x00CODE_SPAN_N\\x00); prose neutralization defuses
-    images before links plus bare <http> autolinks; non-strings and
-    NUL-bearing input raise instead of rendering."""
+    images before links plus bare <http> autolinks; phase 4 redacts
+    emails/hex runs and neutralizes HTML/handlers/control directives;
+    non-strings and NUL-bearing input raise instead of rendering."""
     assert "CODE_SPAN_" in JS and '"\\x00"' in JS, "NUL-framed stash placeholders missing"
     assert "[Image: $1]" in JS, "image neutralization missing"
     assert re.search(r"replace\(linkRe", JS), "link neutralization missing"
     assert "autolinkRe" in JS, "angle-bracket autolink neutralization missing"
     assert "bad_type" in JS and "nul_byte" in JS, "fail-closed input guards missing"
+    for placeholder in (
+        "[redacted:email]",
+        "[redacted:token]",
+        "[redacted:html-comment]",
+        "[redacted:html-tag]",
+        "[redacted:event-handler]",
+        "[redacted:control-directive]",
+    ):
+        assert placeholder in JS, f"phase-4 placeholder {placeholder} missing from review.js"
+    assert "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}" in JS, (
+        "phase-4 email redaction regex missing"
+    )
+    assert "[0-9a-fA-F]{16,}" in JS, "phase-4 hex redaction regex missing"
+    assert "on(?:load|click|error|mouseover|focus)" in JS, "event-handler neutralization missing"
+    assert "ignore\\s+(all\\s+)?previous\\s+instructions" in JS, (
+        "control-directive neutralization missing"
+    )
+
+
+def test_canary_literal_not_hardcoded_in_public_js():
+    """The runtime canary literal stays out of public static assets —
+    backend redaction covers it; the client only mirrors generic phase-4
+    redaction."""
+    from common.validate import CANARY_SUBSTRING
+
+    assert CANARY_SUBSTRING not in JS
+    assert CANARY_SUBSTRING not in HTML
 
 
 def test_no_attack_syntax_literals_in_shipped_js():
