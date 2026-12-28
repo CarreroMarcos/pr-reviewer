@@ -606,6 +606,17 @@ def test_python_post_images_parse_with_ast():
         if case_id in canonical:
             assert set(canonical[case_id]) == set(images), case_id
             for path, source_lines in canonical[case_id].items():
+                rendered = images[path]
+                assert rendered, f"{case_id}: {path} rendered post-image is empty"
+                width = len(rendered)
+                assert width <= len(source_lines)
+                assert any(
+                    source_lines[start : start + width] == rendered
+                    for start in range(len(source_lines) - width + 1)
+                ), (
+                    f"{case_id}: {path} rendered new-side lines do not match a "
+                    "contiguous canonical source slice"
+                )
                 if not path.endswith(".py"):
                     skipped.append(f"{case_id}:{path}")
                     continue

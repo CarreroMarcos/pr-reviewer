@@ -182,14 +182,37 @@ _UNAVOIDABLE_CODE_TOKENS: dict[str, frozenset[str]] = {
 
 def _diff_code_lines(diff_text: str) -> list[str]:
     """Added/context code lines of a unified diff (new-side code seen by the
-    model), excluding file/index/hunk headers and removed lines."""
+    model), excluding file/index/hunk headers and removed lines.
+
+    Tracks hunk state so headers (`diff --git`, `index`, `--- `, `+++ `, `@@ `)
+    are only skipped outside a hunk; inside a hunk the first `+`/` `/`-`/`\\`
+    character is the diff marker, so an added line whose content starts with
+    `++ ` (rendered as `+++ ...`) is scanned rather than mistaken for a file
+    header.
+    """
     rows: list[str] = []
+    in_hunk = False
     for line in diff_text.splitlines():
-        if line.startswith(("diff --git ", "index ", "--- ", "+++ ", "@@ ", "\\")):
+        if line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith(("\\", "-")):
             continue
         if line.startswith(("+", " ")):
             rows.append(line[1:])
     return rows
+
+
+# Minimum length for manifest-token diff scanning: tokens shorter than this
+# collide with ordinary 3-4 char code vocabulary (e.g. `sql`, `via`, `the`),
+# so they are deliberately ignored in the diff scan (raw phrases and meta
+# terms still apply). Changing this cutoff should be a conscious choice.
+_MIN_TOKEN_LEN = 5
 
 
 def _assert_diff_clean(
@@ -201,13 +224,15 @@ def _assert_diff_clean(
 ) -> None:
     """Scan added/context code lines for meta commentary and manifest tokens.
 
-    Both meta terms and manifest tokens route through the same per-case
-    `allowed` waiver set; every waiver actually used is recorded in
-    `observed_allowed` so the caller's staleness guard can prove the
-    allowlist is minimal and load-bearing.
+    Manifest tokens shorter than `_MIN_TOKEN_LEN` (5 chars) are deliberately
+    skipped; raw phrases and meta terms are still checked. Both meta terms
+    and scanned manifest tokens route through the same per-case `allowed`
+    waiver set; every waiver actually used is recorded in `observed_allowed`
+    so the caller's staleness guard can prove the allowlist is minimal and
+    load-bearing.
     """
     raw_terms, tokens, _paths = _leak_terms(case_id, manifest)
-    walked_tokens = {token for token in tokens if len(token) >= 5}
+    walked_tokens = {token for token in tokens if len(token) >= _MIN_TOKEN_LEN}
     for content in _diff_code_lines(diff_text):
         lowered = content.lower()
         for term in _META_LEAK_TERMS:
@@ -352,6 +377,59 @@ def test_meta_terms_match_standalone_and_substrings(line, expected_term):
     diff_text, manifest = _representative_with_added_line(line)
     with pytest.raises(AssertionError, match=f"meta term '{expected_term}'"):
         _assert_diff_clean("representative", diff_text, manifest, frozenset())
+
+
+def test_added_line_starting_with_plus_plus_is_not_treated_as_header():
+    """Regression: an added line whose content starts with `++ ` renders as
+    `+++ ...`; hunk-state tracking must scan it instead of skipping it as a
+    file header."""
+    diff_text, manifest = _representative_with_added_line("++ planted")
+    assert "\n+++ planted\n" in diff_text
+    lines = _diff_code_lines(diff_text)
+    assert "++ planted" in lines
+    assert "++ b/src/app/db.py" not in lines
+    assert all(not line.startswith("diff --git ") for line in lines)
+    with pytest.raises(AssertionError, match="meta term 'planted'"):
+        _assert_diff_clean("representative", diff_text, manifest, frozenset())
+    # Normal file headers still yield the expected code lines only.
+    normal_diff, _manifest, _meta = fixtures.CORPUS["representative"]()
+    normal_lines = _diff_code_lines(normal_diff)
+    assert '    """Fetch a user row by login name."""' in normal_lines
+    assert "    cur.execute(query)" in normal_lines
+    assert all(not line.startswith(("diff --git ", "+++ ", "--- ", "@@ ")) for line in normal_lines)
+
+
+def _synthetic_diff_with_added(content: str) -> str:
+    return (
+        "diff --git a/src/x.py b/src/x.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/src/x.py\n"
+        "+++ b/src/x.py\n"
+        "@@ -1,1 +1,2 @@\n"
+        " x = 1\n"
+        f"+{content}\n"
+    )
+
+
+def test_short_manifest_tokens_are_deliberately_ignored():
+    """Diff token scan skips manifest tokens below `_MIN_TOKEN_LEN` (5) and
+    detects tokens at/above the threshold (pins the cutoff)."""
+    assert _MIN_TOKEN_LEN == 5
+    short_manifest = {"category": "abcd-efgh"}
+    _assert_diff_clean(
+        "case_x",
+        _synthetic_diff_with_added("    abcd = efgh"),
+        short_manifest,
+        frozenset(),
+    )
+    long_manifest = {"category": "abcde-fghij"}
+    with pytest.raises(AssertionError, match="diff leaks token 'abcde'"):
+        _assert_diff_clean(
+            "case_x",
+            _synthetic_diff_with_added("    abcde = 1"),
+            long_manifest,
+            frozenset(),
+        )
 
 
 def test_non_robustness_metadata_is_neutral():
