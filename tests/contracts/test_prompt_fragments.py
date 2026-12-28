@@ -133,3 +133,44 @@ def test_renderer_check_detects_drift_and_exit_codes(tmp_path, monkeypatch, caps
     (out / "specialist_correctness.md").write_text("specialist_correctness v1\n", encoding="utf-8")
     assert render_prompts.drifted_prompts() == []
     assert render_prompts.main(["--check"]) == 0
+
+
+def test_renderer_write_prompts_writes_exact_rendered_content(tmp_path, monkeypatch):
+    src = tmp_path / "_src"
+    out = tmp_path / "prompts"
+    common = src / "specialist_common"
+    common.mkdir(parents=True)
+    out.mkdir()
+    (common / "shared.md").write_text("shared body\n", encoding="utf-8")
+    for name in render_prompts.TEMPLATE_NAMES:
+        body = f"head\n<!-- include: specialist_common/shared.md -->\n{name} tail\n"
+        (src / f"{name}.md").write_text(body, encoding="utf-8")
+    monkeypatch.setattr(render_prompts, "SRC_DIR", src)
+    monkeypatch.setattr(render_prompts, "PROMPTS_DIR", out)
+    for name in render_prompts.TEMPLATE_NAMES:
+        assert not (out / f"{name}.md").exists()
+    assert render_prompts.main([]) == 0
+    for name in render_prompts.TEMPLATE_NAMES:
+        target = out / f"{name}.md"
+        assert target.is_file()
+        assert (
+            target.read_text(encoding="utf-8")
+            == render_prompts.render_template(name)
+            == (f"head\nshared body\n{name} tail\n")
+        )
+
+
+def test_renderer_drift_treats_absent_target_as_drift(tmp_path, monkeypatch):
+    src = tmp_path / "_src"
+    out = tmp_path / "prompts"
+    src.mkdir()
+    out.mkdir()
+    for name in render_prompts.TEMPLATE_NAMES:
+        (src / f"{name}.md").write_text(f"{name} v1\n", encoding="utf-8")
+    (out / "specialist_correctness.md").write_text("specialist_correctness v1\n", encoding="utf-8")
+    (out / "specialist_security.md").write_text("specialist_security v1\n", encoding="utf-8")
+    monkeypatch.setattr(render_prompts, "SRC_DIR", src)
+    monkeypatch.setattr(render_prompts, "PROMPTS_DIR", out)
+    assert not (out / "specialist_tests.md").exists()
+    assert render_prompts.drifted_prompts() == ["specialist_tests"]
+    assert render_prompts.main(["--check"]) == 1
