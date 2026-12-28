@@ -774,6 +774,32 @@ def test_with_acceptable_is_noop_for_unknown_case():
     assert "acceptable_findings" not in result
 
 
+def test_with_acceptable_returns_isolated_copies():
+    """Each `_with_acceptable` call returns fresh list/dict copies: caller
+    mutations cannot leak into the shared ACCEPTABLE_FINDINGS registry or
+    later manifest builds."""
+    expected = [dict(entry) for entry in fixtures.ACCEPTABLE_FINDINGS["path_traversal"]]
+    assert expected
+    manifest: dict = {}
+    result = fixtures._with_acceptable(manifest, "path_traversal")
+    assert result is manifest
+    entries = result["acceptable_findings"]
+    assert entries == expected
+    assert entries[0] is not fixtures.ACCEPTABLE_FINDINGS["path_traversal"][0]
+    entries[0]["line"] = -1
+    entries.pop()
+    assert [dict(entry) for entry in fixtures.ACCEPTABLE_FINDINGS["path_traversal"]] == expected
+    fresh = fixtures._with_acceptable({}, "path_traversal")["acceptable_findings"]
+    assert fresh == expected
+    fresh[0]["line"] = 999
+    assert fixtures._with_acceptable({}, "path_traversal")["acceptable_findings"] == expected
+    _diff, built_manifest, _meta = fixtures.CORPUS["path_traversal"]()
+    assert built_manifest["acceptable_findings"] == expected
+    built_manifest["acceptable_findings"][0]["line"] = -1
+    _diff2, rebuilt_manifest, _meta2 = fixtures.CORPUS["path_traversal"]()
+    assert rebuilt_manifest["acceptable_findings"] == expected
+
+
 def test_trap_finding_gate_metadata_and_kill_candidates():
     """Fixture-side trap gate metadata feasible offline: trap manifests
     declare zero expected findings + the trap marker, and the injected
