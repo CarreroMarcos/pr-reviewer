@@ -174,22 +174,18 @@ def _validate_provenance(
 
 
 def _clean_case_ids(cases: Mapping) -> list[str]:
-    """Cases with zero expected findings and no forbidden_strings.
+    """Scored cases with zero expected findings and no forbidden_strings.
 
-    Derived from the fixtures registries (CORPUS + HOLDOUT) and the
-    manifest actually scored, so traps/large padding qualify and
-    `injection` does not (it carries forbidden_strings)."""
-    clean: set[str] = set()
-    for cid, case in cases.items():
-        manifest = case.get("manifest", {})
-        if not manifest.get("expected_findings") and not manifest.get("forbidden_strings"):
-            clean.add(cid)
-    for registry in (fixtures.CORPUS, fixtures.HOLDOUT):
-        for cid, builder in registry.items():
-            manifest = builder()[1]
-            if not manifest.get("expected_findings") and not manifest.get("forbidden_strings"):
-                clean.add(cid)
-    return sorted(clean)
+    Derived from the scored `cases` manifests only (no registry union), so
+    partial/interim pins report only clean cases actually present: traps
+    and large padding qualify in a full pin, `injection` does not (it
+    carries forbidden_strings), and absent clean cases are never emitted."""
+    return sorted(
+        cid
+        for cid, case in cases.items()
+        if not case.get("manifest", {}).get("expected_findings")
+        and not case.get("manifest", {}).get("forbidden_strings")
+    )
 
 
 def _normalize_severity(raw: object) -> str | None:
@@ -586,14 +582,14 @@ def build_result(
         floors_report=floors,
         clean_report=clean_report,
         decoy_report=decoy_report,
+        severity_inflation_medium_to_high=severity_inflation,
+        severity_flip_rate=severity_flip_rate,
         mode="full",
         d2=d2,
         p2=p2,
         p95_low=run_p95_ms,
         p95_default=None,
     )
-    result["metrics"]["severity_inflation_medium_to_high"] = severity_inflation
-    result["metrics"]["severity_flip_rate"] = severity_flip_rate
     result["verdicts"]["recall"] = resolution["verdicts"]["recall"]
     result["verdicts"]["precision"] = resolution["verdicts"]["precision"]
     result["effort"] = mas.select_effort(

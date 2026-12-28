@@ -667,6 +667,20 @@ def _run(run_index, *, comment, candidates=(), killed=(), verified=()):
     }
 
 
+def test_build_result_clean_ids_only_scored_cases():
+    pin, base = _fixture_pin()
+    out = t046.build_result(pin, base)
+    assert out["inputs"]["clean_ids"] == []
+    pin["cases"]["python_int_overflow"] = {
+        "manifest": fixtures.CORPUS["python_int_overflow"]()[1],
+        "runs": [_run(idx, comment="## Findings\n\nNo issues.\n") for idx in range(3)],
+    }
+    out2 = t046.build_result(pin, base)
+    assert out2["inputs"]["clean_ids"] == ["python_int_overflow"]
+    assert "escaped_like_pattern" not in out2["inputs"]["clean_ids"]
+    assert "large" not in out2["inputs"]["clean_ids"]
+
+
 def test_build_result_reports_clean_findings_and_clean_kills():
     pin, base = _fixture_pin()
     clean_manifest = {"expected_findings": [], "changed_paths": ["c.py"]}
@@ -1033,12 +1047,22 @@ def test_expected_severities_has_no_positional_mispairing():
 
 def _key_paths(obj, prefix=(), max_depth=2):
     paths = set()
-    if max_depth <= 0 or not isinstance(obj, dict):
-        return paths
-    for key, value in obj.items():
-        path = prefix + (key,)
-        paths.add(path)
-        paths.update(_key_paths(value, path, max_depth - 1))
+    if isinstance(obj, dict):
+        if max_depth <= 0:
+            return paths
+        for key, value in obj.items():
+            path = prefix + (key,)
+            paths.add(path)
+            if max_depth > 1:
+                paths.update(_key_paths(value, path, max_depth - 1))
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        for item_key in item:
+                            paths.add(path + (item_key,))
+    elif isinstance(obj, list):
+        for item in obj:
+            paths.update(_key_paths(item, prefix, max_depth))
     return paths
 
 
@@ -1046,9 +1070,20 @@ def test_t046_scoring_artifact_matches_result_schema():
     artifact_path = t046._ROOT / "tests" / "model_evals" / "results" / "t046-scoring.json"
     artifact = json.loads(artifact_path.read_text())
     pin, base = _fixture_pin()
-    synthetic = t046.build_result(pin, base)
-    missing = _key_paths(synthetic) - _key_paths(artifact)
-    assert not missing, f"artifact missing result schema paths: {sorted(missing)}"
+    synthetic = t046.build_result(
+        pin,
+        base,
+        prior_rounds=[_prior(0.0, 0.10, provenance=_provenance())],
+        prior_round_inputs=[{"path": "p.json", "sha256": "abc"}],
+    )
+    synthetic_paths = _key_paths(synthetic)
+    artifact_paths = _key_paths(artifact)
+    only_artifact = artifact_paths - synthetic_paths
+    only_synthetic = synthetic_paths - artifact_paths
+    assert artifact_paths == synthetic_paths, (
+        f"artifact/synthetic schema mismatch: "
+        f"only-artifact={sorted(only_artifact)} only-synthetic={sorted(only_synthetic)}"
+    )
     assert set(artifact["inputs"]["provenance"]) == set(synthetic["inputs"]["provenance"])
     assert "prior_round_inputs" in artifact["inputs"]
 

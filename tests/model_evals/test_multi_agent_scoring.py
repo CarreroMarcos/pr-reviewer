@@ -1074,3 +1074,65 @@ def test_decoy_report_anonymous_candidate_cannot_be_confirmed_killed():
     )
     assert report["decoy_proposed"] == 1
     assert report["decoy_survived"] == 1
+
+
+def test_decoy_single_token_signature_needs_exact_title_match():
+    vetting = {
+        "trap": {
+            "decoy": {"severity": "HIGH", "title": "Overflow", "lines": [5]},
+        }
+    }
+    manifests = {"trap": {"changed_paths": ["a.py"]}}
+    ordinary = {
+        "candidate_id": "o1",
+        "path": "a.py",
+        "line": 5,
+        "title": "Integer overflow in helper",
+        "description": "ordinary finding",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="trap", candidates=[ordinary])],
+        trap_vetting=vetting,
+        manifests=manifests,
+    )
+    assert report["decoy_proposed"] == 0
+    # Real multi-token decoy still matches.
+    import fixtures
+
+    legit = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    report2 = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[legit])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": fixtures.CORPUS["python_int_overflow"]()[1]},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report2["decoy_proposed"] == 1
+
+
+def test_evaluate_ab_emits_severity_metrics_inside_metrics():
+    kills, fidelity, floors = clean_inputs()
+    default = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        mode="full",
+    )
+    assert default["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert default["metrics"]["severity_flip_rate"] == 0.0
+    with_metrics = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        severity_inflation_medium_to_high=3,
+        severity_flip_rate=0.5,
+        mode="full",
+    )
+    assert with_metrics["metrics"]["severity_inflation_medium_to_high"] == 3
+    assert with_metrics["metrics"]["severity_flip_rate"] == 0.5

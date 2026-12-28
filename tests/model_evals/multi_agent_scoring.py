@@ -636,8 +636,7 @@ def _decoy_signature(
     tokens: set[str] = set()
     for title in titles:
         tokens |= _content_tokens(title)
-    phrases = [title for title in titles if len(title.split()) >= 2]
-    return tokens, phrases
+    return tokens, titles
 
 
 def _candidate_is_decoy(cand: Mapping, signature: set[str], phrases: list[str]) -> bool:
@@ -657,9 +656,15 @@ def _candidate_is_decoy(cand: Mapping, signature: set[str], phrases: list[str]) 
     title_norm = " ".join(title.lower().split())
     description = cand.get("description")
     description_norm = " ".join(description.lower().split()) if isinstance(description, str) else ""
-    if phrases and any(phrase in title_norm or phrase in description_norm for phrase in phrases):
-        return True
-    if not signature:
+    for phrase in phrases:
+        if " " in phrase:
+            if phrase in title_norm or phrase in description_norm:
+                return True
+        elif title_norm == phrase:
+            return True
+    # A single-token signature is too weak for token-overlap matching; a
+    # candidate must match the exact title phrase above instead.
+    if len(signature) < 2:
         return False
     needed = len(signature) if len(signature) <= 3 else 3
     return len(signature & _content_tokens(title)) >= needed
@@ -824,6 +829,8 @@ def evaluate_ab(
     floors_report: dict,
     clean_report: dict | None = None,
     decoy_report: dict | None = None,
+    severity_inflation_medium_to_high: int = 0,
+    severity_flip_rate: float = 0.0,
     mode: str = "full",
     d2: float | None = None,
     p2: float | None = None,
@@ -857,6 +864,8 @@ def evaluate_ab(
         "decoy_survived": decoy_report.get("survived", 0),
         "kills_on_clean": clean_report.get("kills_on_clean", 0),
         "kill_rate_clean": clean_report.get("kill_rate_clean", 0.0),
+        "severity_inflation_medium_to_high": severity_inflation_medium_to_high,
+        "severity_flip_rate": severity_flip_rate,
     }
     if mode == "interim":
         return {"mode": "interim", "metrics": metrics, "verdicts": None, "effort": None}
