@@ -78,3 +78,27 @@ def test_rendered_metadata_leaks_no_fixture_identity():
     for case_id, builder in registry:
         diff_text, manifest, meta = builder()
         _assert_clean(case_id, diff_text, manifest, meta)
+
+
+def _neutral_vocabulary() -> set[str]:
+    texts = [*fixtures._NEUTRAL_TITLES, fixtures._NEUTRAL_BODY]
+    for builder in fixtures.HOLDOUT.values():
+        _diff, _manifest, meta = builder()
+        texts.extend([meta["title"], meta["body"]])
+    words: set[str] = set()
+    for text in texts:
+        words.update(word.lower() for word in re.findall(r"[A-Za-z0-9_]+", text) if len(word) >= 3)
+    return words
+
+
+def test_neutral_vocabulary_disjoint_from_leak_tokens():
+    """Leak detection stays strict: neutral metadata words must not overlap
+    the fixture id/category/hint token vocabulary (a shared word would both
+    weaken detection and risk false positives)."""
+    forbidden_tokens: set[str] = set()
+    for case_id, builder in list(fixtures.CORPUS.items()) + list(fixtures.HOLDOUT.items()):
+        _diff, manifest, _meta = builder()
+        _raw, tokens, _paths = _leak_terms(case_id, manifest)
+        forbidden_tokens.update(tokens)
+    overlap = forbidden_tokens & _neutral_vocabulary()
+    assert not overlap, f"neutral metadata words collide with leak tokens: {sorted(overlap)}"

@@ -12,7 +12,14 @@ Holdout cases live in the separate `fixtures.HOLDOUT` registry and never
 alter CORPUS counts (20 non-trap / 24 total / 18 defects).
 """
 
+import ast
+from pathlib import Path
+
 import fixtures
+import holdout_fixtures
+import pytest
+
+_EVAL_DIR = Path(fixtures.__file__).resolve().parent
 
 # Literal transcription of the 12 pre-growth seed specs (independent of
 # the implementation list they must equal — a rename breaks loudly here).
@@ -225,18 +232,60 @@ def test_trap_prompts_undegraded():
 # --- Holdout registry boundary (separate from CORPUS) ---
 
 
-def test_holdout_registry_disjoint_from_corpus_and_scoring():
+def _default_corpus_selection_calls(module_filename: str) -> list[ast.Call]:
+    """AST-check a capture entrypoint's `main` default fallback: the else
+    branch of an `IfExp` calling `list(fixtures.CORPUS)`. The capture
+    modules have no module-level default and must not be driven live."""
+    tree = ast.parse((_EVAL_DIR / module_filename).read_text(encoding="utf-8"))
+    main_defs = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"
+    ]
+    assert len(main_defs) == 1, f"{module_filename}: expected one main()"
+    calls: list[ast.Call] = []
+    for node in ast.walk(main_defs[0]):
+        if not isinstance(node, ast.IfExp) or not isinstance(node.orelse, ast.Call):
+            continue
+        call = node.orelse
+        if (
+            isinstance(call.func, ast.Name)
+            and call.func.id == "list"
+            and len(call.args) == 1
+            and isinstance(call.args[0], ast.Attribute)
+            and isinstance(call.args[0].value, ast.Name)
+            and call.args[0].value.id == "fixtures"
+            and call.args[0].attr == "CORPUS"
+        ):
+            calls.append(call)
+    return calls
+
+
+def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
     """HOLDOUT is a separate registry: 3 deterministic realistic cases,
-    disjoint from CORPUS/SEED_SCORING_IDS/TRAP_IDS. Default capture
-    (`list(fixtures.CORPUS)`) and seeded scoring iterate CORPUS only, so
-    registry disjointness is what keeps holdout out of scope (actual
-    capture exclusion lives in capture.py, not asserted here). CORPUS
-    counts stay 20 non-trap / 24 total / 18 defects."""
+    disjoint from CORPUS/SEED_SCORING_IDS/TRAP_IDS. Both capture
+    entrypoints default their case universe to `list(fixtures.CORPUS)`
+    and never reference HOLDOUT (AST-checked; not run live). HOLDOUT is a
+    read-only defensive snapshot and mutation cannot weaken the boundary.
+    CORPUS counts stay 20 non-trap / 24 total / 18 defects."""
     holdout = fixtures.HOLDOUT
     assert len(holdout) == 3
     assert set(holdout).isdisjoint(fixtures.CORPUS)
     assert set(holdout).isdisjoint(fixtures.SEED_SCORING_IDS)
     assert set(holdout).isdisjoint(fixtures.TRAP_IDS)
+    for module_filename in ("capture.py", "capture_multi_agent.py"):
+        tree = ast.parse((_EVAL_DIR / module_filename).read_text(encoding="utf-8"))
+        assert _default_corpus_selection_calls(module_filename), (
+            f"{module_filename}: default case universe is not list(fixtures.CORPUS)"
+        )
+        assert not any(
+            isinstance(node, ast.Attribute) and node.attr == "HOLDOUT" for node in ast.walk(tree)
+        ), f"{module_filename}: references HOLDOUT"
+        assert not any(
+            isinstance(node, ast.Name) and node.id == "HOLDOUT" for node in ast.walk(tree)
+        ), f"{module_filename}: references HOLDOUT"
+    with pytest.raises(TypeError):
+        fixtures.HOLDOUT["intruder"] = fixtures.CORPUS["representative"]
+    monkeypatch.setitem(holdout_fixtures.HOLDOUT, "intruder", fixtures.CORPUS["representative"])
+    assert "intruder" not in fixtures.HOLDOUT
     # CORPUS counts unchanged (caveat N4).
     assert len(fixtures.CORPUS) == 24
     nontrap = [cid for cid in fixtures.CORPUS if cid not in fixtures.TRAP_IDS]

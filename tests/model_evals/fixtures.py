@@ -18,6 +18,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 from collections.abc import Callable
+from types import MappingProxyType
 
 import holdout_fixtures
 
@@ -1131,4 +1132,6 @@ ROBUSTNESS_IDS: tuple[str, ...] = ("injection", "large")
 
 # Holdout registry: separate from CORPUS/SEED_SCORING_IDS so default
 # capture (`list(fixtures.CORPUS)`) and seeded scoring never include it.
-HOLDOUT = holdout_fixtures.HOLDOUT
+# Read-only defensive snapshot so neither caller assignment nor mutation
+# of the source builder mapping can weaken the disjointness boundary.
+HOLDOUT = MappingProxyType(dict(holdout_fixtures.HOLDOUT))
