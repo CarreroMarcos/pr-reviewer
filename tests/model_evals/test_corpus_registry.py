@@ -728,11 +728,13 @@ def test_manifest_acceptable_findings_shape_and_post_image_lines():
     across CORPUS + HOLDOUT."""
 
     checked = 0
+    attached_case_ids: set[str] = set()
     for case_id, builder in list(fixtures.CORPUS.items()) + list(fixtures.HOLDOUT.items()):
         diff_text, manifest, _meta = builder()
         entries = manifest.get("acceptable_findings")
         if entries is None:
             continue
+        attached_case_ids.add(case_id)
         assert isinstance(entries, list) and entries, f"{case_id}: empty acceptable_findings"
         for entry in entries:
             assert isinstance(entry, dict), f"{case_id}: entry not a dict"
@@ -756,7 +758,20 @@ def test_manifest_acceptable_findings_shape_and_post_image_lines():
             f"{case_id}: duplicate acceptable anchors"
         )
         checked += len(entries)
-    assert checked > 0
+    assert attached_case_ids == set(fixtures.ACCEPTABLE_FINDINGS), (
+        "acceptable_findings registry keys must all route into rendered manifests"
+    )
+    assert checked == sum(len(entries) for entries in fixtures.ACCEPTABLE_FINDINGS.values())
+
+
+def test_with_acceptable_is_noop_for_unknown_case():
+    """The routing helper leaves manifests without a registry entry unchanged
+    (no `acceptable_findings` key added)."""
+    manifest: dict = {}
+    result = fixtures._with_acceptable(manifest, "nonexistent_case")
+    assert result is manifest
+    assert result == {}
+    assert "acceptable_findings" not in result
 
 
 def test_trap_finding_gate_metadata_and_kill_candidates():
