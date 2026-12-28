@@ -482,6 +482,170 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
     assert expected_findings_total == len(holdout_fixtures._HOLDOUT_SPECS)
 
 
+# --- Corpus post-image syntax sanity (r7 fixture defects) ---
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _diff_post_images(diff_text: str) -> dict[str, list[str]]:
+    """Reconstruct each file's new-side post-image from a unified diff.
+
+    Validates diff well-formedness while reconstructing: every hunk body line
+    has a valid prefix (` `, `+`, `-`, `\\`) and the header's old/new counts
+    match the body. Multiple hunks per file append their new-side lines in
+    order (fixtures have one hunk per file, so this is lossless here).
+    """
+    images: dict[str, list[str]] = {}
+    for chunk in diff_text.split("diff --git ")[1:]:
+        lines = chunk.splitlines()
+        header_match = re.match(r"a/(.+) b/(.+)$", lines[0])
+        assert header_match is not None, f"unparseable diff header: {lines[0]!r}"
+        path = header_match.group(2)
+        assert header_match.group(1) == path, f"mismatched diff header: {lines[0]!r}"
+        post = images.setdefault(path, [])
+        index = 1
+        while index < len(lines):
+            line = lines[index]
+            index += 1
+            if not line.startswith("@@"):
+                assert line.startswith(("index ", "--- ", "+++ ")), (
+                    f"unexpected pre-hunk diff line: {line!r}"
+                )
+                continue
+            hunk = _HUNK_HEADER_RE.match(line)
+            assert hunk is not None, f"unparseable hunk header: {line!r}"
+            old_count = int(hunk.group(2) or "1")
+            new_count = int(hunk.group(4) or "1")
+            actual_old = actual_new = 0
+            while index < len(lines) and not lines[index].startswith("@@"):
+                body = lines[index]
+                index += 1
+                if body.startswith("+"):
+                    post.append(body[1:])
+                    actual_new += 1
+                elif body.startswith("-"):
+                    actual_old += 1
+                elif body.startswith(" "):
+                    post.append(body[1:])
+                    actual_old += 1
+                    actual_new += 1
+                elif body.startswith("\\"):
+                    continue
+                else:
+                    raise AssertionError(f"malformed diff line in {path}: {body!r}")
+            assert (actual_old, actual_new) == (old_count, new_count), (
+                f"{path}: hunk counts old={actual_old}/new={actual_new} "
+                f"do not match header old={old_count}/new={new_count}: {line!r}"
+            )
+    return images
+
+
+def _canonical_new_sides() -> dict[str, dict[str, list[str]]]:
+    """Full new-side source for spec-derived fixtures, keyed case id -> path.
+
+    Seeded/trap/holdout builders render diffs from these complete new files
+    (a unified diff hunk may omit unchanged lines beyond its context window),
+    so syntax sanity parses the complete intended post-image.
+    """
+    canonical: dict[str, dict[str, list[str]]] = {}
+    for spec in (
+        *fixtures._SEED_SPECS,
+        *fixtures._GAP_SPECS,
+        *fixtures._SUBTLE_SPECS,
+        *fixtures._TRAP_SPECS,
+    ):
+        canonical[spec["id"]] = {spec["path"]: list(spec["new"])}
+    for spec in holdout_fixtures._HOLDOUT_SPECS:
+        canonical[spec["id"]] = {f["path"]: list(f["new"]) for f in spec["files"]}
+    return canonical
+
+
+def test_python_post_images_parse_with_ast():
+    """Every Python new-side post-image in CORPUS + HOLDOUT parses cleanly.
+
+    Also validates each rendered diff is well-formed (valid hunk prefixes and
+    accurate old/new hunk counts). Spec-derived fixtures parse their complete
+    new file; hand-written diffs (representative/injection/large) parse the
+    rendered new-side hunk wrapped in a synthetic function body so standalone
+    indented fragments parse. Non-Python paths (by suffix) are excluded and
+    reported; no exclusions exist today.
+    """
+    canonical = _canonical_new_sides()
+    skipped: list[str] = []
+    parsed_paths = 0
+    for case_id, builder in list(fixtures.CORPUS.items()) + list(fixtures.HOLDOUT.items()):
+        diff_text, manifest, _meta = builder()
+        images = _diff_post_images(diff_text)
+        assert set(images) == set(manifest["changed_paths"]), (
+            f"{case_id}: diff paths {sorted(images)} != changed_paths"
+        )
+        if case_id in canonical:
+            assert set(canonical[case_id]) == set(images), case_id
+            for path, source_lines in canonical[case_id].items():
+                if not path.endswith(".py"):
+                    skipped.append(f"{case_id}:{path}")
+                    continue
+                ast.parse("\n".join(source_lines), filename=f"{case_id}:{path}")
+                parsed_paths += 1
+            continue
+        for path, source_lines in images.items():
+            if not path.endswith(".py"):
+                skipped.append(f"{case_id}:{path}")
+                continue
+            # Wrap the diff post-image in a function body so standalone hunk
+            # fragments (indented new-side lines) parse as valid Python; the
+            # uniform indent shift preserves relative indentation/syntax.
+            wrapped = (
+                "def _fixture_body():\n"
+                + "\n".join(f"    {line}" if line else "" for line in source_lines)
+                + "\n"
+            )
+            try:
+                ast.parse(wrapped, filename=f"{case_id}:{path}")
+            except SyntaxError as exc:
+                raise AssertionError(f"{case_id}: {path} post-image does not parse: {exc}") from exc
+            parsed_paths += 1
+    assert parsed_paths >= len(fixtures.CORPUS)
+    assert not skipped, f"non-Python fixtures excluded from parse check: {skipped}"
+
+
+def _bound_names(source_lines: list[str]) -> set[str]:
+    """Module/function-level names bound by imports, defs, and assignments."""
+    tree = ast.parse("\n".join(source_lines))
+    bound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bound.add(target.id)
+    return bound
+
+
+@pytest.mark.parametrize(
+    ("case_id", "required_names"),
+    [
+        ("tautological_assertion", {"MagicMock", "checkout"}),
+        ("skipped_security_test", {"pytest", "AuthError", "guard", "mint"}),
+        ("clock_dependent_test", {"time", "cache"}),
+    ],
+)
+def test_tests_gap_new_files_bind_called_names(case_id, required_names):
+    """The tests-gap fixtures define/import the names their tests call, so
+    they do not carry incidental NameError side defects."""
+    _diff_text, manifest, _meta = fixtures.CORPUS[case_id]()
+    path = manifest["changed_paths"][0]
+    bound = _bound_names(_canonical_new_sides()[case_id][path])
+    assert required_names <= bound, f"{case_id}: unbound names {sorted(required_names - bound)}"
+
+
 # --- Trap fixture gate metadata (F4/F5) ---
 
 
