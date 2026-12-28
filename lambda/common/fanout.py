@@ -1502,10 +1502,13 @@ _SYNTH_HEADING_RE = re.compile(r"^[ \t]{0,3}##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
 _SYNTH_ANY_HEADING_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*#{1,6}(?:[ \t].*)?$", re.MULTILINE)
 # Backtick or tilde CommonMark fence line (optionally blockquote-prefixed).
 _SYNTH_FENCE_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*(?:`{3,}|~{3,})", re.MULTILINE)
-# CommonMark setext heading underline (`===` / `---`) on its own line;
-# rejected when it immediately follows a non-blank line (so `Findings\n---`
-# or `Title\n===` can never render as a heading in the published comment).
-_SYNTH_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:=+|-+)[ \t]*$")
+# CommonMark setext heading underline (`===` / `---`) on its own line,
+# optionally blockquote-prefixed (`> --------`, nested `> > ---`);
+# rejected when it immediately follows non-blank (quoted or unquoted)
+# content, so `Findings\n---`, `Title\n===`, or `> Findings\n> ---` can
+# never render as a heading in the published comment.
+_SYNTH_BLOCKQUOTE_PREFIX_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]?)*")
+_SYNTH_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]?)*(?:=+|-+)[ \t]*$")
 
 
 def _has_setext_underline(content: str) -> bool:
@@ -1513,7 +1516,8 @@ def _has_setext_underline(content: str) -> bool:
     for line in content.splitlines():
         if previous_non_blank and _SYNTH_SETEXT_UNDERLINE_RE.match(line):
             return True
-        previous_non_blank = bool(line.strip())
+        without_quote_prefix = _SYNTH_BLOCKQUOTE_PREFIX_RE.sub("", line)
+        previous_non_blank = bool(without_quote_prefix.strip())
     return False
 
 

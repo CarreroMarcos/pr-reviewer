@@ -810,6 +810,23 @@ def test_parse_synth_sections_accepts_summary_then_risk_notes():
     assert indented == ("S", "R")
 
 
+def test_parse_synth_sections_accepts_bullet_list_reply():
+    # Ordinary bullet lists (including blockquoted ones) are prose, not
+    # setext underlines, so a normal reply must still parse.
+    parsed = fanout_mod._parse_synth_sections(
+        "## Summary\n\n- Adds validation.\n- Keeps API stable.\n\n"
+        "## Risk Notes\n\n- Watch the edge case.\n- Follow-up test needed.\n"
+    )
+    assert parsed == (
+        "- Adds validation.\n- Keeps API stable.",
+        "- Watch the edge case.\n- Follow-up test needed.",
+    )
+    quoted = fanout_mod._parse_synth_sections(
+        "## Summary\n\nS\n\n## Risk Notes\n\n> - quoted item\n> - second item\n"
+    )
+    assert quoted == ("S", "> - quoted item\n> - second item")
+
+
 @pytest.mark.parametrize(
     "content",
     [
@@ -829,12 +846,29 @@ def test_parse_synth_sections_accepts_summary_then_risk_notes():
         "## Summary\n\nS\n\n## Risk Notes\n\nRisk\n=====\n",
         "## Summary\n\nS\n\n## Risk Notes\n\nR\n\nTopic\n---\n",
         "Title\n=====\n\n## Summary\n\nS\n\n## Risk Notes\n\nR\n",
+        "## Summary\n\nS\n\n## Risk Notes\n\n> Findings\n> --------\n",
+        "## Summary\n\n> > Findings\n> > --------\n\n## Risk Notes\n\nR\n",
         "No headings at all.\n",
         "",
     ],
 )
 def test_parse_synth_sections_rejects_malformed(content):
     assert fanout_mod._parse_synth_sections(content) is None
+
+
+def test_parse_synth_sections_accepts_bullet_list_and_blockquote_bodies():
+    parsed = fanout_mod._parse_synth_sections(
+        "## Summary\n\n- summary item one\n- summary item two\n\n"
+        "## Risk Notes\n\n- risk item one\n- risk item two\n"
+    )
+    assert parsed == (
+        "- summary item one\n- summary item two",
+        "- risk item one\n- risk item two",
+    )
+    quoted = fanout_mod._parse_synth_sections(
+        "## Summary\n\n> quoted prose\n\n## Risk Notes\n\n> note\n"
+    )
+    assert quoted == ("> quoted prose", "> note")
 
 
 @pytest.mark.parametrize(
