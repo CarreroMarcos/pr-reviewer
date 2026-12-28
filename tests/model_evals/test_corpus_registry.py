@@ -225,18 +225,18 @@ def test_trap_prompts_undegraded():
 # --- Holdout registry boundary (separate from CORPUS) ---
 
 
-def test_holdout_registry_disjoint_and_excluded_from_default_capture():
+def test_holdout_registry_disjoint_from_corpus_and_scoring():
     """HOLDOUT is a separate registry: 3 deterministic realistic cases,
-    disjoint from CORPUS/SEED_SCORING_IDS/TRAP_IDS, so default capture
-    selection `list(fixtures.CORPUS)` (and seeded scoring) excludes it.
-    CORPUS counts stay 20 non-trap / 24 total / 18 defects."""
+    disjoint from CORPUS/SEED_SCORING_IDS/TRAP_IDS. Default capture
+    (`list(fixtures.CORPUS)`) and seeded scoring iterate CORPUS only, so
+    registry disjointness is what keeps holdout out of scope (actual
+    capture exclusion lives in capture.py, not asserted here). CORPUS
+    counts stay 20 non-trap / 24 total / 18 defects."""
     holdout = fixtures.HOLDOUT
     assert len(holdout) == 3
     assert set(holdout).isdisjoint(fixtures.CORPUS)
     assert set(holdout).isdisjoint(fixtures.SEED_SCORING_IDS)
     assert set(holdout).isdisjoint(fixtures.TRAP_IDS)
-    # Default capture iterates list(fixtures.CORPUS); holdout ids are absent.
-    assert set(holdout).isdisjoint(list(fixtures.CORPUS))
     # CORPUS counts unchanged (caveat N4).
     assert len(fixtures.CORPUS) == 24
     nontrap = [cid for cid in fixtures.CORPUS if cid not in fixtures.TRAP_IDS]
