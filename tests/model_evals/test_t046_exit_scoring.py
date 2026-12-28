@@ -166,3 +166,62 @@ def test_build_result_multi_round_and_insufficient_inputs_never_pass():
         assert bad["verdicts"]["precision"] != "pass"
         assert bad["band_resolution"]["resolved"] is False
         assert bad["effort"] == "needs-mars-ruling"
+
+
+def test_build_result_refuses_vacuous_or_malformed_inputs():
+    pin, base = _fixture_pin()
+    with pytest.raises(SystemExit):
+        t046.build_result({"meta": {"runs_per_case": 3}, "cases": {}}, base)
+    missing = json.loads(json.dumps(pin))
+    del missing["meta"]["runs_per_case"]
+    with pytest.raises(SystemExit):
+        t046.build_result(missing, base)
+    for bad in (0, -1, True, 1.5, "3", None):
+        altered = json.loads(json.dumps(pin))
+        altered["meta"]["runs_per_case"] = bad
+        with pytest.raises(SystemExit):
+            t046.build_result(altered, base)
+    manifest = pin["cases"]["c1"]["manifest"]
+    empty_runs = {
+        "meta": {"runs_per_case": 3},
+        "cases": {"c1": {"manifest": manifest, "runs": []}},
+    }
+    with pytest.raises(SystemExit):
+        t046.build_result(empty_runs, {"cases": {}})
+
+
+def test_main_loads_repeated_prior_rounds(tmp_path, monkeypatch):
+    pin, base = _fixture_pin()
+    pin_path = tmp_path / "pin.json"
+    base_path = tmp_path / "base.json"
+    manifest_path = tmp_path / "manifest.json"
+    out_path = tmp_path / "out.json"
+    pin_path.write_text(json.dumps(pin))
+    pin_bytes = pin_path.read_bytes()
+    base_path.write_text(json.dumps(base))
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "pin": {
+                    "sha256": hashlib.sha256(pin_bytes).hexdigest(),
+                    "bytes": len(pin_bytes),
+                }
+            }
+        )
+    )
+    prior_a = tmp_path / "prior-a.json"
+    prior_b = tmp_path / "prior-b.json"
+    prior_a.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.10}}))
+    prior_b.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.11}}))
+    monkeypatch.setattr(t046, "PIN", pin_path)
+    monkeypatch.setattr(t046, "BASE", base_path)
+    monkeypatch.setattr(t046, "MANIFEST", manifest_path)
+    monkeypatch.setattr(t046, "OUT", out_path)
+    t046.main(["--prior-round", str(prior_a), "--prior-round", str(prior_b)])
+    result = json.loads(out_path.read_text())
+    assert result["inputs"]["prior_rounds"] == 2
+    assert result["inputs"]["resolution_ambiguous"] is True
+    assert result["band_resolution"]["ambiguous"] is True
+    assert result["band_resolution"]["resolved"] is False
+    assert result["verdicts"]["precision"] != "pass"
+    assert result["effort"] == "needs-mars-ruling"

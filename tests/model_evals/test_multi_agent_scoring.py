@@ -577,3 +577,46 @@ def test_band_resolution_multi_round_and_ambiguous_inputs():
         recall_rounds=[0.05], precision_rounds=[0.20], ambiguous=True
     )
     assert ambiguous_pass["verdicts"] == {"recall": "inconclusive", "precision": "inconclusive"}
+
+
+def test_wrongful_kill_runs_per_case_none_and_invalid():
+    for kwargs in ({}, {"runs_per_case": None}):
+        report = mas.wrongful_kill_report(
+            runs=[], manifests={}, vectors={}, subtle_ids=[], **kwargs
+        )
+        assert report["subtle_expected"] is None
+        assert mas.wrongful_kills_verdict(report) == "inconclusive"
+    for bad in (0, -1, True, 1.5, "3"):
+        with pytest.raises(ValueError):
+            mas.wrongful_kill_report(
+                runs=[], manifests={}, vectors={}, subtle_ids=[], runs_per_case=bad
+            )
+
+
+def test_wrongful_kills_verdict_fail_branches():
+    for overrides in (
+        {"wrongful_kills": 1, "subtle_violations": []},
+        {"wrongful_kills": 0, "subtle_violations": [{"case_id": "s", "run_index": 0}]},
+    ):
+        kills, fidelity, floors = clean_inputs()
+        kills.update(overrides)
+        assert mas.wrongful_kills_verdict(kills) == "fail"
+        out = mas.evaluate_ab(
+            d=0.0,
+            p=0.2,
+            kill_report=kills,
+            fidelity_report=fidelity,
+            floors_report=floors,
+            mode="full",
+            p95_low=100.0,
+            p95_default=200.0,
+        )
+        assert out["verdicts"]["wrongful_kills"] == "fail"
+        assert out["effort"] == "needs-mars-ruling"
+
+
+def test_round_measurements_malformed_and_alias():
+    for record in ([], None, "x"):
+        assert mas.round_measurements(record) is None
+    assert mas.round_measurements({"metrics": {"recall_d": True, "precision_p": 0.1}}) is None
+    assert mas.round_measurements({"d": 0.1, "p": 0.2}) == (0.1, 0.2)

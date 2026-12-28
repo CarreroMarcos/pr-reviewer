@@ -59,7 +59,7 @@ def verify_pin(pin_path: Path | str = PIN, manifest_path: Path | str = MANIFEST)
 
 
 def _verify_pin() -> None:
-    verify_pin()
+    verify_pin(PIN, MANIFEST)
 
 
 def build_result(
