@@ -1,11 +1,15 @@
 """Multi-agent capture resume-provenance and prompt-vocabulary tests.
 
-F4 (as amended by the orchestrator ruling + hunt F2): `--resume` refuses
-when prior pin provenance disagrees on `prompt_shas` (legacy short keys
-normalized), `model`, `fanout_concurrency`, or `runs_per_case` (shrink or
-missing/non-numeric; non-shrinking top-up is allowed to preserve the
-authoritative partial-resume contract test), or when prior/meta is not a
-mapping. `effort` is NOT refused: `meta.invocations[]` carries full
+F4 (as amended by the orchestrator ruling + hunt F2 + verify F2a/F2b):
+`--resume` refuses when prior pin provenance disagrees on `prompt_shas`
+(legacy short keys normalized), `model`, `fanout_concurrency`, or
+`runs_per_case` (shrink, missing/non-numeric, or non-positive; fresh
+`--runs` must be a positive int too), or when prior/meta is not a mapping.
+Non-shrinking same-case top-up is allowed to preserve the authoritative
+partial-resume contract test; a prior case with stored runs that is NOT
+among the current `--cases` must already match the requested run count
+or resume is refused (otherwise scalar meta would contradict its retained
+runs). `effort` is NOT refused: `meta.invocations[]` carries full
 per-invocation provenance, so mixed-effort resume stays attributable.
 
 `prompt_shas()` speaks the canonical `fixtures._PROMPT_SHAS` key
@@ -140,6 +144,21 @@ def _pin(meta):
             "runs_per_case",
             id="runs-per-case-non-numeric",
         ),
+        pytest.param(
+            _pin(_meta(runs_per_case=0)),
+            "runs_per_case",
+            id="runs-per-case-zero",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=-1)),
+            "runs_per_case",
+            id="runs-per-case-negative",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=True)),
+            "runs_per_case",
+            id="runs-per-case-bool",
+        ),
         pytest.param(_pin(None), "meta", id="meta-not-mapping"),
         pytest.param([], "meta", id="prior-pin-not-mapping"),
     ],
@@ -150,6 +169,60 @@ def test_resume_provenance_guard(prior, reason):
     else:
         with pytest.raises(SystemExit, match=reason):
             cma._assert_resume_compatible(prior, _CURRENT)
+
+
+def _pin_with_runs(meta, case_id, run_count):
+    return {
+        "meta": meta,
+        "cases": {
+            case_id: {
+                "runs": [{"run_index": index} for index in range(run_count)],
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("prior", "current", "reason"),
+    [
+        pytest.param(
+            _pin_with_runs(_meta(runs_per_case=1), "representative", 1),
+            _meta(runs_per_case=3, cases=["path_traversal"]),
+            "not in the current --cases",
+            id="retained-case-run-count-mismatch-refused",
+        ),
+        pytest.param(
+            _pin_with_runs(_meta(runs_per_case=1), "representative", 1),
+            _meta(runs_per_case=3, cases=["representative"]),
+            None,
+            id="same-case-top-up-allowed",
+        ),
+        pytest.param(
+            _pin_with_runs(_meta(runs_per_case=3), "representative", 3),
+            _meta(runs_per_case=3, cases=["path_traversal"]),
+            None,
+            id="retained-case-matching-run-count-allowed",
+        ),
+    ],
+)
+def test_resume_selective_case_run_count_guard(prior, current, reason):
+    if reason is None:
+        cma._assert_resume_compatible(prior, current)
+    else:
+        with pytest.raises(SystemExit, match=reason):
+            cma._assert_resume_compatible(prior, current)
+
+
+@pytest.mark.parametrize(
+    "bad_runs",
+    ["0", "-1", "True", "1.5"],
+    ids=["zero", "negative", "boolish", "non-integer"],
+)
+def test_fresh_capture_refuses_non_positive_or_non_int_runs(tmp_path, bad_runs):
+    output = tmp_path / "pinned_multi_agent.json"
+    with pytest.raises(SystemExit):
+        cma.main(["--runs", bad_runs, "--output", str(output)])
+    assert not output.exists()
 
 
 def test_prompt_shas_and_templates_use_canonical_vocabulary():

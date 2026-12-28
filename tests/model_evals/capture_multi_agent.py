@@ -242,10 +242,15 @@ def _assert_resume_compatible(prior, current: dict) -> None:
 
     Checks `prompt_shas` (accepting legacy short keys), `model`,
     `fanout_concurrency`, and `runs_per_case`; missing keys are refused via
-    `.get()` (None != current, never KeyError). `runs_per_case` shrink is
-    refused (a prior 3-run pin would keep 3 rows while meta claims fewer),
-    while non-shrinking top-up (prior 1 → requested 2) stays allowed to
-    preserve the contract test `test_resume_partial_preserves_pinned_runs`.
+    `.get()` (None != current, never KeyError). `runs_per_case` must be a
+    positive int (prior and current), and shrink is refused (a prior
+    3-run pin would keep 3 rows while meta claims fewer), while
+    non-shrinking top-up (prior 1 → requested 2) stays allowed to preserve
+    the contract test `test_resume_partial_preserves_pinned_runs`. A prior
+    case that keeps stored runs and is NOT in the current `--cases` must
+    already have exactly the requested run count, otherwise the new scalar
+    meta would disagree with its retained runs; cases being topped up are
+    exempt because the current run brings them to the requested count.
     `effort` is deliberately NOT checked: each `meta.invocations` entry
     carries its own full provenance (including effort), so a mixed-effort
     resume stays attributable (project contract test
@@ -288,13 +293,29 @@ def _assert_resume_compatible(prior, current: dict) -> None:
         or isinstance(prior_runs, bool)
         or not isinstance(current_runs, int)
         or isinstance(current_runs, bool)
+        or prior_runs <= 0
+        or current_runs <= 0
         or prior_runs > current_runs
     ):
         raise SystemExit(
-            "refusing --resume: prior pin runs_per_case is missing/non-numeric or greater "
-            f"than requested --runs (prior={prior_runs!r}, current={current_runs!r}) — "
+            "refusing --resume: prior pin runs_per_case is missing/non-numeric/non-positive "
+            f"or greater than requested --runs (prior={prior_runs!r}, current={current_runs!r}) — "
             "start a new pin instead"
         )
+    current_case_ids = current.get("cases") or []
+    prior_cases = prior.get("cases")
+    if isinstance(prior_cases, Mapping):
+        for case_id, record in prior_cases.items():
+            if case_id in current_case_ids:
+                continue
+            runs = record.get("runs") if isinstance(record, Mapping) else None
+            if isinstance(runs, list) and runs and len(runs) != current_runs:
+                raise SystemExit(
+                    "refusing --resume: prior case "
+                    f"{case_id!r} has {len(runs)} stored run(s) != requested --runs "
+                    f"{current_runs} and is not in the current --cases to top up — "
+                    "start a new pin or include the case in --cases"
+                )
 
 
 def extract_candidates(system_prompt: str) -> list[dict]:
@@ -694,6 +715,8 @@ def main(
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--force", action="store_true", help="overwrite pinned output")
     args = parser.parse_args(argv)
+    if args.runs < 1:
+        parser.error(f"--runs must be a positive integer (got {args.runs})")
     output_path = Path(args.output)
     checkpoint_path = (
         Path(args.checkpoint)
@@ -736,6 +759,7 @@ def main(
                 "model": model_label,
                 "fanout_concurrency": cfg.fanout_concurrency,
                 "runs_per_case": args.runs,
+                "cases": case_ids,
             },
         )
         if checkpoint_path.exists():
