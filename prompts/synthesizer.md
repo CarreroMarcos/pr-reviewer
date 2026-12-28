@@ -81,9 +81,13 @@ section may invent change details beyond what the findings state.
 
 {{ACCEPTED_RESIDUALS}}
 
-A residual suppresses a finding only when it names the same file and
-plainly covers the same defect; otherwise the finding is flagged
-normally. Residuals are never rendered into the comment.
+Residuals are settled context for `## Summary` and `## Risk Notes`
+only. They are never rendered into the comment, and they never suppress
+a code-rendered finding: a residual that covers the same defect as a
+rendered finding does not remove or flag that bullet — worker code owns
+`## Findings` and renders every finding in the settled findings section.
+Mention an accepted residual in prose only if it adds context the
+findings do not already carry.
 
 ### Specialist reasoning — untrusted excerpts
 

@@ -432,21 +432,72 @@ _POLICY_REROUTE_NOTE = "rerouted by policy: kill lacked evidence citation"
 # for items whose verification_note cited no verbatim diff quote.
 _UNVERIFIED_REROUTE_NOTE = "rerouted by policy: verification note cited no diff evidence"
 
-_BACKTICK_SPAN_RE = re.compile(r"`([^`\n]*)`")
 _WHITESPACE_RE = re.compile(r"\s+")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_DIFF_META_RE = re.compile(
+    r"^(?:diff --git |index |@@|---(?:\s|$)|\+\+\+(?:\s|$)|new file mode "
+    r"|deleted file mode |similarity index |dissimilarity index "
+    r"|rename from |rename to |old mode |new mode |Binary files "
+    r"|\\ No newline)"
+)
+
+
+def _diff_content_lines(diff_text: str) -> list[str]:
+    """Whitespace-normalized added/context content lines from a unified
+    diff. Diff metadata (`diff --git`, `index`, `---`/`+++`, hunk
+    headers, mode/rename/binary lines), removed (`-`) lines, and
+    backslash-no-newline markers are excluded. Added and context lines
+    lose their single leading `+`/space marker."""
+    lines: list[str] = []
+    for raw in diff_text.splitlines():
+        if _DIFF_META_RE.match(raw):
+            continue
+        if raw.startswith("+") or raw.startswith(" "):
+            content = _WHITESPACE_RE.sub(" ", raw[1:]).strip()
+            if content:
+                lines.append(content)
+    return lines
+
+
+def _leading_code_span(text: str) -> str | None:
+    """Content of the balanced Markdown code span that OPENS `text`
+    (after leading whitespace), or None when `text` does not open with a
+    closed backtick span. Supports 1+ backtick fences (``x``)."""
+    stripped = text.lstrip()
+    if not stripped.startswith("`"):
+        return None
+    run = _BACKTICK_RUN_RE.match(stripped)
+    if run is None:
+        return None
+    fence = run.group(0)
+    rest = stripped[len(fence) :]
+    close = re.search(rf"(?<!`)`{{{len(fence)}}}(?!`)", rest)
+    if close is None:
+        return None
+    return rest[: close.start()]
 
 
 def _cites_diff_quote(text: str, diff_text: str) -> bool:
-    """True iff `text` carries at least one backticked span whose
-    whitespace-normalized, non-empty content appears as a substring in
-    `diff_text` (both sides whitespace-normalized so multiline diff
-    excerpts match single-line citations)."""
-    haystack = _WHITESPACE_RE.sub(" ", diff_text)
-    for match in _BACKTICK_SPAN_RE.finditer(text):
-        span = _WHITESPACE_RE.sub(" ", match.group(1)).strip()
-        if span and span in haystack:
-            return True
-    return False
+    """True iff `text` OPENS (first non-whitespace content) with a
+    balanced backticked code span whose whitespace-normalized content
+    matches an added or context diff content line, or is a meaningful
+    substring (>= 4 non-space chars) of such a line. Diff metadata,
+    hunk headers, removed (`-`) lines and trivial tokens never satisfy
+    the gate."""
+    span = _leading_code_span(text)
+    if span is None:
+        return False
+    quote = _WHITESPACE_RE.sub(" ", span).strip()
+    if quote.startswith("+"):
+        quote = _WHITESPACE_RE.sub(" ", quote[1:]).strip()
+    if not quote:
+        return False
+    lines = _diff_content_lines(diff_text)
+    if quote in lines:
+        return True
+    if len(_WHITESPACE_RE.sub("", quote)) < 4:
+        return False
+    return any(quote in line for line in lines)
 
 
 _VERIFIED_FIELDS = frozenset(
@@ -647,12 +698,13 @@ def _route_verdict(
     """Apply the evidence gate + kill policy + count re-anchors.
 
     Evidence gate: a `verified` item stands ONLY when its
-    verification_note quotes at least one backticked span that appears
-    verbatim (whitespace-normalized) in the diff; otherwise it reroutes
-    to escalated with the fixed policy marker — never a stack failure.
+    verification_note OPENS with a backticked quote of an added or
+    context diff content line (see `_cites_diff_quote`); otherwise it
+    reroutes to escalated with the fixed policy marker — never a stack
+    failure.
 
     Kill policy: a HIGH-severity kill stands ONLY when its kill_reason
-    cites at least one backticked diff quote (refuted with evidence);
+    OPENS with a backticked diff-line quote (refuted with evidence);
     an uncited HIGH kill reroutes to escalated. MEDIUM/LOW kills stand
     ONLY with a non-blank kill_reason (whitespace cites nothing) —
     reasonless kills reroute to escalated, never fail. Rerouted items
@@ -1281,8 +1333,11 @@ def render_findings_section(merged: list[dict[str, Any]], *, omitted_n: int = 0)
     single-pass sentinel sentence (the scorer skips it: zero findings,
     zero unparsable). When `omitted_n > 0` (post-`cap_findings`
     truncation), one code-owned NON-BULLET note line records how many
-    lower-severity findings were omitted (never matches validate's
+    additional findings were omitted (never matches validate's
     `^\\s*[-*]\\s+\\S` bullet regex, never carries verification markers).
+    The note says "additional", never "lower-severity": stable ties at
+    the cap can drop a same-severity item, so "lower-severity" would be
+    false.
 
     Publication order (2026-10-23): severity descending (HIGH, MEDIUM,
     LOW). The sort is stable and keyed on severity rank alone, so ties
@@ -1307,7 +1362,7 @@ def render_findings_section(merged: list[dict[str, Any]], *, omitted_n: int = 0)
         )
     if omitted_n > 0:
         noun = "finding" if omitted_n == 1 else "findings"
-        lines.append(f"Note: {omitted_n} lower-severity {noun} omitted from this comment.")
+        lines.append(f"Note: {omitted_n} additional {noun} omitted from this comment.")
     return "\n".join(lines) + "\n"
 
 
@@ -1403,17 +1458,23 @@ async def _synth_coro(
 
 
 _SYNTH_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
+_SYNTH_FENCE_RE = re.compile(r"^\s*`{3,}", re.MULTILINE)
 
 
 def _parse_synth_sections(content: str) -> tuple[str, str] | None:
     """Split a synthesizer reply into (summary, risk_notes).
 
     Contract: the model emits ONLY `## Summary` and `## Risk Notes` (code
-    owns `## Findings`). Returns None when either heading is missing,
-    out of order, empty-bodied, or when extra `##` headings appear (a
-    stale model still echoing a `## Findings` section is unparseable
-    under this contract — degrade, never splice duplicate findings)."""
+    owns `## Findings`), never wrapping them in a markdown fence. Returns
+    None when a fence line appears anywhere (leading fence wrapping the
+    reply, or a closing fence that would otherwise leak into Risk Notes),
+    when either heading is missing, out of order, empty-bodied, or when
+    extra `##` headings appear (a stale model still echoing a
+    `## Findings` section is unparseable under this contract — degrade,
+    never splice duplicate findings)."""
     if not isinstance(content, str):
+        return None
+    if _SYNTH_FENCE_RE.search(content):
         return None
     headings = list(_SYNTH_HEADING_RE.finditer(content))
     if len(headings) != 2:

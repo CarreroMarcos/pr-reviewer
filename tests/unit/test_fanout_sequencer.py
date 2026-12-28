@@ -233,7 +233,7 @@ class ScriptedFanoutCall:
                         "suggested_fix": c["suggested_fix"],
                         "severity": c["severity"],
                         "category": c["category"],
-                        "verification_note": "reproduced: `+real change`",
+                        "verification_note": "`real change` reproduced",
                     }
                     for c in candidates
                 ],
@@ -730,7 +730,7 @@ def test_verifier_output_accepted_unclamped_with_documentation():
                     "suggested_fix": c["suggested_fix"],
                     "severity": c["severity"],
                     "category": c["category"],
-                    "verification_note": "reproduced: `+real change`",
+                    "verification_note": "`real change` reproduced",
                 }
                 for c in candidates
             ],

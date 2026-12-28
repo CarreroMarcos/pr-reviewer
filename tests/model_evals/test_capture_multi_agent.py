@@ -75,7 +75,7 @@ class ScriptedLegs:
     deterministic; the final count assertion pins the 5-call shape
     against sequencer drift."""
 
-    VERIFIED_NOTE = "smoke-verified: `+    return cur.fetchall()`"
+    VERIFIED_NOTE = "`return cur.fetchall()` reproduces the failure"
     SYNTH_REPLY = "## Summary\n\nSmoke summary.\n\n## Risk Notes\n\nNone.\n"
 
     def __init__(self):

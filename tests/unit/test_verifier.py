@@ -31,7 +31,16 @@ from common.fanout import FanoutDegraded, run_verifier
 from common.llm import LlmError, ReviewResult
 
 V_PROMPT = "VPrompt-sentinel"
-DIFF_TEXT = "diff --git a/foo.py b/foo.py"
+DIFF_TEXT = (
+    "diff --git a/foo.py b/foo.py\n"
+    "index 1234567..89abcde 100644\n"
+    "--- a/foo.py\n"
+    "+++ b/foo.py\n"
+    "@@ -1,3 +1,4 @@\n"
+    "-old_value = 1\n"
+    "+new_value = 2\n"
+    " context = 3\n"
+)
 
 API_KEY = "glm-test-key-not-a-credential"  # noqa: S105 (dummy fixture)
 MODEL = "glm-5.3-flash"
@@ -39,9 +48,9 @@ ENDPOINT = "https://api.z.ai/v1/chat/completions"
 
 REROUTE_MARKER = "rerouted by policy: kill lacked evidence citation"
 UNVERIFIED_REROUTE_NOTE = "rerouted by policy: verification note cited no diff evidence"
-# A verification note that cites a verbatim diff quote (backticked span
-# present in DIFF_TEXT) — passes the evidence gate.
-VERIFIED_NOTE = "confirmed: `diff --git a/foo.py b/foo.py` reproduces the failure"
+# A verification note that OPENS with a backticked quote of an added diff
+# content line (present in DIFF_TEXT) — passes the evidence gate.
+VERIFIED_NOTE = "`new_value = 2` reproduces the failure"
 
 
 def make_cfg(**overrides):
@@ -254,7 +263,7 @@ def test_high_kill_with_cited_diff_quote_stands():
         "killed": [
             {
                 "candidate_id": "correctness:0",
-                "kill_reason": "refuted: `diff --git a/foo.py b/foo.py` is a no-op",
+                "kill_reason": "`new_value = 2` is a no-op",
             }
         ],
         "escalated": [],
@@ -263,7 +272,7 @@ def test_high_kill_with_cited_diff_quote_stands():
     assert outcome["killed"] == [
         {
             "candidate_id": "correctness:0",
-            "kill_reason": "refuted: `diff --git a/foo.py b/foo.py` is a no-op",
+            "kill_reason": "`new_value = 2` is a no-op",
         }
     ]
     assert outcome["escalated"] == []
@@ -274,14 +283,14 @@ def test_high_kill_with_non_diff_backtick_reroutes():
     payload = {
         "verified": [],
         "killed": [
-            {"candidate_id": "correctness:0", "kill_reason": "refuted by `unrelated quote`"}
+            {"candidate_id": "correctness:0", "kill_reason": "`unrelated quote` refutes it"}
         ],
         "escalated": [],
     }
     outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
     assert outcome["killed"] == []
     assert len(outcome["escalated"]) == 1
-    assert outcome["escalated"][0]["escalation_reason"] == "refuted by `unrelated quote`"
+    assert outcome["escalated"][0]["escalation_reason"] == "`unrelated quote` refutes it"
 
 
 # --- policy: verified items need a cited diff quote ---------------------------------
@@ -311,7 +320,7 @@ def test_verified_without_diff_quote_reroutes_to_escalated():
 def test_verified_with_backtick_not_in_diff_reroutes():
     payload = {
         "verified": [
-            verified_item("correctness:0", verification_note="proven by `not in the diff`")
+            verified_item("correctness:0", verification_note="`not in the diff` proved it")
         ],
         "killed": [],
         "escalated": [],
@@ -319,6 +328,50 @@ def test_verified_with_backtick_not_in_diff_reroutes():
     outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
     assert outcome["verified"] == []
     assert outcome["escalated"][0]["escalation_reason"] == UNVERIFIED_REROUTE_NOTE
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "confirmed: `new_value = 2`",  # quote does not OPEN the note
+        "confirmed: `a`",  # trivial one-char token
+        "`+`",  # bare marker token
+        "`diff --git a/foo.py b/foo.py`",  # diff metadata header
+        "`index 1234567..89abcde 100644`",  # index header
+        "`--- a/foo.py`",  # old-file header
+        "`+++ b/foo.py`",  # new-file header
+        "`@@ -1,3 +1,4 @@`",  # hunk header
+        "`old_value = 1`",  # removed line
+        "`et`",  # < 4 non-space chars, not a full line
+        "`unrelated quote`",  # absent from diff
+        "no backticks at all",
+        "``",  # unclosed fence
+    ],
+)
+def test_cites_diff_quote_rejects_non_evidence(note):
+    assert fanout_mod._cites_diff_quote(note, DIFF_TEXT) is False
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "`new_value = 2` reproduces it",  # added line, exact
+        "`+new_value = 2` reproduces it",  # added line with diff marker
+        "`context = 3` is unchanged",  # context line, exact
+        "`new_value` reproduces it",  # meaningful substring, >= 4 chars
+        "``new_value = 2`` reproduces it",  # double-backtick code span
+        "  `new_value = 2` reproduces it",  # leading whitespace before quote
+        "`new_value = 2`",
+    ],
+)
+def test_cites_diff_quote_accepts_added_context_line_quotes(note):
+    assert fanout_mod._cites_diff_quote(note, DIFF_TEXT) is True
+
+
+def test_cites_diff_quote_rejects_short_partial_substring():
+    diff = "+alpha\n+beta\n"
+    assert fanout_mod._cites_diff_quote("`et` cites a token", diff) is False
+    assert fanout_mod._cites_diff_quote("`alpha` proves it", diff) is True
 
 
 # --- policy: MEDIUM/LOW kills need cited reasons -----------------------------------

@@ -684,7 +684,8 @@ def test_cap_findings_no_truncation_under_limit():
 def test_render_findings_section_omission_note_is_non_bullet():
     merged = dedupe_findings([sv()], [])
     section = render_findings_section(merged, omitted_n=3)
-    assert section.endswith("Note: 3 lower-severity findings omitted from this comment.\n")
+    assert section.endswith("Note: 3 additional findings omitted from this comment.\n")
+    assert "lower-severity" not in section
     assert "- Note:" not in section
     note_line = [line for line in section.splitlines() if line.startswith("Note:")]
     assert len(note_line) == 1
@@ -693,7 +694,8 @@ def test_render_findings_section_omission_note_is_non_bullet():
 
 def test_render_findings_section_singular_omission_note():
     section = render_findings_section(dedupe_findings([sv()], []), omitted_n=1)
-    assert "Note: 1 lower-severity finding omitted" in section
+    assert "Note: 1 additional finding omitted from this comment." in section
+    assert "lower-severity" not in section
 
 
 def test_stage_caps_survivors_and_notes_omission():
@@ -714,7 +716,8 @@ def test_stage_caps_survivors_and_notes_omission():
     done = [e for e in events if e["type"] == "review_synthesized"][0]
     assert done["findings_merged_n"] == DEFAULT_MAX_FINDINGS
     prompt = call.calls[0]["system_prompt"]
-    assert "Note: 2 lower-severity findings omitted from this comment." in prompt
+    assert "Note: 2 additional findings omitted from this comment." in prompt
+    assert "lower-severity" not in prompt
     assert outcome.comment.count("\n- [") == DEFAULT_MAX_FINDINGS
 
 
@@ -743,6 +746,40 @@ def test_parse_synth_sections_accepts_summary_then_risk_notes():
 )
 def test_parse_synth_sections_rejects_malformed(content):
     assert fanout_mod._parse_synth_sections(content) is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "```markdown\n## Summary\n\nS\n\n## Risk Notes\n\nR\n```\n",
+        "```\n## Summary\n\nS\n\n## Risk Notes\n\nR\n",
+        "## Summary\n\nS\n\n## Risk Notes\n\nR\n```\n",
+        "## Summary\n\n```\ncode\n```\n\n## Risk Notes\n\nR\n",
+    ],
+)
+def test_parse_synth_sections_rejects_fenced_replies(content):
+    assert fanout_mod._parse_synth_sections(content) is None
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "```markdown\n## Summary\n\nS\n\n## Risk Notes\n\nR\n```\n",
+        "## Summary\n\nS\n\n## Risk Notes\n\nR\n```\n",
+    ],
+)
+def test_stage_degrades_on_fenced_synth_reply(malformed):
+    call = ScriptedSynth(("ok", malformed))
+    events = []
+    with pytest.raises(FanoutDegraded) as excinfo:
+        invoke(call, events=events)
+    assert (excinfo.value.reason, excinfo.value.failed_stage) == (
+        "invalid_response",
+        "synthesizer",
+    )
+    failed = [e for e in events if e["type"] == "synthesizer_failed"]
+    assert len(failed) == 1 and failed[0]["error_class"] == "invalid_response"
+    assert [e for e in events if e["type"] == "review_synthesized"] == []
 
 
 def test_stage_splices_code_rendered_findings_between_model_sections():
