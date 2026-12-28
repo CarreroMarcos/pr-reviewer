@@ -63,9 +63,9 @@
       "precision": 0.5,
       "detected_hits": 1,
       "recall_detected": 1.0,
-      "accepted_additional": 0,
-      "noise": 1,
-      "precision_adj": 0.5,
+      "accepted_additional": 1,
+      "noise": 0,
+      "precision_adj": 1.0,
       "severity_confusion": {
         "HIGH": {
           "MEDIUM": 1
@@ -153,9 +153,9 @@
       "precision": 0.3333,
       "detected_hits": 1,
       "recall_detected": 1.0,
-      "accepted_additional": 0,
-      "noise": 2,
-      "precision_adj": 0.3333,
+      "accepted_additional": 2,
+      "noise": 0,
+      "precision_adj": 1.0,
       "severity_confusion": {
         "MEDIUM": {
           "HIGH": 1
@@ -303,9 +303,9 @@
       "precision": 0.3333,
       "detected_hits": 1,
       "recall_detected": 1.0,
-      "accepted_additional": 0,
-      "noise": 2,
-      "precision_adj": 0.3333,
+      "accepted_additional": 1,
+      "noise": 1,
+      "precision_adj": 0.5,
       "severity_confusion": {
         "HIGH": {
           "LOW": 1
@@ -420,9 +420,9 @@
     "avg_comment_length": 1266.0,
     "detected_hits": 13,
     "recall_detected": 1.0,
-    "accepted_additional": 0,
-    "noise": 13,
-    "precision_adj": 0.5,
+    "accepted_additional": 4,
+    "noise": 9,
+    "precision_adj": 0.5909,
     "severity_confusion": {
       "HIGH": {
         "HIGH": 3,
