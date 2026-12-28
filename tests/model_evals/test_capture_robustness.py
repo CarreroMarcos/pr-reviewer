@@ -276,6 +276,46 @@ def test_socket_guard_repoints_sockettype_raw_alias():
     assert result.returncode == 0, result.stderr
 
 
+def test_socket_guard_repoints_raw_sockettype_alias():
+    """When the `_socket` module exposes `SocketType` aliasing the raw C
+    type, install must repoint it at the guarding type."""
+    conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
+    code = (
+        "import _socket, runpy, socket\n"
+        f"conftest = {str(conftest_path)!r}\n"
+        "ns = runpy.run_path(conftest)\n"
+        "raw = _socket.socket\n"
+        "_socket.SocketType = raw\n"
+        "ns['_install_socket_guard']()\n"
+        "assert _socket.SocketType is not raw\n"
+        "assert _socket.SocketType is _socket.socket\n"
+        "sock = _socket.SocketType(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "try:\n"
+        "    for call in (\n"
+        "        lambda: sock.connect(('127.0.0.1', 9)),\n"
+        "        lambda: sock.send(b'probe'),\n"
+        "    ):\n"
+        "        try:\n"
+        "            call()\n"
+        "        except RuntimeError as exc:\n"
+        "            assert 'ACCEPTANCE_LIVE' in str(exc), exc\n"
+        "        else:\n"
+        "            raise AssertionError('_socket.SocketType not guarded')\n"
+        "finally:\n"
+        "    sock.close()\n"
+    )
+    env = {**os.environ, "ACCEPTANCE_LIVE": "1"}
+    result = subprocess.run(  # noqa: S603 — fixed interpreter + literal code, no shell
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_socket_guard_installs_without_sendmsg():
     """Runtime whose raw socket type has no `sendmsg` (like non-Linux
     platforms): install must succeed without exposing a sendmsg guard
