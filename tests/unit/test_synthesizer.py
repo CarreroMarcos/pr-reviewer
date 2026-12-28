@@ -500,6 +500,7 @@ def test_stage_merges_and_counts():
     assert verdict.reasons == ()
     done = [e for e in events if e["type"] == "review_synthesized"]
     assert len(done) == 1
+    assert [e for e in events if e["type"] == "synthesizer_failed"] == []
     assert done[0]["findings_merged_n"] == 1
     assert done[0]["dropped_as_duplicate_n"] == 1
     assert done[0]["tokens_in"] == 150

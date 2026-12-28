@@ -83,3 +83,13 @@ def test_token_rollup_existing_events_unchanged_and_failed_zero_adds_nothing():
     }
     assert token_rollup([synthesized, failed_zero]) == token_rollup([synthesized])
     assert json.loads(json.dumps(synthesized))["findings_omitted_n"] == 0
+
+
+def test_token_rollup_tolerates_legacy_synthesizer_failed_without_token_keys():
+    """Legacy raw `synthesizer_failed` events predate token fields:
+    rollup treats missing keys as 0 and never raises."""
+    legacy = {"type": "synthesizer_failed", "error_class": "invalid_response", "latency_ms": 5}
+    assert token_rollup([legacy]) == {
+        "token_usage": 0,
+        "token_usage_by_stage": {"wave": 0, "verifier": 0, "synthesizer": 0},
+    }

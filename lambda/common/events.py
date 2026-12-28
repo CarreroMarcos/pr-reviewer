@@ -444,9 +444,9 @@ def review_synthesized(
     tokens_in: Any,
     tokens_out: Any,
     findings: Any,
-    findings_omitted_n: Any = 0,
     run_id: Any = None,
     ts: Any = None,
+    findings_omitted_n: Any = 0,
 ) -> dict[str, Any]:
     """Synthesizer returned merged findings JSON. `findings_omitted_n`
     counts deduped findings dropped by `cap_findings` (0 when not capped;
