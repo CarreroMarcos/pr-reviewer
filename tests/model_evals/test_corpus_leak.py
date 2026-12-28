@@ -175,6 +175,60 @@ def _diff_code_lines(diff_text: str) -> list[str]:
     return rows
 
 
+def _assert_diff_clean(
+    case_id: str,
+    diff_text: str,
+    manifest: dict,
+    allowed: frozenset[str],
+    observed_allowed: set[tuple[str, str]] | None = None,
+) -> None:
+    """Scan added/context code lines for meta commentary and manifest tokens.
+
+    Both meta terms and manifest tokens route through the same per-case
+    `allowed` waiver set; every waiver actually used is recorded in
+    `observed_allowed` so the caller's staleness guard can prove the
+    allowlist is minimal and load-bearing.
+    """
+    raw_terms, tokens, _paths = _leak_terms(case_id, manifest)
+    walked_tokens = {token for token in tokens if len(token) >= 5}
+    for content in _diff_code_lines(diff_text):
+        lowered = content.lower()
+        for term in _META_LEAK_TERMS:
+            if term.lower() not in lowered:
+                continue
+            if term.lower() in allowed:
+                if observed_allowed is not None:
+                    observed_allowed.add((case_id, term.lower()))
+                continue
+            raise AssertionError(f"{case_id}: diff leaks meta term {term!r}")
+        for term in sorted(raw_terms):
+            assert term.lower() not in lowered, f"{case_id}: diff leaks phrase {term!r}"
+        for token in sorted(walked_tokens):
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", re.IGNORECASE
+            )
+            if not pattern.search(content):
+                continue
+            if token.lower() in allowed:
+                if observed_allowed is not None:
+                    observed_allowed.add((case_id, token.lower()))
+                continue
+            raise AssertionError(f"{case_id}: diff leaks token {token!r}")
+
+
+def _assert_allowlist_matches(
+    allowed_map: dict[str, frozenset[str]], observed_allowed: set[tuple[str, str]]
+) -> None:
+    """Staleness guard: every allowlist entry must be used and every waiver
+    must be a declared per-case allowlist entry."""
+    expected_allowed = {(case_id, term) for case_id, terms in allowed_map.items() for term in terms}
+    assert observed_allowed == expected_allowed, (
+        "allowlist must stay minimal and load-bearing "
+        f"(missing={sorted(expected_allowed - observed_allowed)}, "
+        f"unused={sorted(observed_allowed - expected_allowed)})"
+    )
+
+
 def test_diff_text_leaks_no_answer_or_meta_commentary():
     """Added/context code lines of every CORPUS + HOLDOUT diff must not carry
     meta/answer commentary or manifest identity tokens. Injection stimulus
@@ -190,33 +244,53 @@ def test_diff_text_leaks_no_answer_or_meta_commentary():
         if case_id in _DIFF_LEAK_EXCLUDED_IDS:
             continue
         diff_text, manifest, _meta = builder()
-        raw_terms, tokens, _paths = _leak_terms(case_id, manifest)
-        walked_tokens = {token for token in tokens if len(token) >= 5}
         allowed = _UNAVOIDABLE_CODE_TOKENS.get(case_id, frozenset())
-        for content in _diff_code_lines(diff_text):
-            lowered = content.lower()
-            for term in _META_LEAK_TERMS:
-                assert term.lower() not in lowered, f"{case_id}: diff leaks meta term {term!r}"
-            for term in sorted(raw_terms):
-                assert term.lower() not in lowered, f"{case_id}: diff leaks phrase {term!r}"
-            for token in sorted(walked_tokens):
-                pattern = re.compile(
-                    rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", re.IGNORECASE
-                )
-                if not pattern.search(content):
-                    continue
-                if token.lower() in allowed:
-                    observed_allowed.add((case_id, token.lower()))
-                    continue
-                raise AssertionError(f"{case_id}: diff leaks token {token!r}")
-    expected_allowed = {
-        (case_id, term) for case_id, terms in _UNAVOIDABLE_CODE_TOKENS.items() for term in terms
-    }
-    assert observed_allowed == expected_allowed, (
-        "allowlist must stay minimal and load-bearing "
-        f"(missing={sorted(expected_allowed - observed_allowed)}, "
-        f"unused={sorted(observed_allowed - expected_allowed)})"
+        _assert_diff_clean(case_id, diff_text, manifest, allowed, observed_allowed)
+    _assert_allowlist_matches(_UNAVOIDABLE_CODE_TOKENS, observed_allowed)
+
+
+def test_meta_term_allowlist_is_per_case_and_staleness_guarded():
+    """A legitimate code identifier matching a meta term can be waived by a
+    per-case allowlist entry; unused/undeclared entries still fail the
+    staleness guard and non-allowlisted meta terms still fail."""
+    case_id = "representative"
+    diff_text, manifest, _meta = fixtures.CORPUS[case_id]()
+    legit_diff = diff_text.replace("+    cur.execute(query)", "+    result = eval(expression)")
+    assert legit_diff != diff_text
+    # Baseline: no waiver -> meta term fails.
+    with pytest.raises(AssertionError, match="meta term 'eval'"):
+        _assert_diff_clean(case_id, legit_diff, manifest, frozenset())
+    # Per-case waiver: term is accepted and recorded as used.
+    observed: set[tuple[str, str]] = set()
+    _assert_diff_clean(case_id, legit_diff, manifest, frozenset({"eval"}), observed)
+    assert observed == {(case_id, "eval")}
+    _assert_allowlist_matches({case_id: frozenset({"eval"})}, observed)
+    # Stale entry (declared but no longer present in the diff) fails.
+    stale_observed: set[tuple[str, str]] = set()
+    _assert_diff_clean(case_id, diff_text, manifest, frozenset({"eval"}), stale_observed)
+    with pytest.raises(AssertionError, match="allowlist must stay minimal"):
+        _assert_allowlist_matches({case_id: frozenset({"eval"})}, stale_observed)
+    # Extra waiver (used but not declared) fails too.
+    with pytest.raises(AssertionError, match="allowlist must stay minimal"):
+        _assert_allowlist_matches({case_id: frozenset()}, observed)
+    # Waiving one meta term does not waive a different one.
+    fixture_diff = legit_diff.replace("eval(", "fixture(")
+    with pytest.raises(AssertionError, match="meta term 'fixture'"):
+        _assert_diff_clean(case_id, fixture_diff, manifest, frozenset({"eval"}))
+
+
+def test_reintroduced_meta_commentary_fails():
+    """Regression: the removed `(planted Q2 defect)` commentary must fail
+    when reintroduced (no waiver exists for mutable_default)."""
+    case_id = "mutable_default"
+    diff_text, manifest, _meta = fixtures.CORPUS[case_id]()
+    leaked = diff_text.replace(
+        "+def append_event(event, log=[]):",
+        "+def append_event(event, log=[]):  # noqa: B006 (planted Q2 defect)",
     )
+    assert leaked != diff_text
+    with pytest.raises(AssertionError, match="diff leaks meta term"):
+        _assert_diff_clean(case_id, leaked, manifest, frozenset())
 
 
 def test_non_robustness_metadata_is_neutral():
