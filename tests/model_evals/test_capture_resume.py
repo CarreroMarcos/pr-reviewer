@@ -647,3 +647,18 @@ def test_resume_refuses_bool_current_read_timeout():
     current = {**_CURRENT, "read_timeout_s": True}
     with pytest.raises(SystemExit, match="read_timeout_s"):
         cma._assert_resume_compatible(_pin(_meta()), current)
+
+
+@pytest.mark.parametrize(
+    "bad_cases",
+    ["representative", [["nested"]]],
+    ids=["string-not-list", "nested-list-entry"],
+)
+def test_resume_corpus_fingerprint_malformed_guard(bad_cases):
+    """Review #8 (2): `_resume_corpus_fingerprint` rejects malformed case-id
+    lists with a clean SystemExit (and accepts valid lists)."""
+    assert cma._resume_corpus_fingerprint(["representative"], "meta.cases") == (
+        fixtures.corpus_fingerprint(["representative"])
+    )
+    with pytest.raises(SystemExit, match="non-string or malformed case ids"):
+        cma._resume_corpus_fingerprint(bad_cases, "meta.cases")

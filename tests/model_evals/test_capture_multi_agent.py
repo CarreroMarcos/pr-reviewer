@@ -1135,8 +1135,7 @@ def test_multi_agent_additive_batch_resume_main_end_to_end(tmp_path):
     )
     assert stats1["runs_completed"] == 1
     assert stats1["runs_errored"] == 0
-    first_calls = len(calls)
-    assert first_calls > 0
+    assert calls
     pinned1 = json.loads(output.read_text(encoding="utf-8"))
     assert pinned1["meta"]["cases"] == ["representative"]
     prior_rep_run = pinned1["cases"]["representative"]["runs"][0]
@@ -1162,7 +1161,11 @@ def test_multi_agent_additive_batch_resume_main_end_to_end(tmp_path):
     assert stats2["runs_completed"] == 1
     assert stats2["runs_skipped"] == 1
     assert stats2["runs_errored"] == 0
-    assert len(calls) == first_calls  # representative skipped; only path_traversal ran
+    # Representative was skipped: no second-run prompt carries its diff path;
+    # the new batch's prompts are present and reference path_traversal's diff.
+    assert calls
+    assert all("src/app/db.py" not in prompt for prompt in calls)
+    assert any("src/app/files.py" in prompt for prompt in calls)
 
     pinned2 = json.loads(output.read_text(encoding="utf-8"))
     assert set(pinned2["cases"]) == {"representative", "path_traversal"}

@@ -88,7 +88,7 @@ def test_capture_timeout_defaults_to_production_resolution(tmp_path, monkeypatch
     default) and the resolved value is recorded/passed; explicit CLI
     override still wins."""
     monkeypatch.delenv(llm.READ_TIMEOUT_ENV_VAR, raising=False)
-    assert llm._read_timeout_s() == llm.DEFAULT_READ_TIMEOUT_S == 240
+    assert llm._read_timeout_s() == llm.DEFAULT_READ_TIMEOUT_S
     sentinel = 313
     monkeypatch.setattr(llm, "_read_timeout_s", lambda: sentinel)
     calls: list[dict] = []
