@@ -7,6 +7,7 @@ stubbed at the boto3 client seam.
 
 from __future__ import annotations
 
+import _socket
 import json
 import os
 import socket
@@ -89,6 +90,34 @@ def test_socket_guard_blocks_until_acceptance_live():
             with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
                 udp.sendmsg([b"probe"], [], 0, ("127.0.0.1", 9))
 
+    # Direct raw C-level `_socket.socket` construction must not bypass the
+    # guard (it bypasses patches applied to the Python `socket.socket` class).
+    raw_tcp = _socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            raw_tcp.connect(("127.0.0.1", 9))
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            raw_tcp.connect_ex(("127.0.0.1", 9))
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            raw_tcp.send(b"probe")
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            raw_tcp.sendall(b"probe")
+    finally:
+        raw_tcp.close()
+    raw_udp = _socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            raw_udp.sendto(b"probe", ("127.0.0.1", 9))
+        if hasattr(raw_udp, "sendmsg"):
+            with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+                raw_udp.sendmsg([b"probe"], [], 0, ("127.0.0.1", 9))
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            raw_udp.connect(("127.0.0.1", 9))
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            raw_udp.send(b"probe")
+    finally:
+        raw_udp.close()
+
     # Name-resolution calls are blocked too.
     with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
         socket.getaddrinfo("example.test", 443)
@@ -103,19 +132,25 @@ def test_socket_guard_blocks_until_acceptance_live():
     # not install the guard (checked in a subprocess; no connection made).
     conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
     code = (
-        "import runpy, socket\n"
+        "import _socket, runpy, socket\n"
         f"conftest = {str(conftest_path)!r}\n"
         "connect = socket.socket.connect\n"
         "sendto = socket.socket.sendto\n"
         "create = socket.create_connection\n"
         "getaddrinfo = socket.getaddrinfo\n"
         "gethostbyname = socket.gethostbyname\n"
+        "raw_socket = _socket.socket\n"
+        "raw_type = getattr(_socket, 'SocketType', None)\n"
+        "sock_type = getattr(socket, 'SocketType', None)\n"
         "runpy.run_path(conftest)\n"
         "assert socket.socket.connect is connect\n"
         "assert socket.socket.sendto is sendto\n"
         "assert socket.create_connection is create\n"
         "assert socket.getaddrinfo is getaddrinfo\n"
         "assert socket.gethostbyname is gethostbyname\n"
+        "assert _socket.socket is raw_socket\n"
+        "assert getattr(_socket, 'SocketType', None) is raw_type\n"
+        "assert getattr(socket, 'SocketType', None) is sock_type\n"
     )
     env = {**os.environ, "ACCEPTANCE_LIVE": "1"}
     result = subprocess.run(  # noqa: S603 — fixed interpreter + literal code, no shell

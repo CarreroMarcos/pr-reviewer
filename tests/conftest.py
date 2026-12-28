@@ -13,6 +13,7 @@ tools stub their transport seams instead of dialing out.
 
 from __future__ import annotations
 
+import _socket
 import os
 import socket
 import sys
@@ -47,6 +48,10 @@ def _blocked_sendmsg(self, *args, **kwargs):
     raise RuntimeError(_BLOCK_MESSAGE)
 
 
+def _blocked_send(self, *args, **kwargs):
+    raise RuntimeError(_BLOCK_MESSAGE)
+
+
 def _blocked_getaddrinfo(*args, **kwargs):
     raise RuntimeError(_BLOCK_MESSAGE)
 
@@ -55,7 +60,26 @@ def _blocked_gethostbyname(*args, **kwargs):
     raise RuntimeError(_BLOCK_MESSAGE)
 
 
-if os.environ.get(LIVE_NETWORK_ENV_VAR) != "1":
+def _install_socket_guard() -> None:
+    """Block egress through both the `socket` wrapper and raw `_socket`.
+
+    `socket.socket` is a Python subclass of the immutable C `_socket.socket`
+    type, so patching the subclass alone leaves direct `_socket.socket(...)`
+    users unguarded. Replace the `_socket` module's socket type with a
+    guarding subclass; `socket.socket` still inherits/instantiates as before.
+    Connected send/sendall paths are blocked on the raw type too so a
+    datagram socket cannot egress after a connection.
+    """
+
+    class _BlockedSocket(_socket.socket):
+        connect = _blocked_connect
+        connect_ex = _blocked_connect_ex
+        send = _blocked_send
+        sendall = _blocked_send
+        sendto = _blocked_sendto
+        if hasattr(_socket.socket, "sendmsg"):
+            sendmsg = _blocked_sendmsg
+
     socket.socket.connect = _blocked_connect
     socket.socket.connect_ex = _blocked_connect_ex
     socket.socket.sendto = _blocked_sendto
@@ -66,3 +90,13 @@ if os.environ.get(LIVE_NETWORK_ENV_VAR) != "1":
     socket.gethostbyname = _blocked_gethostbyname
     socket.gethostbyname_ex = _blocked_gethostbyname
     socket.gethostbyaddr = _blocked_gethostbyname
+
+    _socket.socket = _BlockedSocket
+    if hasattr(_socket, "SocketType"):
+        _socket.SocketType = _BlockedSocket
+    if hasattr(socket, "SocketType"):
+        socket.SocketType = _BlockedSocket
+
+
+if os.environ.get(LIVE_NETWORK_ENV_VAR) != "1":
+    _install_socket_guard()
