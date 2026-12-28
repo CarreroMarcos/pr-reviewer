@@ -88,9 +88,13 @@ def test_fanout_prompts_declare_prompt_version():
     prompts_dir = EVAL_DIR.parent.parent / "prompts"
     for key, filename in _FANOUT_PROMPT_FILES.items():
         text = (prompts_dir / filename).read_text(encoding="utf-8")
-        match = re.search(r"^`?prompt_version:\s*([^\s`]+)`?\s*$", text, re.MULTILINE)
+        match = re.search(r"^`?prompt_version:\s*([^\s`]*)`?\s*$", text, re.MULTILINE)
         assert match is not None, f"{key}: {filename} missing prompt_version header"
-        assert match.group(1).strip(), f"{key}: {filename} has empty prompt_version"
+        version = match.group(1)
+        assert version, f"{key}: {filename} has empty prompt_version"
+        assert re.fullmatch(r"v\d+", version), (
+            f"{key}: {filename} prompt_version {version!r} is not a vN version"
+        )
 
 
 def test_manifest_pin_provenance_matches_vetting_record():

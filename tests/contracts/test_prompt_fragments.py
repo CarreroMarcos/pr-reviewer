@@ -91,3 +91,45 @@ def test_renderer_rejects_missing_or_nested_fragments(tmp_path, monkeypatch):
     )
     with pytest.raises(render_prompts.PromptRenderError, match="missing fragment"):
         render_prompts.render_template("specialist_correctness")
+
+
+def test_renderer_rejects_include_path_escaping_src(tmp_path, monkeypatch):
+    src = tmp_path / "_src"
+    src.mkdir()
+    (tmp_path / "outside.md").write_text("secret outside\n", encoding="utf-8")
+    (src / "specialist_correctness.md").write_text(
+        "<!-- include: ../outside.md -->\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(render_prompts, "SRC_DIR", src)
+    with pytest.raises(render_prompts.PromptRenderError, match="escapes prompts/_src"):
+        render_prompts.render_template("specialist_correctness")
+    # Deeper traversal out of `_src` is rejected the same way.
+    (src / "specialist_correctness.md").write_text(
+        "<!-- include: specialist_common/../../outside.md -->\n", encoding="utf-8"
+    )
+    with pytest.raises(render_prompts.PromptRenderError, match="escapes prompts/_src"):
+        render_prompts.render_template("specialist_correctness")
+
+
+def test_renderer_check_detects_drift_and_exit_codes(tmp_path, monkeypatch, capsys):
+    src = tmp_path / "_src"
+    out = tmp_path / "prompts"
+    src.mkdir()
+    out.mkdir()
+    for name in render_prompts.TEMPLATE_NAMES:
+        (src / f"{name}.md").write_text(f"{name} v1\n", encoding="utf-8")
+    (out / "specialist_correctness.md").write_text(
+        "specialist_correctness stale\n", encoding="utf-8"
+    )
+    (out / "specialist_security.md").write_text("specialist_security v1\n", encoding="utf-8")
+    (out / "specialist_tests.md").write_text("specialist_tests v1\n", encoding="utf-8")
+    monkeypatch.setattr(render_prompts, "SRC_DIR", src)
+    monkeypatch.setattr(render_prompts, "PROMPTS_DIR", out)
+    assert render_prompts.drifted_prompts() == ["specialist_correctness"]
+    assert render_prompts.main(["--check"]) == 1
+    captured = capsys.readouterr()
+    assert "prompt drift: prompts/specialist_correctness.md" in captured.err
+    # Once the drifted prompt matches its rendering, --check succeeds.
+    (out / "specialist_correctness.md").write_text("specialist_correctness v1\n", encoding="utf-8")
+    assert render_prompts.drifted_prompts() == []
+    assert render_prompts.main(["--check"]) == 0
