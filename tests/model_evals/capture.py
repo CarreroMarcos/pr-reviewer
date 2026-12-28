@@ -189,11 +189,12 @@ def _corpus_fingerprint(case_ids: Iterable[str]) -> str:
     Unknown ids not present in either registry/stub corpus raise the
     canonical `UnknownCaseError`.
     """
+    ids = list(case_ids)
     try:
-        return fixtures.corpus_fingerprint(case_ids)
+        return fixtures.corpus_fingerprint(ids)
     except fixtures.UnknownCaseError:
         pass
-    ordered = sorted(set(case_ids))
+    ordered = sorted(set(ids))
     registered: list[str] = []
     stub_only: list[str] = []
     for case_id in ordered:

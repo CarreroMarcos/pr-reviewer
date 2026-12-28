@@ -430,6 +430,8 @@ def test_corpus_fingerprint_stub_only_fallback_and_mixed_refusal(monkeypatch):
         f"stub-case:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}\n".encode()
     ).hexdigest()
     assert capture._corpus_fingerprint(["stub-case"]) == expected
+    # Generator input must be materialized before the fallback loop.
+    assert capture._corpus_fingerprint(cid for cid in ["stub-case"]) == expected
 
     monkeypatch.setattr(
         fixtures,
@@ -783,3 +785,13 @@ def test_variant_capture_force_overwrites_seeded_results_and_pin(tmp_path, monke
     assert pin["meta"]["floors_passed"] is True
     assert set(results["per_case"]) == set(fixtures.HOLDOUT)
     assert set(pin["cases"]) == set(fixtures.HOLDOUT)
+
+
+def test_corpus_fingerprint_materializes_generator_inputs():
+    """Review #7 (2): Iterable/generator inputs are materialized once so
+    known sets match list fingerprints and unknown ids still raise
+    UnknownCaseError."""
+    ids = list(fixtures.SEED_SCORING_IDS)
+    assert capture._corpus_fingerprint(cid for cid in ids) == fixtures.corpus_fingerprint(ids)
+    with pytest.raises(fixtures.UnknownCaseError):
+        capture._corpus_fingerprint(cid for cid in ["not-in-either"])

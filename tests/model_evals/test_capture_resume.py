@@ -595,3 +595,55 @@ def test_resume_refuses_malformed_prior_invocation_entries(invocation, fragment)
     prior_meta = _meta(invocations=[invocation])
     with pytest.raises(SystemExit, match=fragment):
         cma._assert_resume_compatible(_pin(prior_meta), _CURRENT)
+
+
+@pytest.mark.parametrize(
+    "bad_cases",
+    [[["nested"]], [{"a": 1}]],
+    ids=["nested-list-entry", "dict-entry"],
+)
+def test_resume_refuses_non_string_meta_cases_entries(bad_cases):
+    """Review #7 (1): corrupt/hand-edited meta.cases entries that are not
+    strings refuse resume cleanly (no TypeError from set comparison)."""
+    prior = _pin(_meta(cases=bad_cases))
+    current = {**_CURRENT, "cases": ["representative"]}
+    with pytest.raises(SystemExit, match="non-string case ids"):
+        cma._assert_resume_compatible(prior, current)
+    prior_ok = _pin(_meta(cases=["representative"]))
+    current_bad = {**_CURRENT, "cases": bad_cases}
+    with pytest.raises(SystemExit, match="non-string case ids"):
+        cma._assert_resume_compatible(prior_ok, current_bad)
+
+
+def test_resume_refuses_non_string_invocation_cases_entries():
+    prior = _meta(
+        invocations=[
+            {
+                "effort": "low",
+                "cases": [["nested"]],
+                "corpus_fingerprint": "fp",
+            }
+        ]
+    )
+    with pytest.raises(SystemExit, match="missing corpus_fingerprint/cases provenance"):
+        cma._assert_resume_compatible(_pin(prior), _CURRENT)
+
+
+@pytest.mark.parametrize(
+    "prior_timeout",
+    [True, False],
+    ids=["bool-true", "bool-false"],
+)
+def test_resume_refuses_bool_prior_read_timeout(prior_timeout):
+    """Review #7 (3): bools are ints in Python but must be refused as
+    read_timeout_s (even when prior and current values are equal)."""
+    prior = _pin(_meta(read_timeout_s=prior_timeout))
+    current = {**_CURRENT, "read_timeout_s": prior_timeout}
+    with pytest.raises(SystemExit, match="read_timeout_s"):
+        cma._assert_resume_compatible(prior, current)
+
+
+def test_resume_refuses_bool_current_read_timeout():
+    current = {**_CURRENT, "read_timeout_s": True}
+    with pytest.raises(SystemExit, match="read_timeout_s"):
+        cma._assert_resume_compatible(_pin(_meta()), current)

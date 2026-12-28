@@ -243,8 +243,13 @@ def _normalize_prompt_shas(shas) -> dict[str, str] | None:
 
 
 def _resume_corpus_fingerprint(case_ids, context: str) -> str:
-    """Fingerprint prior-pin case ids; convert removed/renamed case ids
-    into a clean resume refusal instead of a raw UnknownCaseError."""
+    """Fingerprint prior-pin case ids; convert removed/renamed or malformed
+    case id lists into a clean resume refusal instead of a raw error."""
+    if not isinstance(case_ids, list) or not all(isinstance(cid, str) for cid in case_ids):
+        raise SystemExit(
+            f"refusing --resume: prior pin {context} has non-string or malformed case ids "
+            "— start a new pin instead"
+        )
     try:
         return fixtures.corpus_fingerprint(case_ids)
     except fixtures.UnknownCaseError as exc:
@@ -324,6 +329,20 @@ def _assert_resume_compatible(prior, current: dict) -> None:
         )
     prior_meta_cases = prior_meta.get("cases")
     current_meta_cases = current.get("cases")
+    if isinstance(prior_meta_cases, list) and not all(
+        isinstance(cid, str) for cid in prior_meta_cases
+    ):
+        raise SystemExit(
+            "refusing --resume: prior pin meta.cases contains non-string case ids "
+            "— start a new pin instead"
+        )
+    if isinstance(current_meta_cases, list) and not all(
+        isinstance(cid, str) for cid in current_meta_cases
+    ):
+        raise SystemExit(
+            "refusing --resume: current --cases contains non-string case ids "
+            "— start a new pin instead"
+        )
     if (
         isinstance(prior_meta_cases, list)
         and isinstance(current_meta_cases, list)
@@ -372,7 +391,11 @@ def _assert_resume_compatible(prior, current: dict) -> None:
             )
         invocation_cases = invocation.get("cases")
         invocation_corpus = invocation.get("corpus_fingerprint")
-        if not isinstance(invocation_cases, list) or not isinstance(invocation_corpus, str):
+        if (
+            not isinstance(invocation_cases, list)
+            or not isinstance(invocation_corpus, str)
+            or not all(isinstance(cid, str) for cid in invocation_cases)
+        ):
             raise SystemExit(
                 "refusing --resume: prior pin invocation "
                 f"{index} is missing corpus_fingerprint/cases provenance — "
