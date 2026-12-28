@@ -1423,6 +1423,7 @@ class SynthResult:
     comment: str
     merged: list[dict[str, Any]]
     dropped_as_duplicate_n: int
+    findings_omitted_n: int = 0
 
 
 class _SynthFailure(Exception):
@@ -1611,16 +1612,16 @@ def _compose_canonical_comment(summary: str, findings_section: str, risk_notes: 
 
 def _prepare_findings(
     verified: list[dict[str, Any]], escalated: list[dict[str, Any]]
-) -> tuple[list[dict[str, Any]], str, int]:
+) -> tuple[list[dict[str, Any]], str, int, int]:
     """Deterministic findings pipeline: dedupe → cap → render.
-    Returns (merged, findings_section, dropped_as_duplicate_n) where
-    `merged` is the capped truth list consistent with the rendered
-    bullets."""
+    Returns (merged, findings_section, dropped_as_duplicate_n,
+    omitted_n) where `merged` is the capped truth list consistent with
+    the rendered bullets and `omitted_n` is the cap truncation count."""
     deduped = dedupe_findings(verified, escalated)
     dropped_as_duplicate_n = (len(verified) + len(escalated)) - len(deduped)
     merged, omitted_n = cap_findings(deduped)
     section = render_findings_section(merged, omitted_n=omitted_n)
-    return merged, section, dropped_as_duplicate_n
+    return merged, section, dropped_as_duplicate_n, omitted_n
 
 
 async def _synth_async(
@@ -1633,6 +1634,7 @@ async def _synth_async(
     findings_section: str,
     merged: list[dict[str, Any]],
     dropped_as_duplicate_n: int,
+    findings_omitted_n: int,
     read_timeout_s: int,
     effort: str,
     api_key: str,
@@ -1665,7 +1667,13 @@ async def _synth_async(
         await asyncio.gather(task, return_exceptions=True)
         latency_ms = _latency_ms(start)
         events.append(
-            synthesizer_failed(error_class="timeout", latency_ms=latency_ms, run_id=run_id)
+            synthesizer_failed(
+                error_class="timeout",
+                latency_ms=latency_ms,
+                tokens_in=0,
+                tokens_out=0,
+                run_id=run_id,
+            )
         )
         raise FanoutDegraded("timeout", "synthesizer")
     try:
@@ -1673,7 +1681,11 @@ async def _synth_async(
     except _SynthFailure as exc:
         events.append(
             synthesizer_failed(
-                error_class=exc.error_class, latency_ms=exc.latency_ms, run_id=run_id
+                error_class=exc.error_class,
+                latency_ms=exc.latency_ms,
+                tokens_in=0,
+                tokens_out=0,
+                run_id=run_id,
             )
         )
         raise FanoutDegraded(exc.error_class, "synthesizer") from None
@@ -1685,7 +1697,11 @@ async def _synth_async(
     if parsed is None:
         events.append(
             synthesizer_failed(
-                error_class="invalid_response", latency_ms=_latency_ms(start), run_id=run_id
+                error_class="invalid_response",
+                latency_ms=_latency_ms(start),
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                run_id=run_id,
             )
         )
         raise FanoutDegraded("invalid_response", "synthesizer")
@@ -1695,6 +1711,7 @@ async def _synth_async(
         review_synthesized(
             findings_merged_n=len(merged),
             dropped_as_duplicate_n=dropped_as_duplicate_n,
+            findings_omitted_n=findings_omitted_n,
             latency_ms=_latency_ms(start),
             tokens_in=tokens_in,
             tokens_out=tokens_out,
@@ -1703,7 +1720,10 @@ async def _synth_async(
         )
     )
     return SynthResult(
-        comment=comment, merged=merged, dropped_as_duplicate_n=dropped_as_duplicate_n
+        comment=comment,
+        merged=merged,
+        dropped_as_duplicate_n=dropped_as_duplicate_n,
+        findings_omitted_n=findings_omitted_n,
     )
 
 
@@ -1742,7 +1762,9 @@ def run_synthesizer(
     emits `synthesizer_failed` and raises `FanoutDegraded` for the review
     closure to catch.
     """
-    merged, findings_section, dropped_as_duplicate_n = _prepare_findings(verified, escalated)
+    merged, findings_section, dropped_as_duplicate_n, findings_omitted_n = _prepare_findings(
+        verified, escalated
+    )
     prompt = _fill_prompt(
         synth_prompt,
         {
@@ -1773,6 +1795,7 @@ def run_synthesizer(
                 findings_section=findings_section,
                 merged=merged,
                 dropped_as_duplicate_n=dropped_as_duplicate_n,
+                findings_omitted_n=findings_omitted_n,
                 read_timeout_s=read_timeout_s,
                 effort=effort,
                 api_key=api_key,
@@ -2088,7 +2111,7 @@ def run_fanout(
     remaining = _remaining_ms(context)
     if remaining is None or not synthesizer_budget_ok(remaining, cfg):
         raise FanoutDegraded("insufficient_budget", "synthesizer")
-    _merged, findings_section, _dropped = _prepare_findings(
+    _merged, findings_section, _dropped, _omitted = _prepare_findings(
         verdict["verified"], verdict["escalated"]
     )
     synth_prompt = assemble_synth_prompt(

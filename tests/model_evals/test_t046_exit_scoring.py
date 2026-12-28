@@ -170,8 +170,13 @@ def test_build_result_multi_round_and_insufficient_inputs_never_pass():
 
 def test_build_result_refuses_vacuous_or_malformed_inputs():
     pin, base = _fixture_pin()
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match="no cases"):
         t046.build_result({"meta": {"runs_per_case": 3}, "cases": {}}, base)
+    for bad_cases in (None, [], ["c1"], "", "cases", 3):
+        altered = json.loads(json.dumps(pin))
+        altered["cases"] = bad_cases
+        with pytest.raises(SystemExit, match="cases"):
+            t046.build_result(altered, base)
     missing = json.loads(json.dumps(pin))
     del missing["meta"]["runs_per_case"]
     with pytest.raises(SystemExit):
@@ -181,6 +186,17 @@ def test_build_result_refuses_vacuous_or_malformed_inputs():
         altered["meta"]["runs_per_case"] = bad
         with pytest.raises(SystemExit):
             t046.build_result(altered, base)
+    missing_meta = json.loads(json.dumps(pin))
+    del missing_meta["meta"]
+    with pytest.raises(SystemExit, match="meta"):
+        t046.build_result(missing_meta, base)
+    for bad_meta in (None, [], "meta", 3):
+        altered = json.loads(json.dumps(pin))
+        altered["meta"] = bad_meta
+        with pytest.raises(SystemExit, match="meta"):
+            t046.build_result(altered, base)
+    with pytest.raises(SystemExit, match="pin root"):
+        t046.build_result([], base)
     manifest = pin["cases"]["c1"]["manifest"]
     empty_runs = {
         "meta": {"runs_per_case": 3},
@@ -190,7 +206,33 @@ def test_build_result_refuses_vacuous_or_malformed_inputs():
         t046.build_result(empty_runs, {"cases": {}})
 
 
-def test_main_loads_repeated_prior_rounds(tmp_path, monkeypatch):
+def test_build_result_prior_round_inputs_always_pair_with_rounds():
+    pin, base = _fixture_pin()
+    prior = {"metrics": {"recall_d": 0.0, "precision_p": 0.10}}
+    direct = t046.build_result(pin, base, prior_rounds=[prior])
+    assert direct["inputs"]["prior_rounds"] == 1
+    assert len(direct["inputs"]["prior_round_inputs"]) == 1
+    assert direct["inputs"]["prior_round_inputs"] == [{"path": None, "sha256": None}]
+
+    paired = t046.build_result(
+        pin,
+        base,
+        prior_rounds=[prior],
+        prior_round_inputs=[{"path": "p.json", "sha256": "abc"}],
+    )
+    assert paired["inputs"]["prior_rounds"] == 1
+    assert paired["inputs"]["prior_round_inputs"] == [{"path": "p.json", "sha256": "abc"}]
+
+    with pytest.raises(SystemExit, match="prior_round_inputs"):
+        t046.build_result(
+            pin,
+            base,
+            prior_rounds=[prior, prior],
+            prior_round_inputs=[{"path": "p.json", "sha256": "abc"}],
+        )
+
+
+def _wire_main_fixtures(tmp_path, monkeypatch):
     pin, base = _fixture_pin()
     pin_path = tmp_path / "pin.json"
     base_path = tmp_path / "base.json"
@@ -209,19 +251,102 @@ def test_main_loads_repeated_prior_rounds(tmp_path, monkeypatch):
             }
         )
     )
-    prior_a = tmp_path / "prior-a.json"
-    prior_b = tmp_path / "prior-b.json"
-    prior_a.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.10}}))
-    prior_b.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.11}}))
     monkeypatch.setattr(t046, "PIN", pin_path)
     monkeypatch.setattr(t046, "BASE", base_path)
     monkeypatch.setattr(t046, "MANIFEST", manifest_path)
     monkeypatch.setattr(t046, "OUT", out_path)
+    return out_path
+
+
+def test_main_loads_repeated_prior_rounds(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    prior_a = tmp_path / "prior-a.json"
+    prior_b = tmp_path / "prior-b.json"
+    prior_a.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.10}}))
+    prior_b.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.11}}))
     t046.main(["--prior-round", str(prior_a), "--prior-round", str(prior_b)])
     result = json.loads(out_path.read_text())
     assert result["inputs"]["prior_rounds"] == 2
+    assert result["inputs"]["prior_round_inputs"] == [
+        {
+            # Outside the repo root: path omitted, sha256 identifies the input.
+            "path": None,
+            "sha256": hashlib.sha256(prior_a.read_bytes()).hexdigest(),
+        },
+        {
+            "path": None,
+            "sha256": hashlib.sha256(prior_b.read_bytes()).hexdigest(),
+        },
+    ]
     assert result["inputs"]["resolution_ambiguous"] is True
     assert result["band_resolution"]["ambiguous"] is True
     assert result["band_resolution"]["resolved"] is False
     assert result["verdicts"]["precision"] != "pass"
     assert result["effort"] == "needs-mars-ruling"
+
+
+def test_main_records_repo_relative_prior_round_path(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    # Treat tmp_path as the repo root so the input lives inside it.
+    monkeypatch.setattr(t046, "_ROOT", tmp_path.resolve())
+    prior = tmp_path / "rounds" / "prior.json"
+    prior.parent.mkdir()
+    prior.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.10}}))
+    unnormalized = tmp_path / "rounds" / ".." / "rounds" / "prior.json"
+    t046.main(["--prior-round", str(unnormalized)])
+    result = json.loads(out_path.read_text())
+    assert result["inputs"]["prior_round_inputs"] == [
+        {
+            "path": "rounds/prior.json",
+            "sha256": hashlib.sha256(prior.read_bytes()).hexdigest(),
+        }
+    ]
+
+
+def test_main_omits_prior_round_path_escaping_repo_via_symlink(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    # Treat tmp_path as the repo root so an in-repo path would be recorded.
+    monkeypatch.setattr(t046, "_ROOT", tmp_path.resolve())
+    outside = tmp_path.parent / f"{tmp_path.name}-outside-prior.json"
+    outside.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.10}}))
+    link = tmp_path / "prior-link.json"
+    link.symlink_to(outside)
+    t046.main(["--prior-round", str(link)])
+    result = json.loads(out_path.read_text())
+    assert result["inputs"]["prior_round_inputs"] == [
+        {
+            # Symlink resolves outside the repo root: path omitted, sha256
+            # still identifies the actual bytes read.
+            "path": None,
+            "sha256": hashlib.sha256(outside.read_bytes()).hexdigest(),
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"not json", b"[]", b"3", b"null", b'"text"', b"\xff\xfe"],
+    ids=[
+        "invalid-json",
+        "list-root",
+        "scalar-root",
+        "null-root",
+        "string-root",
+        "non-utf8-bytes",
+    ],
+)
+def test_main_refuses_malformed_prior_round_inputs(tmp_path, monkeypatch, payload):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    bad = tmp_path / "prior.json"
+    bad.write_bytes(payload)
+    with pytest.raises(SystemExit, match="prior-round"):
+        t046.main(["--prior-round", str(bad)])
+    assert not out_path.exists()
+
+
+def test_main_refuses_missing_prior_round_file(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    missing = tmp_path / "does-not-exist.json"
+    with pytest.raises(SystemExit, match="prior-round"):
+        t046.main(["--prior-round", str(missing)])
+    assert not out_path.exists()

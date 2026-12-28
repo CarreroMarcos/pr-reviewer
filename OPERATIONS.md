@@ -9,6 +9,7 @@ Operating procedures for the deployed stack. Region is `us-west-2` throughout; r
 3. [Onboard a new repository](#3-onboard-a-new-repository)
 4. [Local archive sync](#4-local-archive-sync)
 5. [Replay site operations](#5-replay-site-operations)
+6. [Model evaluation runs (out-of-band)](#6-model-evaluation-runs-out-of-band)
 
 Shared context: CloudWatch **metric alarms are decommissioned** for Free Tier compliance — detection relies on active log/metrics/billing monitoring, log metric filters, and periodic queue inspection.
 
@@ -273,3 +274,60 @@ Logs: `/aws/lambda/pr-reviewer-viewer` (7-day retention).
 ### Missing-key behavior (live-verified 2026-09-30)
 
 Without `s3:ListBucket`, live S3 answers GetObject for a **missing** key with `AccessDenied` (anti-enumeration); `moto` returns `NoSuchKey`, so CI originally never saw the branch and the first deploy returned 500 there. The handler now maps `NoSuchKey`, `NotFound`, and `AccessDenied` to 404 — the API surface stays {200, 404} — and a contract test pins all three codes via a stubbed `ClientError`. Deployed behavior follows the handler zip baked at apply time; re-apply after any handler change.
+
+---
+
+## 6. Model evaluation runs (out-of-band)
+
+**Authorized operators only.** Captures read SSM credentials and call the live model; CI never runs captures and contributors must not run them. Do not use shell `eval` / `export-credentials` of AWS credentials — always pass an explicit `AWS_PROFILE=<capture-profile>` after `aws login`.
+
+Prerequisites: `aws login` with the capture profile, and a local Ollama serving `nomic-embed-text` on `http://localhost:11434` (768-dim embeddings; a wrong dimension fails loudly). Capture-box artifacts (`pinned_multi_agent.json`, checkpoints, raw round pins) are durable-gitignored; the tracked pointer is `results/multi-pin-manifest.json`.
+
+### Single-pass capture (offline-scored in CI)
+
+```bash
+AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.py [--force]
+AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.py --rescore [--force]
+```
+
+`capture.py` calls production `common.llm.review_diff` once per case (explicit `read_timeout_s` via `--timeout-s`, default 60; `allowed_hosts=None`; single-attempt transport with no capture-side retry loop — typed `LlmError`s including `finish_reason == "length"` surface and are recorded per case; the SQS queue owns production retries), records an informational `request_shape_fingerprint`, records per-case errors as empty output and continues, and refuses pins that violate the quality floors (all-failed runs write nothing). `--temperature` accepts only production 0.2. `--rescore` rebuilds `results/baseline.json` offline and refuses pins with errored cases, vacuous seed coverage, or floor violations. `--force` overwrites.
+
+### Multi-agent capture
+
+```bash
+AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_multi_agent.py --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json [--force]
+AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_multi_agent.py --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json --resume
+```
+
+- `--force` clears the checkpoint so a later `--resume` cannot skip pairs missing from the fresh pin.
+- `--resume` refuses when prior pin provenance (`prompt_shas`, `model`, `fanout_concurrency`, `runs_per_case`, case set) differs or is missing; record each invocation's full provenance in `meta.invocations`.
+- Confirm the hydrated model string and prompt hashes are the expected production ones before promoting a pin — there is no expected-model assertion in the harness (model drift is a named residual, not a CI failure).
+- Any prompt or model change requires a full re-capture; `test_corpus_registry.py::test_trap_prompts_undegraded` stays red until the new capture and trap re-vet land.
+
+### Prompt-pin / trap re-vet procedure (pending after the new-prompt capture)
+
+1. Capture the new single-pass and multi-agent pins with the final production prompts.
+2. Re-vet the verifier traps against the new prompts and record the vetting in `tests/model_evals/fixtures.py` (`TRAP_VETTING`) and `tests/model_evals/prompt_vetting_record.json` (source pin file/sha, canonical bound prompts).
+3. Update `fixtures._PROMPT_SHAS` together with `prompt_vetting_record.json` — never hand-edit `_PROMPT_SHAS` to silence the guard without the matching vetting record; update `results/multi-pin-manifest.json` (pin `sha256`/`bytes`, counts, reproduction commands, note).
+4. Regenerate `results/t046-scoring.json` (below) and land all pin/provenance/doc updates in one PR.
+
+### Exit-report scoring (`t046`)
+
+```bash
+uv run --frozen python tests/model_evals/t046_exit_scoring.py --prior-round tests/model_evals/results/t046-scoring-r6-attempt.json
+```
+
+- `t046_exit_scoring.py` verifies the pin sha256/bytes against `results/multi-pin-manifest.json` and deterministically writes `results/t046-scoring.json`; never hand-edit the artifact or add a `band_resolution` block.
+- `--prior-round` takes a scored round record JSON (repeatable, but at most one non-ambiguous prior round because the current pin supplies the other measurement; a second prior round or malformed/non-finite record resolves ambiguous → inconclusive, never pass).
+- With the r7 pin + r6 prior: recall pass, precision pass (mean 0.0937 >= 0.08), wrongful-kills `inconclusive` (`kills_checked` 1 < 3; Mars ruling 2026-12-27), synth fidelity pass, floors pass → effort `needs-mars-ruling`.
+
+### Verification and integrity
+
+```bash
+uv run --frozen ruff check .
+uv run --frozen ruff format --check .
+uv run --frozen pytest -q --tb=short
+```
+
+- Pin integrity: `sha256sum tests/model_evals/pinned_multi_agent.json` must equal `results/multi-pin-manifest.json` `pin.sha256`; a mismatch fails loudly before scoring. Do not commit the raw pin (size cap); keep backup copies of superseded pins locally (e.g. `/tmp/opencode`) and record their sha/bytes in the manifest.
+- Failure/rollback: an errored-but-floor-passing single-pass run writes a pin with per-case errors and exits non-zero (do not promote it); floor-refused and all-failed runs write nothing (stderr diagnostics only). Re-capture (`--resume` only for compatible provenance) or start a new pin. Revert a bad manifest/t046 promotion by restoring the previous tracked files and prior pin sha/bytes; never hand-edit pin bytes to match a manifest.

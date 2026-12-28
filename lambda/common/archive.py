@@ -214,10 +214,14 @@ def findings_count(events: list[dict[str, Any]]) -> int:
 # Stage → rollup bucket: only token-bearing stage events reduce;
 # degraded markers (`degraded_to_single_pass`, `concurrency_single_pass`,
 # `degraded_no_budget`) and every other type carry no token fields.
+# `synthesizer_failed` carries the completed leg's tokens on parse
+# failures (0 on timeout/transport failures) so failed synth spend is
+# still accounted.
 _TOKEN_STAGE_BUCKETS = {
     "agent_completed": "wave",
     "verification_done": "verifier",
     "review_synthesized": "synthesizer",
+    "synthesizer_failed": "synthesizer",
 }
 
 _TOKEN_STAGES = ("wave", "verifier", "synthesizer")
@@ -255,7 +259,8 @@ def token_rollup(events: list[dict[str, Any]]) -> dict[str, Any]:
 
     `agent_completed` events sum into "wave" (ALL of them — one per
     specialist), `verification_done` into "verifier",
-    `review_synthesized` into "synthesizer"; each bucket sums
+    `review_synthesized` and `synthesizer_failed` (parse-failure token
+    accounting) into "synthesizer"; each bucket sums
     `tokens_in + tokens_out`. All three stage keys are ALWAYS present
     (0 when the stage never ran — degraded paths fall out naturally).
     Pure: reads already-validated event dicts, never raises."""

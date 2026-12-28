@@ -500,6 +500,7 @@ def test_stage_merges_and_counts():
     assert verdict.reasons == ()
     done = [e for e in events if e["type"] == "review_synthesized"]
     assert len(done) == 1
+    assert [e for e in events if e["type"] == "synthesizer_failed"] == []
     assert done[0]["findings_merged_n"] == 1
     assert done[0]["dropped_as_duplicate_n"] == 1
     assert done[0]["tokens_in"] == 150
@@ -541,15 +542,20 @@ def test_llm_error_maps_to_failed_event():
     failed = [e for e in captured if e["type"] == "synthesizer_failed"]
     assert len(failed) == 1
     assert failed[0]["error_class"] == "timeout"
+    assert (failed[0]["tokens_in"], failed[0]["tokens_out"]) == (0, 0)
     assert [e for e in captured if e["type"] == "review_synthesized"] == []
 
 
 def test_window_expiry_fails():
     call = ScriptedSynth(("sleep", 5))
+    captured = []
     with pytest.raises(FanoutDegraded) as excinfo:
-        invoke(call, cfg=make_cfg(synthesizer_wait_for_s=1))
+        invoke(call, cfg=make_cfg(synthesizer_wait_for_s=1), events=captured)
     assert len(call.calls) == 1
     assert excinfo.value.reason == "timeout"
+    failed = [e for e in captured if e["type"] == "synthesizer_failed"]
+    assert len(failed) == 1
+    assert (failed[0]["tokens_in"], failed[0]["tokens_out"]) == (0, 0)
 
 
 def test_fresh_asyncio_run_per_invocation():
@@ -611,8 +617,10 @@ def test_empty_inputs_still_call_leg_with_zeroed_event():
     assert len(call.calls) == 1
     assert outcome.merged == []
     assert outcome.dropped_as_duplicate_n == 0
+    assert outcome.findings_omitted_n == 0
     done = [e for e in events if e["type"] == "review_synthesized"][0]
     assert (done["findings_merged_n"], done["dropped_as_duplicate_n"]) == (0, 0)
+    assert done["findings_omitted_n"] == 0
 
 
 def test_synth_leg_passes_empty_diff_text():
@@ -719,8 +727,10 @@ def test_stage_caps_survivors_and_notes_omission():
     call = ScriptedSynth(("ok", VALID_SYNTH))
     outcome, events = invoke(call, verified=verified, escalated=[])
     assert len(outcome.merged) == DEFAULT_MAX_FINDINGS
+    assert outcome.findings_omitted_n == 2
     done = [e for e in events if e["type"] == "review_synthesized"][0]
     assert done["findings_merged_n"] == DEFAULT_MAX_FINDINGS
+    assert done["findings_omitted_n"] == 2
     prompt = call.calls[0]["system_prompt"]
     assert "Note: 2 additional findings omitted from this comment." in prompt
     assert "lower-severity" not in prompt
@@ -728,6 +738,38 @@ def test_stage_caps_survivors_and_notes_omission():
     marker = build_marker("o/r", 1)
     verdict = validate_comment(marker + "\n" + outcome.comment, repo_full_name="o/r", pr_number=1)
     assert verdict.reasons == ()
+
+
+def test_capped_and_uncapped_runs_are_distinguishable_in_event():
+    def run(n):
+        verified = [
+            sv(
+                cid=f"c:{i}",
+                severity="LOW",
+                line=100 + i,
+                title=f"Distinct flaw {i}",
+                category=f"cat{i}",
+            )
+            for i in range(n)
+        ]
+        outcome, events = invoke(ScriptedSynth(("ok", VALID_SYNTH)), verified=verified)
+        done = [e for e in events if e["type"] == "review_synthesized"][0]
+        return outcome, done
+
+    capped_outcome, capped_event = run(DEFAULT_MAX_FINDINGS + 2)
+    uncapped_outcome, uncapped_event = run(DEFAULT_MAX_FINDINGS)
+    assert (
+        capped_event["findings_merged_n"],
+        capped_event["findings_omitted_n"],
+    ) == (DEFAULT_MAX_FINDINGS, 2)
+    assert (
+        uncapped_event["findings_merged_n"],
+        uncapped_event["findings_omitted_n"],
+    ) == (DEFAULT_MAX_FINDINGS, 0)
+    assert capped_outcome.findings_omitted_n == 2
+    assert uncapped_outcome.findings_omitted_n == 0
+    # 22 survivors capped to 20 must not look like 20 survivors.
+    assert capped_event["findings_omitted_n"] != uncapped_event["findings_omitted_n"]
 
 
 def test_duplicate_drop_count_independent_of_finding_cap():
@@ -963,6 +1005,7 @@ def test_stage_degrades_on_fenced_synth_reply(malformed):
     )
     failed = [e for e in events if e["type"] == "synthesizer_failed"]
     assert len(failed) == 1 and failed[0]["error_class"] == "invalid_response"
+    assert (failed[0]["tokens_in"], failed[0]["tokens_out"]) == (150, 80)
     assert [e for e in events if e["type"] == "review_synthesized"] == []
 
 
