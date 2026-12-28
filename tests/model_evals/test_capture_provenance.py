@@ -755,3 +755,31 @@ def test_capture_corpus_registry_selector_resolves_full_corpus(tmp_path, monkeyp
     assert pinned["meta"]["payload"]["cases"] == "corpus"
     assert pinned["meta"]["corpus_fingerprint"] == fixtures.corpus_fingerprint(fixtures.CORPUS)
     assert not results.exists()
+
+
+def test_variant_capture_force_overwrites_seeded_results_and_pin(tmp_path, monkeypatch):
+    """Review #6 (1): `--tag NAME --force` overwrites pre-existing
+    results/NAME.json and results/NAME-pin.json instead of refusing."""
+    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    results_path = results_dir / "forcetag.json"
+    pin_path = results_dir / "forcetag-pin.json"
+    results_path.write_bytes(b"STALE-RESULT-SENTINEL\n")
+    pin_path.write_bytes(b"STALE-PIN-SENTINEL\n")
+    _patch_ssm(
+        monkeypatch,
+        lambda **kw: _result(_output_for_payload(kw["diff_text"])),
+    )
+    rc = capture.main(["--tag", "forcetag", "--force", "--cases", "holdout"])
+    assert rc == 0
+    results_text = results_path.read_text(encoding="utf-8")
+    pin_text = pin_path.read_text(encoding="utf-8")
+    assert "STALE-RESULT-SENTINEL" not in results_text
+    assert "STALE-PIN-SENTINEL" not in pin_text
+    results = json.loads(results_text)
+    pin = json.loads(pin_text)
+    assert results["meta"]["floors_passed"] is True
+    assert pin["meta"]["floors_passed"] is True
+    assert set(results["per_case"]) == set(fixtures.HOLDOUT)
+    assert set(pin["cases"]) == set(fixtures.HOLDOUT)

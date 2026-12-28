@@ -1065,3 +1065,113 @@ def test_multi_agent_corpus_registry_selector_resolves_full_corpus(tmp_path):
     assert set(pinned["cases"]) == set(fixtures.REGISTRIES["corpus"]) == set(fixtures.CORPUS)
     assert pinned["meta"]["cases"] == list(fixtures.REGISTRIES["corpus"])
     assert pinned["meta"]["corpus_fingerprint"] == fixtures.corpus_fingerprint(fixtures.CORPUS)
+
+
+def test_multi_agent_additive_batch_resume_main_end_to_end(tmp_path):
+    """Review #6 (2): end-to-end `main()` additive-batch resume succeeds,
+    skips already-checkpointed cases (review-call count), preserves prior
+    case records, and appends the new invocation provenance."""
+    calls: list[str] = []
+
+    def review_fn(**kwargs):
+        prompt = kwargs["system_prompt"]
+        calls.append(prompt)
+        if "<<<CANDIDATE_FINDINGS" in prompt:
+            candidates = cma.extract_candidates(prompt)
+            diff_text = kwargs.get("diff_text", "")
+            added = next(
+                (
+                    line[1:].strip()
+                    for line in diff_text.splitlines()
+                    if line.startswith("+") and not line.startswith("+++")
+                ),
+                "",
+            )
+            note = f"`{added}` reproduces the failure" if added else "`x` reproduces"
+            verified = [
+                {
+                    "candidate_id": c["candidate_id"],
+                    "file_path": c["file_path"],
+                    "line_start": c["line_start"],
+                    "line_end": c["line_end"],
+                    "title": c["title"],
+                    "description": c["description"],
+                    "suggested_fix": c["suggested_fix"],
+                    "severity": c["severity"],
+                    "category": c["category"],
+                    "verification_note": note,
+                }
+                for c in candidates
+            ]
+            return ok_result(json.dumps({"verified": verified, "killed": [], "escalated": []}))
+        if "# Synthesizer" in prompt:
+            return ok_result(ScriptedLegs.SYNTH_REPLY)
+        if "# Security Specialist" in prompt:
+            finding = wave_finding(category="security", severity="MEDIUM")
+        elif "# Tests Specialist" in prompt:
+            finding = wave_finding(category="tests")
+        else:
+            finding = wave_finding(category="correctness")
+        return ok_result(json.dumps({"findings": [finding]}))
+
+    output = tmp_path / "pinned_multi_agent.json"
+    checkpoint = tmp_path / "multi-checkpoint.json"
+    creds = (API_KEY, MODEL, ENDPOINT)
+
+    stats1 = cma.main(
+        [
+            "--cases",
+            "representative",
+            "--runs",
+            "1",
+            "--output",
+            str(output),
+            "--checkpoint",
+            str(checkpoint),
+        ],
+        _review_fn=review_fn,
+        _embed_fn=stub_embed,
+        _creds=creds,
+    )
+    assert stats1["runs_completed"] == 1
+    assert stats1["runs_errored"] == 0
+    assert len(calls) == 5
+    pinned1 = json.loads(output.read_text(encoding="utf-8"))
+    assert pinned1["meta"]["cases"] == ["representative"]
+    prior_rep_run = pinned1["cases"]["representative"]["runs"][0]
+
+    calls.clear()
+    stats2 = cma.main(
+        [
+            "--cases",
+            "representative",
+            "path_traversal",
+            "--runs",
+            "1",
+            "--resume",
+            "--output",
+            str(output),
+            "--checkpoint",
+            str(checkpoint),
+        ],
+        _review_fn=review_fn,
+        _embed_fn=stub_embed,
+        _creds=creds,
+    )
+    assert stats2["runs_completed"] == 1
+    assert stats2["runs_skipped"] == 1
+    assert stats2["runs_errored"] == 0
+    assert len(calls) == 5  # representative skipped; only path_traversal ran
+
+    pinned2 = json.loads(output.read_text(encoding="utf-8"))
+    assert set(pinned2["cases"]) == {"representative", "path_traversal"}
+    assert pinned2["cases"]["representative"]["runs"][0] == prior_rep_run
+    assert len(pinned2["cases"]["path_traversal"]["runs"]) == 1
+    assert pinned2["meta"]["cases"] == ["representative", "path_traversal"]
+    assert [inv["cases"] for inv in pinned2["meta"]["invocations"]] == [
+        ["representative"],
+        ["representative", "path_traversal"],
+    ]
+    assert pinned2["meta"]["corpus_fingerprint"] == fixtures.corpus_fingerprint(
+        ["representative", "path_traversal"]
+    )
