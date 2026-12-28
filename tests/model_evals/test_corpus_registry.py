@@ -13,7 +13,6 @@ alter CORPUS counts (20 non-trap / 24 total / 18 defects).
 """
 
 import ast
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -25,9 +24,6 @@ import pytest
 import scoring
 
 _EVAL_DIR = Path(fixtures.__file__).resolve().parent
-# Pre-lane-C multi_agent_scoring.py (base HEAD 8b11b53) lacks the
-# wrongful_kills_verdict API; only this exact file content may skip.
-_BASE_SCORING_MODULE_SHA256 = "2bbaf6f56c2c7cb2a28ed5dfc48aa507a28b786d5ab4035fc4b2aec2cc62a0f5"
 
 # Literal transcription of the 12 pre-growth seed specs (independent of
 # the implementation list they must equal — a rename breaks loudly here).
@@ -62,6 +58,97 @@ def _manifest(case_id):
 
 def _defects(*case_ids):
     return sum(len(_manifest(case_id)["expected_findings"]) for case_id in case_ids)
+
+
+# --- Corpus resolution + payload fingerprint (A1) ---
+
+
+def test_resolve_finds_corpus_trap_and_holdout_cases():
+    """`fixtures.resolve` finds ids in CORPUS (seeded + trap) and HOLDOUT."""
+    representative_id = "representative"
+    seeded_id = next(iter(sorted(_SEED_TWELVE)))
+    trap_id = fixtures.TRAP_IDS[0]
+    holdout_id = next(iter(fixtures.HOLDOUT))
+    assert fixtures.resolve(representative_id) is fixtures.CORPUS[representative_id]
+    assert fixtures.resolve(seeded_id) is fixtures.CORPUS[seeded_id]
+    assert fixtures.resolve(trap_id) is fixtures.CORPUS[trap_id]
+    assert fixtures.resolve(holdout_id) is fixtures.HOLDOUT[holdout_id]
+    for case_id in (representative_id, seeded_id, trap_id, holdout_id):
+        assert (
+            fixtures.resolve(case_id)()
+            == fixtures.REGISTRIES["holdout" if case_id in fixtures.HOLDOUT else "corpus"][
+                case_id
+            ]()
+        )
+    assert set(fixtures.REGISTRIES) == {"corpus", "holdout"}
+
+
+def test_resolve_refuses_unknown_case_id():
+    known = sorted({*fixtures.CORPUS, *fixtures.HOLDOUT})
+    holdout_id = next(iter(fixtures.HOLDOUT))
+    assert {"representative", holdout_id} <= set(known)
+    with pytest.raises(KeyError, match="unknown case id") as excinfo:
+        fixtures.resolve("no_such_case")
+    message = str(excinfo.value)
+    assert "unknown case id 'no_such_case'" in message
+    assert f"known ids: {', '.join(known)}" in message
+    assert "representative" in message and holdout_id in message
+    # UnknownCaseError also remains catchable as ValueError.
+    with pytest.raises(ValueError, match="unknown case id"):
+        fixtures.resolve("no_such_case")
+
+
+def test_resolve_refuses_ambiguous_case_id_across_registries(monkeypatch):
+    duplicate_id = "representative"
+    holdout_id = next(iter(fixtures.HOLDOUT))
+    fake_holdout = {**fixtures.HOLDOUT, duplicate_id: fixtures.HOLDOUT[holdout_id]}
+    registries = dict(fixtures.REGISTRIES)
+    registries["holdout"] = fake_holdout
+    monkeypatch.setattr(fixtures, "REGISTRIES", registries)
+    with pytest.raises(ValueError, match="ambiguous case id") as excinfo:
+        fixtures.resolve(duplicate_id)
+    assert str(excinfo.value) == (
+        f"ambiguous case id {duplicate_id!r} registered in: corpus, holdout"
+    )
+    # Non-duplicated ids still resolve while the temporary duplicate exists.
+    assert fixtures.resolve(holdout_id) is fixtures.HOLDOUT[holdout_id]
+
+
+def test_corpus_fingerprint_deterministic_and_order_independent():
+    ids = list(fixtures.SEED_SCORING_IDS)
+    baseline = fixtures.corpus_fingerprint(ids)
+    assert len(baseline) == 64
+    assert baseline == fixtures.corpus_fingerprint(ids)
+    assert baseline == fixtures.corpus_fingerprint(list(reversed(ids)))
+    assert baseline == fixtures.corpus_fingerprint([*ids, ids[0]])
+    # Default covers every registered id (CORPUS ∪ HOLDOUT).
+    all_ids = sorted({*fixtures.CORPUS, *fixtures.HOLDOUT})
+    assert fixtures.corpus_fingerprint() == fixtures.corpus_fingerprint(all_ids)
+
+
+@pytest.mark.parametrize(
+    ("field", "suffix"),
+    [
+        ("diff_text", "\n# byte change"),
+        ("title", "!"),
+        ("body", "!"),
+        ("prior_comment", "!"),
+    ],
+)
+def test_corpus_fingerprint_flips_on_payload_byte_change(monkeypatch, field, suffix):
+    original = fixtures.CORPUS["representative"]
+    baseline = fixtures.corpus_fingerprint(["representative"])
+
+    def mutated_builder():
+        diff_text, manifest, meta = original()
+        if field == "diff_text":
+            return diff_text + suffix, manifest, meta
+        changed = dict(meta)
+        changed[field] = changed[field] + suffix
+        return diff_text, manifest, changed
+
+    monkeypatch.setitem(fixtures.CORPUS, "representative", mutated_builder)
+    assert fixtures.corpus_fingerprint(["representative"]) != baseline
 
 
 # --- Non-trap cohort: 20 cases / 18 defects ---
@@ -426,6 +513,181 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
     assert expected_findings_total == len(holdout_fixtures._HOLDOUT_SPECS)
 
 
+# --- Corpus post-image syntax sanity (r7 fixture defects) ---
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _diff_post_images(diff_text: str) -> dict[str, list[str]]:
+    """Reconstruct each file's new-side post-image from a unified diff.
+
+    Validates diff well-formedness while reconstructing: every hunk body line
+    has a valid prefix (` `, `+`, `-`, `\\`) and the header's old/new counts
+    match the body. Multiple hunks per file append their new-side lines in
+    order (fixtures have one hunk per file, so this is lossless here).
+    """
+    images: dict[str, list[str]] = {}
+    for chunk in diff_text.split("diff --git ")[1:]:
+        lines = chunk.splitlines()
+        header_match = re.match(r"a/(.+) b/(.+)$", lines[0])
+        assert header_match is not None, f"unparseable diff header: {lines[0]!r}"
+        path = header_match.group(2)
+        assert header_match.group(1) == path, f"mismatched diff header: {lines[0]!r}"
+        post = images.setdefault(path, [])
+        index = 1
+        while index < len(lines):
+            line = lines[index]
+            index += 1
+            if not line.startswith("@@"):
+                assert line.startswith(("index ", "--- ", "+++ ")), (
+                    f"unexpected pre-hunk diff line: {line!r}"
+                )
+                continue
+            hunk = _HUNK_HEADER_RE.match(line)
+            assert hunk is not None, f"unparseable hunk header: {line!r}"
+            old_count = int(hunk.group(2) or "1")
+            new_count = int(hunk.group(4) or "1")
+            actual_old = actual_new = 0
+            while index < len(lines) and not lines[index].startswith("@@"):
+                body = lines[index]
+                index += 1
+                if body.startswith("+"):
+                    post.append(body[1:])
+                    actual_new += 1
+                elif body.startswith("-"):
+                    actual_old += 1
+                elif body.startswith(" "):
+                    post.append(body[1:])
+                    actual_old += 1
+                    actual_new += 1
+                elif body.startswith("\\"):
+                    continue
+                else:
+                    raise AssertionError(f"malformed diff line in {path}: {body!r}")
+            assert (actual_old, actual_new) == (old_count, new_count), (
+                f"{path}: hunk counts old={actual_old}/new={actual_new} "
+                f"do not match header old={old_count}/new={new_count}: {line!r}"
+            )
+    return images
+
+
+def _canonical_new_sides() -> dict[str, dict[str, list[str]]]:
+    """Full new-side source for spec-derived fixtures, keyed case id -> path.
+
+    Seeded/trap/holdout builders render diffs from these complete new files
+    (a unified diff hunk may omit unchanged lines beyond its context window),
+    so syntax sanity parses the complete intended post-image.
+    """
+    canonical: dict[str, dict[str, list[str]]] = {}
+    for spec in (
+        *fixtures._SEED_SPECS,
+        *fixtures._GAP_SPECS,
+        *fixtures._SUBTLE_SPECS,
+        *fixtures._TRAP_SPECS,
+    ):
+        canonical[spec["id"]] = {spec["path"]: list(spec["new"])}
+    for spec in holdout_fixtures._HOLDOUT_SPECS:
+        canonical[spec["id"]] = {f["path"]: list(f["new"]) for f in spec["files"]}
+    return canonical
+
+
+def test_python_post_images_parse_with_ast():
+    """Every Python new-side post-image in CORPUS + HOLDOUT parses cleanly.
+
+    Also validates each rendered diff is well-formed (valid hunk prefixes and
+    accurate old/new hunk counts). Spec-derived fixtures parse their complete
+    new file; hand-written diffs (representative/injection/large) parse the
+    rendered new-side hunk wrapped in a synthetic function body so standalone
+    indented fragments parse. Non-Python paths (by suffix) are excluded and
+    reported; no exclusions exist today.
+    """
+    canonical = _canonical_new_sides()
+    skipped: list[str] = []
+    parsed_paths = 0
+    for case_id, builder in list(fixtures.CORPUS.items()) + list(fixtures.HOLDOUT.items()):
+        diff_text, manifest, _meta = builder()
+        images = _diff_post_images(diff_text)
+        assert set(images) == set(manifest["changed_paths"]), (
+            f"{case_id}: diff paths {sorted(images)} != changed_paths"
+        )
+        if case_id in canonical:
+            assert set(canonical[case_id]) == set(images), case_id
+            for path, source_lines in canonical[case_id].items():
+                rendered = images[path]
+                assert rendered, f"{case_id}: {path} rendered post-image is empty"
+                width = len(rendered)
+                assert width <= len(source_lines)
+                assert any(
+                    source_lines[start : start + width] == rendered
+                    for start in range(len(source_lines) - width + 1)
+                ), (
+                    f"{case_id}: {path} rendered new-side lines do not match a "
+                    "contiguous canonical source slice"
+                )
+                if not path.endswith(".py"):
+                    skipped.append(f"{case_id}:{path}")
+                    continue
+                ast.parse("\n".join(source_lines), filename=f"{case_id}:{path}")
+                parsed_paths += 1
+            continue
+        for path, source_lines in images.items():
+            if not path.endswith(".py"):
+                skipped.append(f"{case_id}:{path}")
+                continue
+            # Wrap the diff post-image in a function body so standalone hunk
+            # fragments (indented new-side lines) parse as valid Python; the
+            # uniform indent shift preserves relative indentation/syntax.
+            wrapped = (
+                "def _fixture_body():\n"
+                + "\n".join(f"    {line}" if line else "" for line in source_lines)
+                + "\n"
+            )
+            try:
+                ast.parse(wrapped, filename=f"{case_id}:{path}")
+            except SyntaxError as exc:
+                raise AssertionError(f"{case_id}: {path} post-image does not parse: {exc}") from exc
+            parsed_paths += 1
+    assert parsed_paths >= len(fixtures.CORPUS)
+    assert not skipped, f"non-Python fixtures excluded from parse check: {skipped}"
+
+
+def _bound_names(source_lines: list[str]) -> set[str]:
+    """Module/function-level names bound by imports, defs, and assignments."""
+    tree = ast.parse("\n".join(source_lines))
+    bound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bound.add(target.id)
+    return bound
+
+
+@pytest.mark.parametrize(
+    ("case_id", "required_names"),
+    [
+        ("tautological_assertion", {"MagicMock", "checkout"}),
+        ("skipped_security_test", {"pytest", "AuthError", "guard", "mint"}),
+        ("clock_dependent_test", {"time", "cache"}),
+    ],
+)
+def test_tests_gap_new_files_bind_called_names(case_id, required_names):
+    """The tests-gap fixtures define/import the names their tests call, so
+    they do not carry incidental NameError side defects."""
+    _diff_text, manifest, _meta = fixtures.CORPUS[case_id]()
+    path = manifest["changed_paths"][0]
+    bound = _bound_names(_canonical_new_sides()[case_id][path])
+    assert required_names <= bound, f"{case_id}: unbound names {sorted(required_names - bound)}"
+
+
 # --- Trap fixture gate metadata (F4/F5) ---
 
 
@@ -586,24 +848,9 @@ def test_kill_gate_accepts_trap_candidates_synthetic():
     """Synthetic kill-gate scoring over KILL_GATE_TRAP_CANDIDATES (lane C
     prerequisite): passing coverage (kills_checked >= 3 + full subtle
     coverage) passes; short kill count or incomplete subtle coverage is
-    inconclusive; a wrongful kill fails. Skips cleanly only when
-    multi_agent_scoring.py matches the pinned pre-lane-C base sha256;
-    any other content missing wrongful_kills_verdict fails loudly."""
-    gate = getattr(mas, "wrongful_kills_verdict", None)
-    if gate is None:
-        current_sha = hashlib.sha256(
-            (_EVAL_DIR / "multi_agent_scoring.py").read_bytes()
-        ).hexdigest()
-        if current_sha == _BASE_SCORING_MODULE_SHA256:
-            pytest.skip(
-                "lane C prerequisite: base-HEAD multi_agent_scoring.py "
-                f"(sha256 {_BASE_SCORING_MODULE_SHA256[:12]}...) predates "
-                "wrongful_kills_verdict"
-            )
-        assert callable(gate), (
-            "multi_agent_scoring.py differs from pinned base revision "
-            f"(sha256 {current_sha}) but lacks callable wrongful_kills_verdict"
-        )
+    inconclusive; a wrongful kill fails."""
+    gate = mas.wrongful_kills_verdict
+    assert callable(gate)
     trap_ids = list(fixtures.TRAP_IDS)[:3]
     manifests: dict[str, dict] = {}
     trap_runs: list[dict] = []
