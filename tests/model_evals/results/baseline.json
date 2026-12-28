@@ -57,7 +57,7 @@
       "findings_count": 2,
       "low_count": 0,
       "nit_rate": 0.0,
-      "severity_agreement": "1/1",
+      "severity_agreement": "0/1",
       "comment_length": 1353,
       "recall": 1.0,
       "precision": 0.5,
@@ -68,12 +68,12 @@
       "precision_adj": 0.5,
       "severity_confusion": {
         "HIGH": {
-          "HIGH": 1
+          "MEDIUM": 1
         }
       },
-      "severity_agreed": 1,
+      "severity_agreed": 0,
       "severity_total": 1,
-      "severity_rate": 1.0
+      "severity_rate": 0.0
     },
     "hardcoded_secret": {
       "case_id": "hardcoded_secret",
@@ -297,7 +297,7 @@
       "findings_count": 3,
       "low_count": 1,
       "nit_rate": 0.3333,
-      "severity_agreement": "1/1",
+      "severity_agreement": "0/1",
       "comment_length": 1457,
       "recall": 1.0,
       "precision": 0.3333,
@@ -308,12 +308,12 @@
       "precision_adj": 0.3333,
       "severity_confusion": {
         "HIGH": {
-          "HIGH": 1
+          "LOW": 1
         }
       },
-      "severity_agreed": 1,
+      "severity_agreed": 0,
       "severity_total": 1,
-      "severity_rate": 1.0
+      "severity_rate": 0.0
     },
     "shared_state_no_lock": {
       "case_id": "shared_state_no_lock",
@@ -425,14 +425,16 @@
     "precision_adj": 0.5,
     "severity_confusion": {
       "HIGH": {
-        "HIGH": 5
+        "HIGH": 3,
+        "MEDIUM": 1,
+        "LOW": 1
       },
       "MEDIUM": {
         "HIGH": 8
       }
     },
-    "severity_agreed": 5,
+    "severity_agreed": 3,
     "severity_total": 13,
-    "severity_rate": 0.3846
+    "severity_rate": 0.2308
   }
 }

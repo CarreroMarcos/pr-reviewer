@@ -46,6 +46,19 @@ _PATH_ONLY_RE = re.compile(
     r"|sql|html|css|lock|env|proto|go|rs|java|rb))$",
     re.IGNORECASE,
 )
+# Tests-coverage/annotation bullets (r7 adjudication) must not outrank the
+# actual defect bullet just because they sit closer to the expected line.
+# Anchored at the bullet description's lead phrase so a defect description
+# that merely mentions missing tests incidentally is not demoted.
+_COVERAGE_NOTE_RE = re.compile(
+    r"^(?:no tests?\b|missing tests?\b|without tests?\b|test coverage\b)",
+    re.IGNORECASE,
+)
+# In-body line references (`(line 8)`, `line 8`, `lines 8-10`): matching
+# may use them in addition to the primary anchor. Ranges are bounded so a
+# bogus range cannot explode into thousands of candidates.
+_LINE_REF_RE = re.compile(r"\blines?\s+(\d+)(?:\s*[-\u2013\u2014]\s*(\d+))?", re.IGNORECASE)
+_MAX_REFERENCED_RANGE = 50
 
 
 @dataclass(frozen=True)
@@ -55,6 +68,8 @@ class ParsedFinding:
     path: str
     line: int
     severity: str | None
+    is_coverage_note: bool = False
+    referenced_lines: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -184,6 +199,59 @@ def _loose_location(body: str) -> tuple[str, int] | None:
     return None
 
 
+def _bullet_description(body: str) -> str:
+    """Strip leading severity/location/separator markup from a bullet body."""
+    text = body.strip()
+    text = re.sub(r"^(?:\[\s*(?:HIGH|MEDIUM|LOW)\s*\]\s*)+", "", text, flags=re.IGNORECASE)
+    # Optional bracketed annotation tag(s) such as `[Requires Verification]`.
+    text = re.sub(r"^(?:\[[^\]]{1,40}\]\s*)+", "", text)
+    located = _LOCATION_RE.match(text)
+    if located is not None:
+        text = text[located.end() :]
+    else:
+        path_only = re.match(r"^`[^`\s]+`\s*", text)
+        if path_only is not None:
+            text = text[path_only.end() :]
+        else:
+            loose = re.match(r"^([A-Za-z0-9_./-]+)\s*:\s*\d+(?:\s*-\s*\d+)?\s*", text)
+            if loose is not None and _PATH_ONLY_RE.match(normalize_path(loose.group(1))):
+                text = text[loose.end() :]
+    return re.sub(r"^[\s\u2014\u2013\-:|,;]+", "", text)
+
+
+def _is_coverage_note(body: str) -> bool:
+    return _COVERAGE_NOTE_RE.match(_bullet_description(body)) is not None
+
+
+def _referenced_lines(body: str) -> tuple[int, ...]:
+    """Extract bounded positive in-body line references."""
+    lines: list[int] = []
+    for match in _LINE_REF_RE.finditer(body):
+        start = int(match.group(1))
+        if start <= 0:
+            continue
+        end_group = match.group(2)
+        if end_group is None:
+            lines.append(start)
+            continue
+        end = int(end_group)
+        if end < start or end - start > _MAX_REFERENCED_RANGE:
+            continue
+        lines.extend(range(start, end + 1))
+    return tuple(dict.fromkeys(lines))
+
+
+def _make_finding(path: str, line: int, body: str) -> ParsedFinding:
+    severity = _SEVERITY_RE.search(body)
+    return ParsedFinding(
+        path=path,
+        line=line,
+        severity=severity.group(1).upper() if severity else None,
+        is_coverage_note=_is_coverage_note(body),
+        referenced_lines=_referenced_lines(body),
+    )
+
+
 def parse_findings_detailed(output: str) -> ParsedFindings:
     """Parse the Findings section and classify unparseable lines.
 
@@ -220,21 +288,13 @@ def parse_findings_detailed(output: str) -> ParsedFindings:
                 path_only += 1
             loose = _loose_location(body)
             if loose is not None:
-                severity = _SEVERITY_RE.search(body)
-                loose_findings.append(
-                    ParsedFinding(
-                        path=loose[0],
-                        line=loose[1],
-                        severity=severity.group(1).upper() if severity else None,
-                    )
-                )
+                loose_findings.append(_make_finding(loose[0], loose[1], body))
             continue
-        severity = _SEVERITY_RE.search(body)
         findings.append(
-            ParsedFinding(
-                path=normalize_path(location.group(1)),
-                line=int(location.group(2)),
-                severity=severity.group(1).upper() if severity else None,
+            _make_finding(
+                normalize_path(location.group(1)),
+                int(location.group(2)),
+                body,
             )
         )
     return ParsedFindings(
@@ -286,12 +346,22 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
     severity_confusion: dict[str, dict[str, int]] = {}
 
     def _find_match(candidates: list[ParsedFinding], taken: list[bool], path: str, line: int):
+        """Best-rank unused candidate: non-coverage first, then closest line
+        (primary or referenced), then comment order (deterministic tiebreak)."""
+        best_index = None
+        best_rank = None
         for index, candidate in enumerate(candidates):
             if taken[index] or candidate.path != path:
                 continue
-            if abs(candidate.line - line) <= LINE_WINDOW:
-                return index
-        return None
+            candidate_lines = (candidate.line, *candidate.referenced_lines)
+            distance = min(abs(candidate_line - line) for candidate_line in candidate_lines)
+            if distance > LINE_WINDOW:
+                continue
+            rank = (1 if candidate.is_coverage_note else 0, distance, index)
+            if best_rank is None or rank < best_rank:
+                best_index = index
+                best_rank = rank
+        return best_index
 
     for item in expected:
         want_path = normalize_path(item["path"])
