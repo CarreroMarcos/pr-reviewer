@@ -377,7 +377,16 @@ def test_resume_allows_mixed_effort_and_records_invocation_provenance(tmp_path, 
         assert inv["model"] == meta["model"] == "stub"
         assert inv["cases"] == ["representative"]
         assert inv["runs_per_case"] == 1
+        assert inv["corpus_fingerprint"] == fixtures.corpus_fingerprint(["representative"])
+        assert inv["read_timeout_s"] == cma.llm._read_timeout_s()
+        assert inv["max_tokens"] == cma.llm.MAX_TOKENS
+        assert inv["temperature"] == cma.llm.TEMPERATURE
+        assert len(inv["request_shape_fingerprint"]) == 64
         assert "wall_s" in inv and "captured_at" in inv
+    assert meta["corpus_fingerprint"] == fixtures.corpus_fingerprint(["representative"])
+    assert meta["max_tokens"] == cma.llm.MAX_TOKENS
+    assert meta["temperature"] == cma.llm.TEMPERATURE
+    assert meta["read_timeout_s"] == cma.llm._read_timeout_s()
 
     # Guard is wired into main(): a model drift on the prior pin refuses resume.
     meta["model"] = "some-other-model"

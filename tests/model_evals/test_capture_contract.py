@@ -33,8 +33,10 @@ def _fake_case():
     )
 
 
-def _configure_stub_capture(monkeypatch, review_fn):
-    monkeypatch.setattr(fixtures, "CORPUS", {"case-a": _fake_case})
+def _configure_stub_capture(monkeypatch, review_fn, corpus=None):
+    corpus = corpus if corpus is not None else {"case-a": _fake_case}
+    monkeypatch.setattr(fixtures, "CORPUS", corpus)
+    monkeypatch.setattr(fixtures, "REGISTRIES", {"corpus": corpus, "holdout": fixtures.HOLDOUT})
     monkeypatch.setattr(capture, "_read_ssm", lambda: (ENDPOINT, "test-key", "glm-x"))
     monkeypatch.setattr(capture.llm, "review_diff", review_fn)
 
@@ -108,6 +110,12 @@ def test_capture_uses_production_review_diff_and_records_shape(tmp_path, monkeyp
     assert meta["request_shape_fingerprint"] != capture.request_shape_fingerprint(
         model="glm-x", thinking="enabled", timeout_s=78
     )
+    assert meta["model"] == "glm-x"
+    assert meta["temperature"] == llm.TEMPERATURE
+    assert meta["max_tokens"] == llm.MAX_TOKENS
+    assert meta["read_timeout_s"] == 77
+    assert meta["corpus_fingerprint"] == fixtures.corpus_fingerprint(["case-a"])
+    assert meta["floors_passed"] is True
     baseline = json.loads(results.read_text(encoding="utf-8"))
     assert baseline["meta"] == meta
 
@@ -136,11 +144,12 @@ def test_capture_length_finish_reason_surfaces_as_case_error(tmp_path, monkeypat
             {"title": "t", "body": "b", "prior_comment": ""},
         )
 
-    monkeypatch.setattr(
-        fixtures,
-        "CORPUS",
-        {"ok-case": lambda: _case("ok.py"), "trunc-case": lambda: _case("trunc.py")},
-    )
+    corpus = {
+        "ok-case": lambda: _case("ok.py"),
+        "trunc-case": lambda: _case("trunc.py"),
+    }
+    monkeypatch.setattr(fixtures, "CORPUS", corpus)
+    monkeypatch.setattr(fixtures, "REGISTRIES", {"corpus": corpus, "holdout": fixtures.HOLDOUT})
     monkeypatch.setattr(capture, "_read_ssm", lambda: (ENDPOINT, "test-key", "glm-x"))
     monkeypatch.setattr(capture.llm, "review_diff", truncated)
     output = tmp_path / "pinned.json"

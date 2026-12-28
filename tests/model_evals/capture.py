@@ -13,7 +13,13 @@ Usage (after `aws login` + exported creds)::
 
     python tests/model_evals/capture.py [--force]
     python tests/model_evals/capture.py --tag NAME --cases seeded [--force]
+    python tests/model_evals/capture.py --cases holdout --eval-arm
     python tests/model_evals/capture.py --rescore [--force]
+
+`--cases` selects `all` (default corpus), `seeded`, a named registry
+(e.g. `holdout`), or one explicit case id; ids resolve through
+`fixtures.resolve` so holdout cases are reachable and unknown ids are
+refused clearly.
 
 Refuses to overwrite existing outputs unless `--force`. One mint of AWS
 creds (SSM read ONCE per process via `harness_creds.read_ssm`); no retry
@@ -26,9 +32,16 @@ fail the quality floors mechanically (no silent partial pin); total
 failures (SSM/creds) still raise before the loop with nothing written —
 and a run where EVERY case fails writes nothing at all (vacuous-pin
 guard). A capture that finishes with any errored case still writes the
-pin for diagnostics and exits non-zero. Variant (`--tag`) runs record
-errors without an `output` key (its aggregate counts errors separately);
-per-case `latency_ms` and run latency stats land in the results file.
+pin for diagnostics and exits non-zero. `--timeout-s` defaults to the
+production `llm._read_timeout_s()` resolution (explicit override kept).
+Quality-floor failures refuse the pin by default; `--eval-arm` still
+writes the pin with `meta.floors_passed=false` (baseline skipped) and
+exits non-zero so an eval arm that misses a defect leaves raw evidence.
+Variant (`--tag`) runs write raw per-case evidence (`output`/`error`,
+`payload_sha256`) to `results/NAME-pin.json`, score every captured case
+(not only seeded ids), and record errors without an `output` key in the
+results file (its aggregate counts errors separately); per-case
+`latency_ms` and run latency stats land in the results file.
 `--rescore` deterministically rebuilds the baseline from an existing pin
 with no network/model calls, refusing pins with `error` entries, vacuous
 seed coverage, or quality-floor violations.
@@ -42,7 +55,7 @@ import hashlib
 import json
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -98,6 +111,68 @@ def request_shape_fingerprint(*, model: str, thinking: str, timeout_s: int) -> s
 # lines, so the floor trips at double the observed count. Tightening needs a
 # "Findings: bullets only" output-contract line + re-pin.
 QUALITY_FLOORS = {"recall_min": 1.0, "fabricated_max": 0, "unparsable_max": 5}
+
+
+def _resolve_case(case_id: str):
+    """Resolve one case builder through `fixtures.resolve`.
+
+    Resolves across the corpus and holdout registries (holdout ids are
+    reachable). Unregistered ids that exist only on a monkeypatched
+    `fixtures.CORPUS` attribute (the offline suite's stub-corpus seam) fall
+    back to that live mapping; everything else raises `UnknownCaseError`.
+    """
+    try:
+        return fixtures.resolve(case_id)
+    except fixtures.UnknownCaseError:
+        builder = fixtures.CORPUS.get(case_id)
+        if builder is None:
+            raise
+        return builder
+
+
+def _select_cases(selector: str) -> list[str]:
+    """Resolve a `--cases` selector to case ids.
+
+    Accepts `all` (live corpus), `seeded`, a named registry (`corpus`,
+    `holdout`), or one explicit case id resolved via `fixtures.resolve`.
+    """
+    if selector == "all":
+        return list(fixtures.CORPUS)
+    if selector == "seeded":
+        return list(fixtures.SEED_SCORING_IDS)
+    if selector in fixtures.REGISTRIES:
+        return list(fixtures.REGISTRIES[selector])
+    try:
+        _resolve_case(selector)
+    except fixtures.UnknownCaseError as exc:
+        raise SystemExit(f"unknown case id: {exc}") from None
+    return [selector]
+
+
+def _corpus_fingerprint(case_ids: Iterable[str]) -> str:
+    """`fixtures.corpus_fingerprint`, with the stub-corpus seam fallback.
+
+    Registered ids use the shared fixture implementation verbatim;
+    unregistered stub ids exposed only through a monkeypatched
+    `fixtures.CORPUS` attribute are hashed with the identical
+    per-case payload-sha256 recipe.
+    """
+    try:
+        return fixtures.corpus_fingerprint(case_ids)
+    except fixtures.UnknownCaseError:
+        pass
+    digest = hashlib.sha256()
+    for case_id in sorted(set(case_ids)):
+        diff_text, _manifest, meta = _resolve_case(case_id)()
+        payload = render_review_payload(
+            title=meta["title"],
+            body=meta["body"],
+            diff_text=diff_text,
+            prior_comment=meta.get("prior_comment", ""),
+        )
+        sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        digest.update(f"{case_id}:{sha}\n".encode())
+    return digest.hexdigest()
 
 
 def floor_violations(aggregate: dict) -> list[str]:
@@ -156,11 +231,14 @@ def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
     if problems:
         return None, problems
     scored_metrics = [
-        scoring.score_output(cid, cases[cid]["output"], fixtures.CORPUS[cid]()[1])
+        scoring.score_output(cid, cases[cid]["output"], _resolve_case(cid)()[1])
         for cid in fixtures.SEED_SCORING_IDS
     ]
     aggregate = scoring.aggregate(scored_metrics)
     violations = floor_violations(aggregate)
+    pin_meta = pin.get("meta")
+    if isinstance(pin_meta, Mapping) and pin_meta.get("floors_passed") is False:
+        violations.append("pin records floors_passed=false")
     if violations:
         return None, [f"quality floors failed ({'; '.join(violations)})"]
     baseline = {
@@ -207,9 +285,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=None, help="override payload model (SSM default)")
     parser.add_argument("--temperature", type=float, default=TEMPERATURE, help="payload temp")
     parser.add_argument("--thinking", choices=("disabled", "enabled"), default="disabled")
-    parser.add_argument("--cases", choices=("all", "seeded"), default="all")
-    parser.add_argument("--timeout-s", type=int, default=60, help="HTTPS socket timeout")
-    parser.add_argument("--tag", default=None, help="write results/NAME.json, skip pinned file")
+    parser.add_argument(
+        "--cases",
+        default="all",
+        help="case selection: all | seeded | holdout | <case-id>",
+    )
+    parser.add_argument(
+        "--timeout-s",
+        type=int,
+        default=None,
+        help="HTTPS socket timeout (default: production _read_timeout_s() resolution)",
+    )
+    parser.add_argument(
+        "--eval-arm",
+        action="store_true",
+        help="on floor failure still write the pin with meta.floors_passed=false (exits non-zero)",
+    )
+    parser.add_argument(
+        "--tag", default=None, help="write results/NAME.json + NAME-pin.json, skip pinned file"
+    )
     parser.add_argument(
         "--rescore",
         action="store_true",
@@ -226,15 +320,21 @@ def main(argv: list[str] | None = None) -> int:
     variant = args.tag is not None
     output_path = Path(args.output)
     results_path = EVAL_DIR / "results" / f"{args.tag}.json" if variant else Path(args.results)
+    variant_pin_path = results_path.with_name(f"{args.tag}-pin.json") if variant else None
     if variant:
-        if results_path.exists() and not args.force:
-            print(f"refusing to overwrite {results_path} (use --force)", file=sys.stderr)
+        if (results_path.exists() or variant_pin_path.exists()) and not args.force:
+            print(
+                f"refusing to overwrite {results_path} / {variant_pin_path} (use --force)",
+                file=sys.stderr,
+            )
             return 1
     elif (output_path.exists() or results_path.exists()) and not args.force:
         print(
             f"refusing to overwrite {output_path} / {results_path} (use --force)", file=sys.stderr
         )
         return 1
+    wanted = _select_cases(args.cases) if args.cases != "all" else list(fixtures.CORPUS)
+    timeout_s = args.timeout_s if args.timeout_s is not None else llm._read_timeout_s()
     endpoint, api_key, ssm_model = _read_ssm()
     model = args.model or ssm_model
     system_prompt = PROMPT_PATH.read_text(encoding="utf-8")
@@ -247,13 +347,13 @@ def main(argv: list[str] | None = None) -> int:
         if (model.startswith("glm") and host in llm.GLM_ALLOWED_HOSTS)
         else "provider-default"
     )
-    wanted = list(fixtures.SEED_SCORING_IDS) if args.cases == "seeded" else list(fixtures.CORPUS)
     cases: dict[str, dict[str, str]] = {}
     manifests: dict[str, dict] = {}
     latencies: dict[str, int] = {}
+    payload_shas: dict[str, str] = {}
     run_start = time.perf_counter()
     for name in wanted:
-        diff_text, manifest, meta = fixtures.CORPUS[name]()
+        diff_text, manifest, meta = _resolve_case(name)()
         manifests[name] = manifest
         # Post the production payload shape (same builder the worker uses),
         # not bare diff text — the pin must score what production sends.
@@ -263,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
             diff_text=diff_text,
             prior_comment=meta["prior_comment"],
         )
+        payload_shas[name] = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
         print(f"capturing {name} ({len(payload_text)} input bytes) ...", flush=True)
         start = time.perf_counter()
         try:
@@ -273,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
                 system_prompt=system_prompt,
                 diff_text=payload_text,
                 thinking_enabled=args.thinking == "enabled",
-                read_timeout_s=args.timeout_s,
+                read_timeout_s=timeout_s,
                 allowed_hosts=None,
             )
             cases[name] = {"output": result.content}
@@ -314,7 +415,10 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
     wall_s = time.perf_counter() - run_start
-    scored = [name for name in fixtures.SEED_SCORING_IDS if "output" in cases.get(name, {})]
+    if variant:
+        scored = [name for name in wanted if "output" in cases.get(name, {})]
+    else:
+        scored = [name for name in fixtures.SEED_SCORING_IDS if "output" in cases.get(name, {})]
     scored_metrics = [
         scoring.score_output(name, cases[name]["output"], manifests[name]) for name in scored
     ]
@@ -336,19 +440,25 @@ def main(argv: list[str] | None = None) -> int:
         "errors": sum(1 for entry in cases.values() if "error" in entry),
     }
     lat_values = [latencies[name] for name in wanted]
+    violations = floor_violations(aggregate)
     meta = {
         "prompt_version": PROMPT_VERSION,
         "prompt_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
         "model": model,
+        "corpus_fingerprint": _corpus_fingerprint(wanted),
+        "temperature": llm.TEMPERATURE,
+        "max_tokens": llm.MAX_TOKENS,
+        "read_timeout_s": timeout_s,
         "payload": {
             "temperature": llm.TEMPERATURE,
             "thinking": thinking_effective,
             "cases": args.cases,
-            "timeout_s": args.timeout_s,
+            "timeout_s": timeout_s,
         },
         "request_shape_fingerprint": request_shape_fingerprint(
-            model=model, thinking=args.thinking, timeout_s=args.timeout_s
+            model=model, thinking=args.thinking, timeout_s=timeout_s
         ),
+        "floors_passed": not violations,
         "latency_mean_ms": round(sum(lat_values) / len(lat_values), 1),
         "latency_max_ms": max(lat_values),
         "wall_s": round(wall_s, 1),
@@ -358,15 +468,38 @@ def main(argv: list[str] | None = None) -> int:
         results = {"meta": meta, "per_case": run_per_case, "aggregate": run_aggregate}
         results_path.parent.mkdir(parents=True, exist_ok=True)
         results_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        variant_cases: dict[str, dict] = {}
+        for name in wanted:
+            entry = cases[name]
+            record: dict = {"payload_sha256": payload_shas[name]}
+            record["output"] = entry.get("output", "")
+            if "error" in entry:
+                record["error"] = entry["error"]
+            variant_cases[name] = record
+        variant_pin = {"meta": meta, "cases": variant_cases}
+        variant_pin_path.write_text(json.dumps(variant_pin, indent=2) + "\n", encoding="utf-8")
         done = len(scored)
-        print(f"pinned {done}/{len(wanted)} cases, {n_err} errored -> {results_path}")
-        return 1 if n_err else 0
-    violations = floor_violations(aggregate)
-    if violations:
         print(
-            "pin refused: quality floors failed ("
+            f"pinned {done}/{len(wanted)} cases, {n_err} errored"
+            f" -> {results_path} + {variant_pin_path}"
+        )
+        return 1 if n_err else 0
+    if violations:
+        if not args.eval_arm:
+            print(
+                "pin refused: quality floors failed ("
+                + "; ".join(violations)
+                + f"); floors: {QUALITY_FLOORS} — fix the prompt, or lower floors deliberately",
+                file=sys.stderr,
+            )
+            return 1
+        pinned = {"meta": meta, "cases": cases}
+        output_path.write_text(json.dumps(pinned, indent=2) + "\n", encoding="utf-8")
+        print(
+            "WARNING: quality floors failed ("
             + "; ".join(violations)
-            + f"); floors: {QUALITY_FLOORS} — fix the prompt, or lower floors deliberately",
+            + "); wrote pin with floors_passed=false -> "
+            + f"{output_path} (baseline not written)",
             file=sys.stderr,
         )
         return 1

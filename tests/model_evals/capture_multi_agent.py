@@ -80,9 +80,11 @@ PINNED_PATH = EVAL_DIR / "pinned_multi_agent.json"
 sys.path.insert(0, str(LAMBDA_DIR))
 sys.path.insert(0, str(EVAL_DIR))
 
+import capture  # noqa: E402
 import fixtures  # noqa: E402
 from harness_creds import read_ssm as _read_ssm  # noqa: E402
 
+from common import llm  # noqa: E402
 from common.config import multi_agent_config  # noqa: E402
 from common.diff import DiffFile, DiffResult  # noqa: E402
 from common.fanout import FanoutDegraded, run_fanout  # noqa: E402
@@ -578,6 +580,31 @@ def run_case(
     return record
 
 
+def _resolve_case_ids(requested: list[str]) -> list[str]:
+    """Resolve `--cases` tokens to concrete case ids.
+
+    A token naming a registered fixture registry (`corpus`, `holdout`)
+    expands to that registry's ids; any other token resolves via
+    `fixtures.resolve` so explicit holdout ids work, and unknown ids are
+    refused clearly.
+    """
+    resolved: list[str] = []
+    unknown: list[str] = []
+    for token in requested:
+        if token in fixtures.REGISTRIES:
+            resolved.extend(fixtures.REGISTRIES[token])
+            continue
+        try:
+            fixtures.resolve(token)
+        except fixtures.UnknownCaseError:
+            unknown.append(token)
+            continue
+        resolved.append(token)
+    if unknown:
+        raise SystemExit(f"unknown cases: {unknown}")
+    return resolved
+
+
 def preflight_delimiter_scan(case_ids: list[str]) -> list[str]:
     """Pre-flight: scan each case's diff text + manifest for the
     verbatim-tag delimiter literals (ARCHITECTURE.md §5.2). A hit means
@@ -586,7 +613,7 @@ def preflight_delimiter_scan(case_ids: list[str]) -> list[str]:
     but never abort: the run proceeds, and the gate rules on the list."""
     hits: list[str] = []
     for case_id in case_ids:
-        diff_text, manifest, _ = fixtures.CORPUS[case_id]()
+        diff_text, manifest, _ = fixtures.resolve(case_id)()
         fields = {
             "diff_text": diff_text,
             "manifest": json.dumps(manifest, sort_keys=True, default=str),
@@ -646,7 +673,7 @@ def execute(
     cases_out: dict[str, dict] = {}
     stats = {"runs_completed": 0, "runs_skipped": 0}
     for case_id in case_ids:
-        diff_text, manifest, meta = fixtures.CORPUS[case_id]()
+        diff_text, manifest, meta = fixtures.resolve(case_id)()
         needed = [i for i in range(runs_per_case) if (case_id, i) not in done]
         if not needed and prior_manifest_embeddings.get(case_id):
             manifest_vectors = prior_manifest_embeddings[case_id]
@@ -745,10 +772,7 @@ def main(
         if args.checkpoint
         else output_path.parent / (output_path.stem + ".checkpoint.json")
     )
-    case_ids = list(args.cases) if args.cases else list(fixtures.CORPUS)
-    unknown = [c for c in case_ids if c not in fixtures.CORPUS]
-    if unknown:
-        raise SystemExit(f"unknown cases: {unknown}")
+    case_ids = _resolve_case_ids(args.cases) if args.cases else list(fixtures.CORPUS)
     if output_path.exists() and not args.force and not args.resume:
         raise SystemExit(f"refusing to overwrite {output_path} (use --force)")
     if args.force and checkpoint_path.exists():
@@ -832,6 +856,11 @@ def main(
     # (prompt_shas/fanout_concurrency/model/effort) so a multi-invocation
     # pin never misattributes earlier cases to the latest effort/wall
     # numbers — and a mixed-effort resume stays attributable.
+    read_timeout_s = llm._read_timeout_s()
+    corpus_fp = fixtures.corpus_fingerprint(case_ids)
+    request_fp = capture.request_shape_fingerprint(
+        model=model_label, thinking="enabled", timeout_s=read_timeout_s
+    )
     invocation = {
         "effort": args.effort,
         "cases": case_ids,
@@ -839,6 +868,11 @@ def main(
         "runs_completed": stats["runs_completed"],
         "wall_s": round(wall_s, 1),
         "model": model_label,
+        "corpus_fingerprint": corpus_fp,
+        "request_shape_fingerprint": request_fp,
+        "read_timeout_s": read_timeout_s,
+        "max_tokens": llm.MAX_TOKENS,
+        "temperature": llm.TEMPERATURE,
         "prompt_shas": dict(current_prompt_shas),
         "fanout_concurrency": cfg.fanout_concurrency,
         "captured_at": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -857,6 +891,11 @@ def main(
             "runs_per_case": args.runs,
             "cases": case_ids,
             "model": model_label,
+            "corpus_fingerprint": corpus_fp,
+            "request_shape_fingerprint": request_fp,
+            "read_timeout_s": read_timeout_s,
+            "max_tokens": llm.MAX_TOKENS,
+            "temperature": llm.TEMPERATURE,
             "prompt_shas": current_prompt_shas,
             "offline_remaining_ms": OFFLINE_REMAINING_MS,
             "wall_s": round(wall_s, 1),
