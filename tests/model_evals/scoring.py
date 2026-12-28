@@ -40,7 +40,35 @@ _PATH_ONLY_RE = re.compile(
     r"|sql|html|css|lock|env|proto|go|rs|java|rb))$",
     re.IGNORECASE,
 )
-_DOTFILE_RE = re.compile(r"^\.[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+# Recognized dotfiles only, so leading-dot code identifiers (`.get`,
+# `.append`, `.items`) are not misclassified as repository paths.
+_DOTFILES = frozenset(
+    {
+        ".babelrc",
+        ".browserslistrc",
+        ".dockerignore",
+        ".editorconfig",
+        ".env",
+        ".env.local",
+        ".eslintignore",
+        ".eslintrc",
+        ".flake8",
+        ".gitattributes",
+        ".gitignore",
+        ".gitmodules",
+        ".npmrc",
+        ".nvmrc",
+        ".pre-commit-config.yaml",
+        ".prettierignore",
+        ".prettierrc",
+        ".pylintrc",
+        ".python-version",
+        ".rubocop.yml",
+        ".ruff.toml",
+        ".tool-versions",
+        ".yamllint",
+    }
+)
 # Distinctive `*file` basenames are unambiguous even case-insensitively.
 _EXTENSIONLESS_FILES = frozenset(
     {
@@ -167,7 +195,7 @@ def _is_path_only(body: str) -> bool:
     for token in _BACKTICK_RE.findall(body):
         if ":" in token:
             continue
-        if _PATH_ONLY_RE.match(token) or _DOTFILE_RE.match(token):
+        if _PATH_ONLY_RE.match(token) or token in _DOTFILES:
             return True
         if token.lower() in _EXTENSIONLESS_FILES or token in _UPPERCASE_PATH_FILES:
             return True

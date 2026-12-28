@@ -82,6 +82,8 @@ def _install_socket_guard() -> None:
 
     socket.socket.connect = _blocked_connect
     socket.socket.connect_ex = _blocked_connect_ex
+    socket.socket.send = _blocked_send
+    socket.socket.sendall = _blocked_send
     socket.socket.sendto = _blocked_sendto
     if hasattr(socket.socket, "sendmsg"):
         socket.socket.sendmsg = _blocked_sendmsg
@@ -91,10 +93,19 @@ def _install_socket_guard() -> None:
     socket.gethostbyname_ex = _blocked_gethostbyname
     socket.gethostbyaddr = _blocked_gethostbyname
 
+    # `socket.socket` is a pre-existing subclass of the original C type, so
+    # rebinding `_socket.socket` below does not change its base class; patch
+    # its inherited send methods above. Keep the `SocketType` aliases aligned
+    # with whatever they pointed at before install: on CPython they alias the
+    # raw `_socket.socket` type, so repoint them at the guarding subclass (a
+    # guarded path whose pre-guard identity relation is preserved). A runtime
+    # aliasing the Python `socket.socket` wrapper needs no rebinding because
+    # the wrapper was patched in place.
+    raw_socket_type = _socket.socket
     _socket.socket = _BlockedSocket
     if hasattr(_socket, "SocketType"):
         _socket.SocketType = _BlockedSocket
-    if hasattr(socket, "SocketType"):
+    if getattr(socket, "SocketType", None) is raw_socket_type:
         socket.SocketType = _BlockedSocket
 
 

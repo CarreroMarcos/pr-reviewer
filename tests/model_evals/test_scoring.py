@@ -81,13 +81,21 @@ def test_path_only_classification_preserves_unparsable_and_miss() -> None:
     bare = score_output("c", _output("- [HIGH] src/app/db.py:14 — bare anchor. Fix: x."), _MANIFEST)
     assert (bare.hits, bare.missed) == (0, 1)
     assert (bare.path_only, bare.unparsable) == (0, 1)
-    for token in ("`os.path.join`", "`dict.get`", "`os.path`"):
+    for token in (
+        "`os.path.join`",
+        "`dict.get`",
+        "`os.path`",
+        "`.get`",
+        "`.append`",
+        "`.items`",
+        "`.values`",
+    ):
         ident = score_output(
             "c",
             _output(f"- [LOW] Use {token} for path joins. Fix: x."),
             _MANIFEST,
         )
-        assert (ident.hits, ident.path_only, ident.unparsable) == (0, 0, 1)
+        assert (ident.hits, ident.path_only, ident.unparsable) == (0, 0, 1), token
     assert aggregate([path_only])["path_only"] == 1
 
 
@@ -101,6 +109,9 @@ def test_path_only_classification_recognizes_extensionless_paths_and_dotfiles() 
         "`.env`",
         "`.gitignore`",
         "`.env.local`",
+        "`.editorconfig`",
+        "`.dockerignore`",
+        "`.prettierrc`",
     ):
         metrics = score_output(
             "c",
@@ -108,7 +119,17 @@ def test_path_only_classification_recognizes_extensionless_paths_and_dotfiles() 
             _MANIFEST,
         )
         assert (metrics.hits, metrics.path_only, metrics.unparsable) == (0, 1, 1), token
-    for token in ("`os.path.join`", "`dict.get`", "`record`", "`license`", "`TypeError`"):
+    for token in (
+        "`os.path.join`",
+        "`dict.get`",
+        "`record`",
+        "`license`",
+        "`TypeError`",
+        "`.get`",
+        "`.append`",
+        "`.items`",
+        "`.upper`",
+    ):
         metrics = score_output(
             "c",
             _output(f"- [LOW] Use {token} when handling this input. Fix: x."),

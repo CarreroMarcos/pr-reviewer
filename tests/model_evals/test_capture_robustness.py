@@ -118,6 +118,47 @@ def test_socket_guard_blocks_until_acceptance_live():
     finally:
         raw_udp.close()
 
+    # Wrapper sockets created already connected (socketpair/fileno) inherit
+    # send/sendall from the original C base; those paths must be blocked too.
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        for probe in (
+            lambda: left.send(b"probe"),
+            lambda: left.sendall(b"probe"),
+            lambda: right.send(b"probe"),
+            lambda: right.sendall(b"probe"),
+        ):
+            with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+                probe()
+    finally:
+        left.close()
+        right.close()
+
+    # `_socket.SocketType` is the raw C type alias: it must be repointed at
+    # the guarding subclass and every construction path blocked. The public
+    # `socket.SocketType` must also only produce guarded sockets.
+    if hasattr(_socket, "SocketType"):
+        assert _socket.SocketType is _socket.socket
+        raw_type_sock = _socket.SocketType(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+                raw_type_sock.connect(("127.0.0.1", 9))
+            with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+                raw_type_sock.send(b"probe")
+            with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+                raw_type_sock.sendto(b"probe", ("127.0.0.1", 9))
+        finally:
+            raw_type_sock.close()
+    if hasattr(socket, "SocketType"):
+        wrapper_type_sock = socket.SocketType(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+                wrapper_type_sock.connect(("127.0.0.1", 9))
+            with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+                wrapper_type_sock.send(b"probe")
+        finally:
+            wrapper_type_sock.close()
+
     # Name-resolution calls are blocked too.
     with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
         socket.getaddrinfo("example.test", 443)
