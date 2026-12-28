@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from common import llm
-from common.assemble import render_diff_text
+from common.assemble import _backtick_prose_at_tokens, render_diff_text
 from common.config import MultiAgentConfig
 from common.diff import DiffResult
 from common.events import (
@@ -509,6 +509,24 @@ def _quote_matches_lines(quote: str, lines: list[str]) -> bool:
     return any(quote in line for line in lines)
 
 
+def _cites_diff_quote_in_lines(text: str, lines: list[str]) -> bool:
+    """Evidence-gate predicate over precomputed diff content lines (see
+    `_cites_diff_quote` for the matching contract)."""
+    span = _leading_code_span(text)
+    if span is None:
+        return False
+    quote = _WHITESPACE_RE.sub(" ", span).strip()
+    if not quote:
+        return False
+    if _quote_matches_lines(quote, lines):
+        return True
+    if quote.startswith("+"):
+        stripped = _WHITESPACE_RE.sub(" ", quote[1:]).strip()
+        if stripped and _quote_matches_lines(stripped, lines):
+            return True
+    return False
+
+
 def _cites_diff_quote(text: str, diff_text: str) -> bool:
     """True iff `text` OPENS (first non-whitespace content) with a
     balanced backticked code span whose whitespace-normalized content
@@ -519,20 +537,7 @@ def _cites_diff_quote(text: str, diff_text: str) -> bool:
     leading `+` diff marker stripped and retried. Diff metadata, hunk
     headers, removed (`-`) lines and trivial tokens never satisfy the
     gate."""
-    span = _leading_code_span(text)
-    if span is None:
-        return False
-    quote = _WHITESPACE_RE.sub(" ", span).strip()
-    if not quote:
-        return False
-    lines = _diff_content_lines(diff_text)
-    if _quote_matches_lines(quote, lines):
-        return True
-    if quote.startswith("+"):
-        stripped = _WHITESPACE_RE.sub(" ", quote[1:]).strip()
-        if stripped and _quote_matches_lines(stripped, lines):
-            return True
-    return False
+    return _cites_diff_quote_in_lines(text, _diff_content_lines(diff_text))
 
 
 _VERIFIED_FIELDS = frozenset(
@@ -743,12 +748,14 @@ def _route_verdict(
     attacker-controlled, so a cited quote is not a safety boundary for
     HIGH). MEDIUM/LOW kills stand ONLY with a non-blank kill_reason
     (whitespace cites nothing) — reasonless kills reroute to escalated,
-    never fail. Rerouted items are rebuilt from the trusted candidate
-    coordinates (killed items carry none) with the model's reason
-    preserved, or the fixed policy marker when there is none. No
-    candidate_id is dropped, reordered or duplicated: verified stays in
-    model order; escalated keeps its model order followed by rerouted
-    verified items then rerouted kills.
+    never fail. Rerouted verified items keep their model-supplied fields
+    (including model-reanchored coordinates) with `verification_note`
+    replaced by the fixed policy marker; rerouted kills are rebuilt from
+    the trusted candidate coordinates (killed items carry none) with the
+    model's reason preserved, or the fixed policy marker when there is
+    none. No candidate_id is dropped, reordered or duplicated: verified
+    stays in model order; escalated keeps its model order followed by
+    rerouted verified items then rerouted kills.
     Returns (verdict, reanchored_n) where reanchored_n counts
     verified/escalated items whose coordinates differ from the assigned
     candidate's.
@@ -758,8 +765,9 @@ def _route_verdict(
         "killed": [],
         "escalated": list(validated["escalated"]),
     }
+    content_lines = _diff_content_lines(diff_text)
     for item in validated["verified"]:
-        if _cites_diff_quote(item["verification_note"], diff_text):
+        if _cites_diff_quote_in_lines(item["verification_note"], content_lines):
             verdict["verified"].append(item)
         else:
             verdict["escalated"].append(_escalated_from_verified(item, _UNVERIFIED_REROUTE_NOTE))
@@ -1567,31 +1575,38 @@ _SANITIZE_HTML_TAG_RE = re.compile(
 _SANITIZE_HTML_COMMENT_RE = re.compile(r"<!--|-->")
 
 
-def _neutralize_findings_section(findings_section: str) -> str:
-    """Deterministically sanitize the code-rendered Findings section
-    before it is spliced into the published canonical comment.
+def _neutralize_section(section: str) -> str:
+    """Deterministically sanitize one composed comment section.
 
-    Finding fields ride from verifier/model output, so run the shared
-    span-preserving sanitizer (images/links/autolinks neutralized;
+    Section text (model Summary/Risk Notes and code-rendered Findings
+    fields) can carry untrusted model/verifier payloads, so run the
+    shared span-preserving sanitizer (images/links/autolinks neutralized;
     emails, canary, >=16-hex runs redacted) and then neutralize the
     code-enforced forbidden shapes with typed placeholders: HTML tags,
     HTML comments, event-handler attributes, and control directives
     matching `validate_comment`'s patterns."""
-    text = sanitize(findings_section)
+    text = sanitize(section)
     text = _SANITIZE_HTML_COMMENT_RE.sub("[redacted:html-comment]", text)
     text = _SANITIZE_HTML_TAG_RE.sub("[redacted:html-tag]", text)
     text = _EVENT_HANDLER_RE.sub("[redacted:event-handler]", text)
     for pattern in _CONTROL_DIRECTIVE_RES:
         text = pattern.sub("[redacted:control-directive]", text)
-    return text
+    # Bare prose @tokens would trip validate_comment's mention gate: wrap
+    # them in inline code spans (same rule as build_comment).
+    return _backtick_prose_at_tokens(text)
 
 
 def _compose_canonical_comment(summary: str, findings_section: str, risk_notes: str) -> str:
-    """Code-owned canonical comment: model Summary, sanitized
-    code-rendered Findings, model Risk Notes — exactly the three sections
-    in the order `validate_comment` requires."""
-    safe_findings = _neutralize_findings_section(findings_section)
-    return f"## Summary\n\n{summary}\n\n{safe_findings.rstrip()}\n\n## Risk Notes\n\n{risk_notes}\n"
+    """Code-owned canonical comment: sanitized model Summary, Findings,
+    and Risk Notes — exactly the three sections in the order
+    `validate_comment` requires."""
+    safe_summary = _neutralize_section(summary)
+    safe_findings = _neutralize_section(findings_section)
+    safe_risk_notes = _neutralize_section(risk_notes)
+    return (
+        f"## Summary\n\n{safe_summary}\n\n{safe_findings.rstrip()}\n\n"
+        f"## Risk Notes\n\n{safe_risk_notes}\n"
+    )
 
 
 def _prepare_findings(

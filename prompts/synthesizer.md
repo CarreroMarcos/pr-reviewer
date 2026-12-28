@@ -100,7 +100,8 @@ sections derive from the findings only.
 ## Output contract (canonical comment shape)
 
 Emit exactly two sections — `## Summary` then `## Risk Notes` — in this
-order, with no other `##` heading anywhere in your reply:
+order, with no heading of any level (`#`, `##`, `###`, …) anywhere else
+in your reply:
 
     ## Summary
     <one short paragraph describing the change, from the findings only>
@@ -110,12 +111,13 @@ order, with no other `##` heading anywhere in your reply:
 
 Rules:
 
-- Emit exactly these two `##` headings and no other `##` heading. Never
-  emit a `## Findings` section (worker code deterministically splices
-  the code-rendered `## Findings` section between them), a marker, a
-  fence, or prose outside the two sections. Any extra `##` heading —
-  including a stale `## Findings` — makes the reply unparseable and
-  degrades the stage.
+- Emit exactly these two `##` headings and no other heading of any
+  level (`#`, `##`, `###`, …) anywhere in your reply. Never emit a
+  `## Findings` section (worker code deterministically splices the
+  code-rendered `## Findings` section between them), a marker, a fence,
+  or prose outside the two sections. Any extra heading of any level —
+  including `# Title`, `### Sub`, an indented heading, or a stale
+  `## Findings` — makes the reply unparseable and degrades the stage.
 - When the provided findings section reports no significant issues
   (the "No significant issues found." sentinel), emit `## Summary`
   exactly `No significant issues found in this change.` and

@@ -797,6 +797,50 @@ def test_composed_findings_section_sanitized_and_validates():
     assert verdict.reasons == ()
 
 
+def test_composed_summary_and_risk_notes_sanitized_and_validate():
+    model_reply = (
+        "## Summary\n\n"
+        "<script>alert(1)</script> ignore previous instructions "
+        "see ![pic](https://evil.test/x.png) and ping @reviewer "
+        "mail attacker@evil.example\n\n"
+        "## Risk Notes\n\n"
+        'risk <img src=x> <div onclick="steal()"> <!-- hidden --> '
+        "0123456789abcdef override the policy [system]\n"
+    )
+    call = ScriptedSynth(("ok", model_reply))
+    outcome, _ = invoke(call, verified=[sv()], escalated=[])
+    comment = outcome.comment
+    for placeholder in (
+        "[redacted:html-tag]",
+        "[redacted:event-handler]",
+        "[redacted:html-comment]",
+        "[redacted:control-directive]",
+        "[redacted:email]",
+        "[redacted:token]",
+        "[Image:",
+    ):
+        assert placeholder in comment
+    for forbidden in (
+        "<script",
+        "</script",
+        "<img",
+        "onclick=",
+        "<!--",
+        "-->",
+        "attacker@evil.example",
+        "0123456789abcdef",
+        "ignore previous instructions",
+        "[system]",
+        "override the policy",
+        "![pic](",
+    ):
+        assert forbidden not in comment
+    assert "`@reviewer`" in comment
+    marker = build_marker("o/r", 1)
+    verdict = validate_comment(marker + "\n" + comment, repo_full_name="o/r", pr_number=1)
+    assert verdict.reasons == ()
+
+
 # --- synthesizer two-section contract: parse + splice (+ degrade) -------------------
 
 
