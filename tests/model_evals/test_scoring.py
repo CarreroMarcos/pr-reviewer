@@ -1,6 +1,6 @@
 """Q2 scorer unit tests (offline — tiny fake outputs, never the LLM)."""
 
-from scoring import aggregate, parse_findings, score_output
+from scoring import aggregate, parse_findings, parse_findings_detailed, score_output
 
 _MANIFEST = {
     "expected_findings": [{"path": "src/app/db.py", "line": 14, "severity": "HIGH"}],
@@ -110,3 +110,138 @@ def test_omission_note_skipped_not_unparsable() -> None:
     )
     findings_ordinary, unparsable_ordinary = parse_findings(ordinary)
     assert (len(findings_ordinary), unparsable_ordinary) == (1, 1)
+
+
+def test_loose_locator_detected_but_strict_hit_unchanged() -> None:
+    """Pinned naive_aware_datetime shape: plain `path:line` bullet is
+    strict-missed but loosely detected."""
+    output = _output(
+        "- [MEDIUM] src/app/expiry.py:6 — naive/aware comparison raises TypeError. Fix: x."
+    )
+    manifest = {
+        "expected_findings": [{"path": "src/app/expiry.py", "line": 6, "severity": "MEDIUM"}],
+        "changed_paths": ["src/app/expiry.py"],
+    }
+    detailed = parse_findings_detailed(output)
+    assert (len(detailed.findings), detailed.unparsable) == (0, 1)
+    assert [(f.path, f.line) for f in detailed.loose_findings] == [("src/app/expiry.py", 6)]
+    metrics = score_output("naive_aware_datetime", output, manifest)
+    assert (metrics.hits, metrics.detected_hits) == (0, 1)
+    assert (metrics.recall, metrics.recall_detected) == (0.0, 1.0)
+    assert aggregate([metrics])["detected_hits"] == 1
+    assert aggregate([metrics])["recall_detected"] == 1.0
+
+
+def test_loose_locator_outside_window_not_detected() -> None:
+    output = _output("- [MEDIUM] src/app/db.py:40 — far from the anchor. Fix: x.")
+    metrics = score_output("c", output, _MANIFEST)
+    assert (metrics.hits, metrics.detected_hits) == (0, 0)
+    assert (metrics.recall, metrics.recall_detected) == (0.0, 0.0)
+
+
+def test_loose_locator_ignores_prose_and_non_path_tokens() -> None:
+    output = _output(
+        "src/app/db.py:14 — prose mention without a bullet must be ignored",
+        "- [LOW] Use os.path.join and see dict.get:1 — no path-like locator. Fix: x.",
+    )
+    detailed = parse_findings_detailed(output)
+    assert detailed.loose_findings == []
+    metrics = score_output("c", output, _MANIFEST)
+    assert (metrics.hits, metrics.detected_hits) == (0, 0)
+
+
+def test_loose_locator_does_not_alter_strict_hit() -> None:
+    output = _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.")
+    metrics = score_output("c", output, _MANIFEST)
+    assert (metrics.hits, metrics.detected_hits) == (1, 1)
+    assert (metrics.recall, metrics.recall_detected) == (1.0, 1.0)
+    assert metrics.unparsable == 0
+
+
+def test_acceptable_findings_excluded_from_noise_not_raw_counts() -> None:
+    manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [
+            {"path": "src/app/db.py", "line": 40, "note": "accepted follow-up"}
+        ],
+    }
+    output = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "- [LOW] `src/app/db.py:40` — Accepted follow-up. Fix: x.",
+    )
+    metrics = score_output("c", output, manifest)
+    assert (metrics.hits, metrics.unlabeled) == (1, 1)
+    assert (metrics.accepted_additional, metrics.noise) == (1, 0)
+    assert metrics.precision == 0.5  # raw precision still penalizes every finding
+    assert metrics.precision_adj == 1.0
+    agg = aggregate([metrics])
+    assert (agg["accepted_additional"], agg["noise"]) == (1, 0)
+    assert agg["precision_adj"] == 1.0
+
+
+def test_acceptable_findings_same_path_other_line_is_noise() -> None:
+    manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [{"path": "src/app/db.py", "line": 40, "note": "accepted"}],
+    }
+    output = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "- [LOW] `src/app/db.py:41` — Same path, different line. Fix: x.",
+    )
+    metrics = score_output("c", output, manifest)
+    assert (metrics.accepted_additional, metrics.noise) == (0, 1)
+    assert (metrics.unlabeled, metrics.fabricated) == (1, 0)
+    assert metrics.precision == 0.5
+    assert metrics.precision_adj == 0.5
+
+
+def test_fabricated_still_counts_noise_and_precision_adj_math() -> None:
+    output = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "- [HIGH] `src/other/evil.py:1` — Fabricated. Fix: x.",
+    )
+    metrics = score_output("c", output, _MANIFEST)
+    assert (metrics.hits, metrics.fabricated, metrics.unlabeled) == (1, 1, 0)
+    assert metrics.noise == 1
+    assert metrics.precision == 0.5
+    assert metrics.precision_adj == 0.5
+
+
+def test_precision_adj_denominator_zero_matches_precision_convention() -> None:
+    empty_manifest = {"expected_findings": [], "changed_paths": []}
+    no_findings = score_output("c", _output("No significant issues found."), empty_manifest)
+    assert (no_findings.precision, no_findings.precision_adj) == (1.0, 1.0)
+    missed = score_output("c", _output("No significant issues found."), _MANIFEST)
+    assert (missed.precision, missed.precision_adj) == (0.0, 0.0)
+    # All unmatched findings accepted: zero hits and zero noise.
+    accepted_manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [{"path": "src/app/db.py", "line": 40, "note": "ok"}],
+    }
+    accepted_only = score_output(
+        "c", _output("- [LOW] `src/app/db.py:40` — Accepted. Fix: x."), accepted_manifest
+    )
+    assert (accepted_only.hits, accepted_only.noise) == (0, 0)
+    assert accepted_only.precision_adj == 0.0  # expected finding exists
+
+
+def test_severity_confusion_and_agreement_counts() -> None:
+    wrong_manifest = {
+        "expected_findings": [{"path": "src/app/db.py", "line": 14, "severity": "MEDIUM"}],
+        "changed_paths": ["src/app/db.py"],
+    }
+    flipped = score_output(
+        "c", _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x."), wrong_manifest
+    )
+    assert flipped.severity_confusion == {"MEDIUM": {"HIGH": 1}}
+    assert (flipped.severity_agreed, flipped.severity_total, flipped.severity_rate) == (0, 1, 0.0)
+    assert flipped.severity_agreement == "0/1"
+
+    agreed = score_output("c", _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x."), _MANIFEST)
+    assert agreed.severity_confusion == {"HIGH": {"HIGH": 1}}
+    assert (agreed.severity_agreed, agreed.severity_total, agreed.severity_rate) == (1, 1, 1.0)
+
+    agg = aggregate([flipped, agreed])
+    assert agg["severity_confusion"] == {"MEDIUM": {"HIGH": 1}, "HIGH": {"HIGH": 1}}
+    assert (agg["severity_agreed"], agg["severity_total"], agg["severity_rate"]) == (1, 2, 0.5)
+    assert flipped.to_dict()["severity_confusion"] == {"MEDIUM": {"HIGH": 1}}
