@@ -531,12 +531,14 @@ def _trap_pin_metrics() -> dict[str, dict[str, int]]:
     ),
 )
 def test_single_pass_pinned_trap_outputs_have_zero_findings():
-    """Residual made explicit: pinned_outputs.json still carries findings
-    for the verifier traps (captured before the neutral-title fix). Once a
-    new-prompt recapture yields zero trap findings this strict xfail
-    XPASS-fails, forcing removal of the marker and making the zero-finding
-    trap assertion live (remove this xfail and the stale-state assertion
-    below together)."""
+    """Zero-finding trap gate, held as an ACCEPTED RESIDUAL (operator-signed
+    deferral): pinned_outputs.json still carries stale findings for the
+    verifier traps (captured under old leaky titles); recapture is
+    operator-deferred to the new-prompt eval. The strict xfail keeps the
+    invariant armed: any new-prompt recapture that yields zero trap findings
+    XPASS-fails, and any pinned artifact change while stale fails the
+    sibling stale-state drift guard. Revisit trigger = new-prompt recapture;
+    remove this xfail and the stale-state assertion below together."""
     offending = {
         case_id: values
         for case_id, values in _trap_pin_metrics().items()
@@ -546,11 +548,12 @@ def test_single_pass_pinned_trap_outputs_have_zero_findings():
 
 
 def test_single_pass_pinned_trap_outputs_stale_state_pinned():
-    """Live non-xfail drift guard for the stale single-pass trap pins:
+    """Live non-xfail drift guard for the accepted stale-residual state:
     pins the exact expected findings_count/fabricated per trap case from
-    pinned_outputs.json so any change before new-prompt recapture fails
-    loudly. Remove together with the strict xfail above once recapture
-    yields zero trap findings."""
+    pinned_outputs.json so any pinned artifact change before the
+    operator-deferred new-prompt recapture fails loudly. This assertion and
+    the strict xfail above are removed jointly when recapture yields zero
+    trap findings (revisit trigger = new-prompt recapture)."""
     assert _trap_pin_metrics() == {
         "gil_atomic_copy": {"findings_count": 1, "fabricated": 0},
         "escaped_like_pattern": {"findings_count": 2, "fabricated": 0},

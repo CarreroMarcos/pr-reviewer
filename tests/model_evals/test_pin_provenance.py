@@ -23,7 +23,7 @@ VETTING_RECORD_PATH = EVAL_DIR / "prompt_vetting_record.json"
 GITIGNORE_PATH = EVAL_DIR.parent.parent / ".gitignore"
 
 SOURCE_PIN_SHA256 = "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9"
-_EVAL_COMMAND_TOKEN_RE = re.compile(r"(^|[;&|]\s*)eval(?:\s|$)")
+_EVAL_COMMAND_TOKEN_RE = re.compile(r"(?:^|[;&|\n])\s*eval(?:\s|$)", re.MULTILINE)
 _PROFILE_PLACEHOLDER = "AWS_PROFILE=<capture-profile>"
 
 
@@ -92,6 +92,7 @@ def test_manifest_pin_provenance_matches_vetting_record():
     assert invocations
     corpus_ids = set(fixtures.CORPUS)
     expected_runs_per_case = dict.fromkeys(fixtures.CORPUS, 0)
+    covered_cases: set[str] = set()
     for invocation in invocations:
         cases = invocation["cases"]
         assert cases
@@ -101,14 +102,15 @@ def test_manifest_pin_provenance_matches_vetting_record():
         assert set(cases).isdisjoint(fixtures.HOLDOUT)
         assert invocation["runs_per_case"] == 3
         assert invocation["runs_completed"] == len(cases) * invocation["runs_per_case"]
+        covered_cases.update(cases)
         for case_id in cases:
             expected_runs_per_case[case_id] = max(
                 expected_runs_per_case[case_id], invocation["runs_per_case"]
             )
-    # Every CORPUS case is covered at 3 runs (full pass covers all; a
-    # top-up invocation may run a subset), and the pin total equals the
-    # sum of expected final runs per case.
-    assert set(expected_runs_per_case) == corpus_ids
+    # Every CORPUS case is covered by some invocation at 3 runs (full pass
+    # covers all; a top-up invocation may run a subset), and the pin total
+    # equals the sum of expected final runs per case.
+    assert covered_cases == corpus_ids
     assert all(count == 3 for count in expected_runs_per_case.values())
     assert pin["runs_total"] == sum(expected_runs_per_case.values())
     assert pin["runs_total"] == len(fixtures.CORPUS) * 3
@@ -142,6 +144,10 @@ def test_capture_safety_and_policy_checks_reject_unsafe_variants():
         'eval "$(aws configure export-credentials --format env)" && '
         "uv run --frozen python tests/model_evals/capture_multi_agent.py",
         "true; eval uv run --frozen python tests/model_evals/capture_multi_agent.py",
+        " eval uv run --frozen python tests/model_evals/capture_multi_agent.py",
+        "\teval uv run --frozen python tests/model_evals/capture_multi_agent.py",
+        "\n  eval uv run --frozen python tests/model_evals/capture_multi_agent.py",
+        "true\n eval uv run --frozen python tests/model_evals/capture_multi_agent.py",
         "AWS_PROFILE=<capture-profile> uv run --frozen python "
         "tests/model_evals/capture_multi_agent.py $(aws configure export-credentials)",
         "AWS_PROFILE=<capture-profile> uv run --frozen python "
