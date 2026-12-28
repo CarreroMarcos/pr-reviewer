@@ -19,8 +19,9 @@ Usage (after `aws login` + exported creds)::
 Run large corpora in per-batch `--cases` invocations; checkpoint/resume
 is per-case (each case's runs checkpoint independently). `--resume`
 refuses when prior pin provenance (`prompt_shas`, `model`,
-`fanout_concurrency`) differs or is missing; a mixed `--effort` resume is
-allowed because every `meta.invocations` entry records full provenance.
+`fanout_concurrency`, `runs_per_case` shrink/missing) differs or is
+missing; a mixed `--effort` resume is allowed because every
+`meta.invocations` entry records full provenance.
 
 Design notes (all load-bearing, all pinned by the smoke tests):
 
@@ -239,12 +240,16 @@ def _normalize_prompt_shas(shas) -> dict[str, str] | None:
 def _assert_resume_compatible(prior, current: dict) -> None:
     """Refuse `--resume` unless prior pin provenance matches the current run.
 
-    Checks `prompt_shas` (accepting legacy short keys), `model`, and
-    `fanout_concurrency`; missing keys are refused via `.get()` (None !=
-    current, never KeyError). `effort` is deliberately NOT checked: each
-    `meta.invocations` entry carries its own full provenance (including
-    effort), so a mixed-effort resume stays attributable (project contract
-    test `test_meta_invocations_append_per_invocation`).
+    Checks `prompt_shas` (accepting legacy short keys), `model`,
+    `fanout_concurrency`, and `runs_per_case`; missing keys are refused via
+    `.get()` (None != current, never KeyError). `runs_per_case` shrink is
+    refused (a prior 3-run pin would keep 3 rows while meta claims fewer),
+    while non-shrinking top-up (prior 1 → requested 2) stays allowed to
+    preserve the contract test `test_resume_partial_preserves_pinned_runs`.
+    `effort` is deliberately NOT checked: each `meta.invocations` entry
+    carries its own full provenance (including effort), so a mixed-effort
+    resume stays attributable (project contract test
+    `test_meta_invocations_append_per_invocation`).
     """
     prior_meta = prior.get("meta") if isinstance(prior, Mapping) else None
     if not isinstance(prior_meta, Mapping):
@@ -275,6 +280,20 @@ def _assert_resume_compatible(prior, current: dict) -> None:
         raise SystemExit(
             "refusing --resume: fanout_concurrency changed since prior pin "
             f"(prior={prior_fanout!r}, current={current_fanout!r}) — start a new pin instead"
+        )
+    prior_runs = prior_meta.get("runs_per_case")
+    current_runs = current.get("runs_per_case")
+    if (
+        not isinstance(prior_runs, int)
+        or isinstance(prior_runs, bool)
+        or not isinstance(current_runs, int)
+        or isinstance(current_runs, bool)
+        or prior_runs > current_runs
+    ):
+        raise SystemExit(
+            "refusing --resume: prior pin runs_per_case is missing/non-numeric or greater "
+            f"than requested --runs (prior={prior_runs!r}, current={current_runs!r}) — "
+            "start a new pin instead"
         )
 
 
@@ -716,6 +735,7 @@ def main(
                 "prompt_shas": current_prompt_shas,
                 "model": model_label,
                 "fanout_concurrency": cfg.fanout_concurrency,
+                "runs_per_case": args.runs,
             },
         )
         if checkpoint_path.exists():

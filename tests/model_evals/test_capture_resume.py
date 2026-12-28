@@ -1,8 +1,10 @@
 """Multi-agent capture resume-provenance and prompt-vocabulary tests.
 
-F4 (as amended by the orchestrator ruling): `--resume` refuses when prior
-pin provenance disagrees on `prompt_shas` (legacy short keys normalized),
-`model`, or `fanout_concurrency`, or when any of those is missing/non-
+F4 (as amended by the orchestrator ruling + hunt F2): `--resume` refuses
+when prior pin provenance disagrees on `prompt_shas` (legacy short keys
+normalized), `model`, `fanout_concurrency`, or `runs_per_case` (shrink or
+missing/non-numeric; non-shrinking top-up is allowed to preserve the
+authoritative partial-resume contract test), or when prior/meta is not a
 mapping. `effort` is NOT refused: `meta.invocations[]` carries full
 per-invocation provenance, so mixed-effort resume stays attributable.
 
@@ -33,6 +35,7 @@ _CURRENT = {
     "prompt_shas": _CURRENT_SHAS,
     "model": "glm-x",
     "fanout_concurrency": 3,
+    "runs_per_case": 3,
 }
 _LEGACY_SHAS = {
     "correctness": "sha-correctness",
@@ -44,6 +47,23 @@ _LEGACY_SHAS = {
 _DRIFTED_SHAS = {**_CURRENT_SHAS, "specialist_security": "sha-DRIFT"}
 _DRIFTED_LEGACY_SHAS = {**_LEGACY_SHAS, "security": "sha-DRIFT"}
 _MISSING_KEY_SHAS = {key: value for key, value in _CURRENT_SHAS.items() if key != "verifier"}
+_MISSING = object()
+
+
+def _meta(**overrides):
+    base = {
+        "prompt_shas": dict(_CURRENT_SHAS),
+        "model": "glm-x",
+        "fanout_concurrency": 3,
+        "runs_per_case": 3,
+        "effort": "low",
+    }
+    for key, value in overrides.items():
+        if value is _MISSING:
+            base.pop(key, None)
+        else:
+            base[key] = value
+    return base
 
 
 def _pin(meta):
@@ -54,72 +74,71 @@ def _pin(meta):
     ("prior", "reason"),
     [
         pytest.param(
-            _pin(
-                {
-                    "prompt_shas": dict(_CURRENT_SHAS),
-                    "model": "glm-x",
-                    "fanout_concurrency": 3,
-                    "effort": "default",  # differing effort is ALLOWED
-                }
-            ),
+            _pin(_meta(effort="default")),  # differing effort is ALLOWED
             None,
             id="canonical-match-different-effort-allowed",
         ),
         pytest.param(
-            _pin(
-                {
-                    "prompt_shas": dict(_LEGACY_SHAS),
-                    "model": "glm-x",
-                    "fanout_concurrency": 3,
-                }
-            ),
+            _pin(_meta(prompt_shas=dict(_LEGACY_SHAS))),
             None,
             id="legacy-short-keys-normalized-match",
         ),
         pytest.param(
-            _pin({"prompt_shas": _DRIFTED_SHAS, "model": "glm-x", "fanout_concurrency": 3}),
+            _pin(_meta(runs_per_case=2)),  # prior 2 -> requested 3 top-up allowed
+            None,
+            id="runs-per-case-non-shrinking-growth-allowed",
+        ),
+        pytest.param(
+            _pin(_meta(prompt_shas=_DRIFTED_SHAS)),
             "prompt_shas",
             id="canonical-prompt-sha-mismatch",
         ),
         pytest.param(
-            _pin({"prompt_shas": _DRIFTED_LEGACY_SHAS, "model": "glm-x", "fanout_concurrency": 3}),
+            _pin(_meta(prompt_shas=_DRIFTED_LEGACY_SHAS)),
             "prompt_shas",
             id="legacy-prompt-sha-mismatch",
         ),
         pytest.param(
-            _pin({"prompt_shas": _MISSING_KEY_SHAS, "model": "glm-x", "fanout_concurrency": 3}),
+            _pin(_meta(prompt_shas=_MISSING_KEY_SHAS)),
             "prompt_shas",
             id="prompt-shas-missing-key",
         ),
         pytest.param(
-            _pin({"model": "glm-x", "fanout_concurrency": 3}),
+            _pin(_meta(prompt_shas=_MISSING)),
             "prompt_shas",
             id="prompt-shas-missing",
         ),
         pytest.param(
-            _pin({"prompt_shas": "not-a-mapping", "model": "glm-x", "fanout_concurrency": 3}),
+            _pin(_meta(prompt_shas="not-a-mapping")),
             "prompt_shas",
             id="prompt-shas-not-mapping",
         ),
+        pytest.param(_pin(_meta(model="glm-y")), "model", id="model-mismatch"),
+        pytest.param(_pin(_meta(model=_MISSING)), "model", id="model-missing"),
         pytest.param(
-            _pin({"prompt_shas": dict(_CURRENT_SHAS), "model": "glm-y", "fanout_concurrency": 3}),
-            "model",
-            id="model-mismatch",
-        ),
-        pytest.param(
-            _pin({"prompt_shas": dict(_CURRENT_SHAS), "fanout_concurrency": 3}),
-            "model",
-            id="model-missing",
-        ),
-        pytest.param(
-            _pin({"prompt_shas": dict(_CURRENT_SHAS), "model": "glm-x", "fanout_concurrency": 5}),
+            _pin(_meta(fanout_concurrency=5)),
             "fanout_concurrency",
             id="fanout-mismatch",
         ),
         pytest.param(
-            _pin({"prompt_shas": dict(_CURRENT_SHAS), "model": "glm-x"}),
+            _pin(_meta(fanout_concurrency=_MISSING)),
             "fanout_concurrency",
             id="fanout-missing",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=4)),  # prior 4 -> requested 3 shrink refused
+            "runs_per_case",
+            id="runs-per-case-shrink-mismatch",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=_MISSING)),
+            "runs_per_case",
+            id="runs-per-case-missing",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case="3")),
+            "runs_per_case",
+            id="runs-per-case-non-numeric",
         ),
         pytest.param(_pin(None), "meta", id="meta-not-mapping"),
         pytest.param([], "meta", id="prior-pin-not-mapping"),

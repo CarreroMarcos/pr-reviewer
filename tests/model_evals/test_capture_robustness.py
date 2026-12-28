@@ -65,9 +65,14 @@ def test_read_ssm_is_one_shared_helper(monkeypatch, capsys):
 
 
 def test_socket_guard_blocks_until_acceptance_live():
-    """conftest blocks socket connects unconditionally in the offline
-    suite; ACCEPTANCE_LIVE=1 at launch is the only escape hatch. No real
-    connection is made."""
+    """conftest blocks socket connects, datagram sends, and hostname
+    resolution unconditionally in the offline suite; ACCEPTANCE_LIVE=1 at
+    launch is the only escape hatch. No real connection is made."""
+    # Mode-aware: when launched with ACCEPTANCE_LIVE=1 the guard is
+    # intentionally not installed (launch decision, not mutable env).
+    if getattr(socket.socket.connect, "__name__", "") != "_blocked_connect":
+        pytest.skip("ACCEPTANCE_LIVE=1: offline socket guard intentionally disabled")
+
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
             sock.connect(("127.0.0.1", 9))
@@ -76,6 +81,24 @@ def test_socket_guard_blocks_until_acceptance_live():
     with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
         socket.create_connection(("127.0.0.1", 9))
 
+    # Datagram (UDP) paths cannot bypass the connection guard.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            udp.sendto(b"probe", ("127.0.0.1", 9))
+        if hasattr(udp, "sendmsg"):
+            with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+                udp.sendmsg([b"probe"], [], 0, ("127.0.0.1", 9))
+
+    # Name-resolution calls are blocked too.
+    with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+        socket.getaddrinfo("example.test", 443)
+    with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+        socket.gethostbyname("example.test")
+    with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+        socket.gethostbyname_ex("example.test")
+    with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+        socket.gethostbyaddr("127.0.0.1")
+
     # Escape hatch: loading the same conftest with ACCEPTANCE_LIVE=1 does
     # not install the guard (checked in a subprocess; no connection made).
     conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
@@ -83,10 +106,16 @@ def test_socket_guard_blocks_until_acceptance_live():
         "import runpy, socket\n"
         f"conftest = {str(conftest_path)!r}\n"
         "connect = socket.socket.connect\n"
+        "sendto = socket.socket.sendto\n"
         "create = socket.create_connection\n"
+        "getaddrinfo = socket.getaddrinfo\n"
+        "gethostbyname = socket.gethostbyname\n"
         "runpy.run_path(conftest)\n"
         "assert socket.socket.connect is connect\n"
+        "assert socket.socket.sendto is sendto\n"
         "assert socket.create_connection is create\n"
+        "assert socket.getaddrinfo is getaddrinfo\n"
+        "assert socket.gethostbyname is gethostbyname\n"
     )
     env = {**os.environ, "ACCEPTANCE_LIVE": "1"}
     result = subprocess.run(  # noqa: S603 — fixed interpreter + literal code, no shell
