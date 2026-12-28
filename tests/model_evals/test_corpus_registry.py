@@ -84,10 +84,34 @@ def test_resolve_finds_corpus_trap_and_holdout_cases():
 
 
 def test_resolve_refuses_unknown_case_id():
-    with pytest.raises(KeyError, match="unknown case id"):
+    known = sorted({*fixtures.CORPUS, *fixtures.HOLDOUT})
+    holdout_id = next(iter(fixtures.HOLDOUT))
+    assert {"representative", holdout_id} <= set(known)
+    with pytest.raises(KeyError, match="unknown case id") as excinfo:
         fixtures.resolve("no_such_case")
+    message = str(excinfo.value)
+    assert "unknown case id 'no_such_case'" in message
+    assert f"known ids: {', '.join(known)}" in message
+    assert "representative" in message and holdout_id in message
+    # UnknownCaseError also remains catchable as ValueError.
     with pytest.raises(ValueError, match="unknown case id"):
         fixtures.resolve("no_such_case")
+
+
+def test_resolve_refuses_ambiguous_case_id_across_registries(monkeypatch):
+    duplicate_id = "representative"
+    holdout_id = next(iter(fixtures.HOLDOUT))
+    fake_holdout = {**fixtures.HOLDOUT, duplicate_id: fixtures.HOLDOUT[holdout_id]}
+    registries = dict(fixtures.REGISTRIES)
+    registries["holdout"] = fake_holdout
+    monkeypatch.setattr(fixtures, "REGISTRIES", registries)
+    with pytest.raises(ValueError, match="ambiguous case id") as excinfo:
+        fixtures.resolve(duplicate_id)
+    assert str(excinfo.value) == (
+        f"ambiguous case id {duplicate_id!r} registered in: corpus, holdout"
+    )
+    # Non-duplicated ids still resolve while the temporary duplicate exists.
+    assert fixtures.resolve(holdout_id) is fixtures.HOLDOUT[holdout_id]
 
 
 def test_corpus_fingerprint_deterministic_and_order_independent():
