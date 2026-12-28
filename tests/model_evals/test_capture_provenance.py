@@ -335,3 +335,140 @@ def test_capture_holdout_recall_floor_is_enforced(tmp_path, monkeypatch):
     assert baseline is None
     assert any("quality floors failed" in problem for problem in problems)
     assert any("recall" in problem for problem in problems)
+
+
+def test_variant_default_all_scores_seeded_vocabulary_only(tmp_path, monkeypatch):
+    """PR review MEDIUM: default `--tag --cases all` variant scoring stays
+    on the historical seeded aggregate (13 frozen ids), not every corpus
+    case/trap."""
+    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    rc = capture.main(["--tag", "allarm"])
+    assert rc == 0
+    results = json.loads((tmp_path / "results" / "allarm.json").read_text(encoding="utf-8"))
+    assert set(results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
+    assert results["aggregate"]["cases"] == len(fixtures.SEED_SCORING_IDS)
+    assert results["aggregate"]["expected"] == sum(
+        len(fixtures.CORPUS[cid]()[1]["expected_findings"]) for cid in fixtures.SEED_SCORING_IDS
+    )
+    assert results["aggregate"]["scored"] == len(fixtures.SEED_SCORING_IDS)
+
+
+def test_variant_and_baseline_holdout_capture_aggregates_match(tmp_path, monkeypatch):
+    """Shared `_scorable_case_ids` selection: holdout variant and baseline
+    captures produce identical scored aggregates."""
+    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
+    _patch_ssm(
+        monkeypatch,
+        lambda **kw: _result(_output_for_payload(kw["diff_text"])),
+    )
+    assert capture.main(["--tag", "holdoutarm", "--cases", "holdout"]) == 0
+    out = tmp_path / "pinned.json"
+    results = tmp_path / "baseline.json"
+    assert (
+        capture.main(["--cases", "holdout", "--output", str(out), "--results", str(results)]) == 0
+    )
+    variant_results = json.loads(
+        (tmp_path / "results" / "holdoutarm.json").read_text(encoding="utf-8")
+    )
+    baseline = json.loads(results.read_text(encoding="utf-8"))
+    variant_aggregate = {
+        key: value
+        for key, value in variant_results["aggregate"].items()
+        if key not in ("scored", "errors")
+    }
+    assert variant_aggregate == baseline["aggregate"]
+    assert variant_results["aggregate"]["scored"] == len(fixtures.HOLDOUT)
+    assert variant_results["aggregate"]["errors"] == 0
+    for case_id in fixtures.HOLDOUT:
+        variant_metrics = {
+            key: value
+            for key, value in variant_results["per_case"][case_id].items()
+            if key != "latency_ms"
+        }
+        assert variant_metrics == baseline["per_case"][case_id]
+
+
+def test_corpus_fingerprint_stub_only_fallback_and_mixed_refusal(monkeypatch):
+    """Stub-corpus fallback works only for stub-only id sets; a mixed
+    registered + stub-only set is refused with a clear error."""
+    manifest = {"expected_findings": [], "changed_paths": ["a.py"]}
+    meta = {"title": "t", "body": "b", "prior_comment": ""}
+    diff = "diff --git a/a.py b/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+b\n"
+
+    def stub_case():
+        return diff, manifest, meta
+
+    original_representative = fixtures.CORPUS["representative"]
+    monkeypatch.setattr(fixtures, "CORPUS", {"stub-case": stub_case})
+    payload = render_review_payload(
+        title=meta["title"],
+        body=meta["body"],
+        diff_text=diff,
+        prior_comment=meta["prior_comment"],
+    )
+    expected = hashlib.sha256(
+        f"stub-case:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}\n".encode()
+    ).hexdigest()
+    assert capture._corpus_fingerprint(["stub-case"]) == expected
+
+    monkeypatch.setattr(
+        fixtures,
+        "CORPUS",
+        {"stub-case": stub_case, "representative": original_representative},
+    )
+    with pytest.raises(ValueError, match="mix"):
+        capture._corpus_fingerprint(["representative", "stub-case"])
+    with pytest.raises(fixtures.UnknownCaseError):
+        capture._corpus_fingerprint(["not-in-either"])
+
+
+def test_default_cases_and_explicit_all_select_same_corpus(tmp_path, monkeypatch):
+    """Omitted `--cases` and explicit `--cases all` select the same live
+    corpus and record the normalized `all` selector."""
+    manifest = {"expected_findings": [], "changed_paths": ["a.py"]}
+    meta = {"title": "t", "body": "b", "prior_comment": ""}
+
+    def _case_builder():
+        return (
+            "diff --git a/a.py b/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-a\n+b\n",
+            manifest,
+            meta,
+        )
+
+    corpus = {"case-a": _case_builder, "case-b": _case_builder}
+    monkeypatch.setattr(fixtures, "CORPUS", corpus)
+    monkeypatch.setattr(fixtures, "REGISTRIES", {"corpus": corpus, "holdout": fixtures.HOLDOUT})
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    out_default = tmp_path / "default.json"
+    out_all = tmp_path / "all.json"
+    assert (
+        capture.main(
+            [
+                "--output",
+                str(out_default),
+                "--results",
+                str(tmp_path / "default-results.json"),
+            ]
+        )
+        == 0
+    )
+    assert (
+        capture.main(
+            [
+                "--cases",
+                "all",
+                "--output",
+                str(out_all),
+                "--results",
+                str(tmp_path / "all-results.json"),
+            ]
+        )
+        == 0
+    )
+    default_pin = json.loads(out_default.read_text(encoding="utf-8"))
+    all_pin = json.loads(out_all.read_text(encoding="utf-8"))
+    assert set(default_pin["cases"]) == set(all_pin["cases"]) == {"case-a", "case-b"}
+    assert default_pin["meta"]["payload"]["cases"] == "all"
+    assert all_pin["meta"]["payload"]["cases"] == "all"
+    assert default_pin["meta"]["corpus_fingerprint"] == all_pin["meta"]["corpus_fingerprint"]

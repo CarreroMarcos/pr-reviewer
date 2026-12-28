@@ -38,10 +38,13 @@ Quality-floor failures refuse the pin by default; `--eval-arm` still
 writes the pin with `meta.floors_passed=false` (baseline skipped) and
 exits non-zero so an eval arm that misses a defect leaves raw evidence.
 Variant (`--tag`) runs write raw per-case evidence (`output`/`error`,
-`payload_sha256`) to `results/NAME-pin.json`, score every captured case
-(not only seeded ids), and record errors without an `output` key in the
-results file (its aggregate counts errors separately); per-case
-`latency_ms` and run latency stats land in the results file.
+`payload_sha256`) to `results/NAME-pin.json` and share the same
+`_scorable_case_ids` selection as baseline captures (default `all`/
+`seeded` score the frozen seeded vocabulary; explicit non-default
+selectors such as holdout score their captured scorable cases); variant
+errors are recorded without an `output` key in the results file (its
+aggregate counts errors separately). Per-case `latency_ms` and run
+latency stats land in the results file.
 `--rescore` deterministically rebuilds the baseline from an existing pin
 with no network/model calls, refusing pins with `error` entries, vacuous
 seed coverage, or quality-floor violations.
@@ -175,17 +178,40 @@ def _scorable_case_ids(case_ids: Iterable[str], selector: str | None) -> list[st
 def _corpus_fingerprint(case_ids: Iterable[str]) -> str:
     """`fixtures.corpus_fingerprint`, with the stub-corpus seam fallback.
 
-    Registered ids use the shared fixture implementation verbatim;
-    unregistered stub ids exposed only through a monkeypatched
-    `fixtures.CORPUS` attribute are hashed with the identical
-    per-case payload-sha256 recipe.
+    Registered ids use the shared fixture implementation verbatim. The
+    fallback is valid ONLY for stub-only id sets exposed through a
+    monkeypatched `fixtures.CORPUS` attribute (offline test seam): it hashes
+    those ids with the identical per-case payload-sha256 recipe. A mixed
+    registered + stub-only set refuses with a clear ValueError rather than
+    producing a fingerprint that silently mixes two provenance sources.
+    Unknown ids not present in either registry/stub corpus raise the
+    canonical `UnknownCaseError`.
     """
     try:
         return fixtures.corpus_fingerprint(case_ids)
     except fixtures.UnknownCaseError:
         pass
+    ordered = sorted(set(case_ids))
+    registered: list[str] = []
+    stub_only: list[str] = []
+    for case_id in ordered:
+        try:
+            fixtures.resolve(case_id)
+            registered.append(case_id)
+        except fixtures.UnknownCaseError:
+            if case_id in fixtures.CORPUS:
+                stub_only.append(case_id)
+            else:
+                # Re-raise canonical UnknownCaseError (known ids listed).
+                fixtures.corpus_fingerprint([case_id])
+                raise  # pragma: no cover — corpus_fingerprint always raises here
+    if registered and stub_only:
+        raise ValueError(
+            "corpus_fingerprint stub fallback cannot mix registered and stub-only ids "
+            f"(registered={registered}, stub_only={stub_only})"
+        )
     digest = hashlib.sha256()
-    for case_id in sorted(set(case_ids)):
+    for case_id in stub_only:
         diff_text, _manifest, meta = _resolve_case(case_id)()
         payload = render_review_payload(
             title=meta["title"],
@@ -329,8 +355,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--thinking", choices=("disabled", "enabled"), default="disabled")
     parser.add_argument(
         "--cases",
-        default="all",
-        help="case selection: all | seeded | holdout | <case-id>",
+        default=None,
+        help="case selection: all | seeded | holdout | <case-id> (default: all)",
     )
     parser.add_argument(
         "--timeout-s",
@@ -375,7 +401,12 @@ def main(argv: list[str] | None = None) -> int:
             f"refusing to overwrite {output_path} / {results_path} (use --force)", file=sys.stderr
         )
         return 1
-    wanted = _select_cases(args.cases) if args.cases != "all" else list(fixtures.CORPUS)
+    # Default (omitted --cases) is the live corpus; explicit selectors go
+    # through `_select_cases` (which also accepts `all`). The conditional
+    # keeps the default corpus selection visible to test_corpus_registry's
+    # AST guard while `selector` is the normalized label used below.
+    selector = args.cases if args.cases else "all"
+    wanted = _select_cases(args.cases) if args.cases else list(fixtures.CORPUS)
     timeout_s = args.timeout_s if args.timeout_s is not None else llm._read_timeout_s()
     endpoint, api_key, ssm_model = _read_ssm()
     model = args.model or ssm_model
@@ -457,14 +488,15 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
     wall_s = time.perf_counter() - run_start
-    if variant:
-        scored = [name for name in wanted if "output" in cases.get(name, {})]
-    else:
-        scored = [
-            name
-            for name in _scorable_case_ids(wanted, args.cases)
-            if "output" in cases.get(name, {})
-        ]
+    # Shared with non-variant baseline captures: default `all`/`seeded`
+    # variants score the frozen SEED_SCORING_IDS (historical aggregate
+    # semantics); explicit non-default selectors (e.g. holdout) score their
+    # captured scorable cases. Variant error entries omit `output` (counted
+    # separately in `errors`), so they are excluded here by the same filter
+    # that skips non-errored empty-output cases where applicable.
+    scored = [
+        name for name in _scorable_case_ids(wanted, selector) if "output" in cases.get(name, {})
+    ]
     scored_metrics = [
         scoring.score_output(name, cases[name]["output"], manifests[name]) for name in scored
     ]
@@ -487,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     lat_values = [latencies[name] for name in wanted]
     violations = floor_violations(aggregate)
-    if not variant and args.cases not in ("all", "seeded") and not scored:
+    if not variant and selector not in ("all", "seeded") and not scored:
         violations.append("no scorable captured cases")
     meta = {
         "prompt_version": PROMPT_VERSION,
@@ -500,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
         "payload": {
             "temperature": llm.TEMPERATURE,
             "thinking": thinking_effective,
-            "cases": args.cases,
+            "cases": selector,
             "timeout_s": timeout_s,
         },
         "request_shape_fingerprint": request_shape_fingerprint(
