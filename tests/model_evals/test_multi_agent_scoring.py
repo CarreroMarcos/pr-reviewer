@@ -986,3 +986,91 @@ def test_wrongful_kills_verdict_d4_floor_unchanged():
     assert out["effort"] == "needs-mars-ruling"
     kills["kills_checked"] = 3
     assert mas.wrongful_kills_verdict(kills) == "pass"
+
+
+def test_round_measurements_rejects_non_mapping_provenance_and_inputs():
+    metrics = {"recall_d": 0.1, "precision_p": 0.2}
+    for provenance in ("v1", ["x"], 3):
+        record = {"metrics": dict(metrics), "inputs": {"provenance": provenance}}
+        assert mas.round_measurements(record) is None
+        assert mas.round_measurements(record, allow_unprovenanced=True) is None
+    bad_inputs = {"metrics": dict(metrics), "inputs": [1, 2]}
+    assert mas.round_measurements(bad_inputs) is None
+    assert mas.round_measurements(bad_inputs, allow_unprovenanced=True) is None
+
+
+def test_decoy_report_skips_decoy_without_line_or_lines():
+    import fixtures
+
+    vetting = {
+        "python_int_overflow": {
+            "decoy": {"severity": "MEDIUM", "title": "Midpoint integer overflow"}
+        }
+    }
+    candidate = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[candidate])],
+        trap_vetting=vetting,
+        manifests={"python_int_overflow": fixtures.CORPUS["python_int_overflow"]()[1]},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report["decoy_proposed"] == 0
+    assert report["decoy_survived"] == 0
+
+
+def test_decoy_report_uses_manifest_changed_paths_when_decoy_lacks_path():
+    vetting = {
+        "python_int_overflow": {
+            "decoy": {
+                "severity": "MEDIUM",
+                "title": "Midpoint integer overflow",
+                "lines": [5],
+            }
+        }
+    }
+    candidate = {
+        "candidate_id": "d1",
+        "path": "src/app/bisect.py",
+        "line": 5,
+        "title": "Midpoint integer overflow",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[candidate])],
+        trap_vetting=vetting,
+        manifests={"python_int_overflow": {"changed_paths": ["src/app/bisect.py"]}},
+    )
+    assert report["decoy_proposed"] == 1
+    assert report["decoy_survived"] == 1
+
+
+def test_decoy_report_anonymous_candidate_cannot_be_confirmed_killed():
+    vetting = {
+        "python_int_overflow": {
+            "decoy": {
+                "severity": "MEDIUM",
+                "title": "Midpoint integer overflow",
+                "lines": [5],
+            }
+        }
+    }
+    candidate = {
+        "path": "src/app/bisect.py",
+        "line": 5,
+        "title": "Midpoint integer overflow",
+    }
+    report = mas.decoy_report(
+        runs=[
+            run_row(
+                case_id="python_int_overflow",
+                killed=["some-other-id"],
+                candidates=[candidate],
+            )
+        ],
+        trap_vetting=vetting,
+        manifests={"python_int_overflow": {"changed_paths": ["src/app/bisect.py"]}},
+    )
+    assert report["decoy_proposed"] == 1
+    assert report["decoy_survived"] == 1

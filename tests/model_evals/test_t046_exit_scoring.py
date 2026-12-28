@@ -1101,3 +1101,168 @@ def test_t046_scoring_artifact_numeric_metrics_pinned():
             allow_stale_provenance=True,
         )
         assert rebuilt["metrics"] == artifact["metrics"]
+
+
+# --- Review-3 edge branches ---------------------------------------------
+
+
+def test_expected_severities_ambiguous_hintless_location_is_unknown(monkeypatch):
+    def builder():
+        manifest = {
+            "expected_findings": [
+                {"path": "dup.py", "line": 7, "severity": "MEDIUM", "hint": "a"},
+                {"path": "dup.py", "line": 7, "severity": "HIGH", "hint": "b"},
+            ]
+        }
+        return "", manifest, {}
+
+    monkeypatch.setitem(fixtures.CORPUS, "ambiguous_case", builder)
+    manifest = {"expected_findings": [{"path": "dup.py", "line": 7}]}
+    assert t046._expected_severities("ambiguous_case", manifest) == [None]
+
+
+def test_expected_severities_unmatched_hint_falls_back_to_unique_location():
+    manifest = {
+        "expected_findings": [{"path": "src/app/admin.py", "line": 4, "hint": "no-such-hint"}]
+    }
+    assert t046._expected_severities("missing_authz", manifest) == ["MEDIUM"]
+
+
+def test_expected_severities_unknown_case_is_unknown():
+    manifest = {"expected_findings": [{"path": "x.py", "line": 1, "hint": "h"}]}
+    assert t046._expected_severities("not-in-corpus-or-holdout", manifest) == [None]
+
+
+def _coverage_only_pin(expected_severity, candidate_severities):
+    pin, base = _fixture_pin()
+    manifest = {
+        "expected_findings": [
+            {"path": "m.py", "line": 10, "severity": expected_severity, "hint": "h"}
+        ],
+        "changed_paths": ["m.py"],
+    }
+    runs = []
+    for idx, sev in enumerate(candidate_severities):
+        cand = {
+            "candidate_id": f"cov-{idx}",
+            "path": "m.py",
+            "line": 10,
+            "severity": sev,
+            "title": "No test coverage for change",
+            "description": "Tests missing.",
+        }
+        runs.append(_run(idx, comment=_comment_for(manifest), candidates=[cand]))
+    pin["cases"]["cov"] = {"manifest": manifest, "runs": runs}
+    return pin, base
+
+
+def test_severity_pairing_uses_coverage_note_when_only_candidate():
+    pin, base = _coverage_only_pin("MEDIUM", ["HIGH", "MEDIUM"])
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["severity_inflation_medium_to_high"] == 1
+    assert out["metrics"]["severity_flip_rate"] == 1.0
+    pin2, base2 = _coverage_only_pin("MEDIUM", ["HIGH", "HIGH"])
+    out2 = t046.build_result(pin2, base2)
+    assert out2["metrics"]["severity_inflation_medium_to_high"] == 2
+    assert out2["metrics"]["severity_flip_rate"] == 0.0
+
+
+def _severity_case_pin(cases_spec):
+    pin, base = _fixture_pin()
+    for offset, (expected_sev, severities) in enumerate(cases_spec.items()):
+        path = f"m{offset}.py"
+        manifest = {
+            "expected_findings": [
+                {"path": path, "line": 10, "severity": expected_sev, "hint": "h"}
+            ],
+            "changed_paths": [path],
+        }
+        runs = []
+        for idx, sev in enumerate(severities):
+            cand = {
+                "candidate_id": f"c{offset}-{idx}",
+                "path": path,
+                "line": 10,
+                "title": "defect",
+                "description": "d",
+            }
+            if sev is not None:
+                cand["severity"] = sev
+            runs.append(_run(idx, comment=_comment_for(manifest), candidates=[cand]))
+        pin["cases"][f"sev{offset}"] = {"manifest": manifest, "runs": runs}
+    return pin, base
+
+
+def test_severity_metrics_missing_outputs_and_known_boundary():
+    pin, base = _severity_case_pin({"d": ["HIGH", None, ""]})
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert out["metrics"]["severity_flip_rate"] == 0.0
+    pin2, base2 = _severity_case_pin({"d": ["HIGH", None, None]})
+    out2 = t046.build_result(pin2, base2)
+    assert out2["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert out2["metrics"]["severity_flip_rate"] == 0.0
+    # Two known runs (HIGH, None, HIGH) meets eligibility; without a flip
+    # it still contributes to the denominator alongside a flipping defect.
+    pin3, base3 = _severity_case_pin({"a": ["HIGH", None, "HIGH"], "b": ["HIGH", "LOW", "HIGH"]})
+    out3 = t046.build_result(pin3, base3)
+    assert out3["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert out3["metrics"]["severity_flip_rate"] == pytest.approx(0.5)
+
+
+def test_main_allow_stale_provenance_flag_end_to_end(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    pin_path = t046.PIN
+    pin = json.loads(pin_path.read_text())
+    del pin["meta"]["corpus_fingerprint"]
+    pin["meta"]["prompt_shas"]["verifier"] = "0" * 64
+    pin_path.write_text(json.dumps(pin))
+    pin_bytes = pin_path.read_bytes()
+    t046.MANIFEST.write_text(
+        json.dumps(
+            {"pin": {"sha256": hashlib.sha256(pin_bytes).hexdigest(), "bytes": len(pin_bytes)}}
+        )
+    )
+    with pytest.raises(SystemExit, match="corpus_fingerprint"):
+        t046.main([])
+    t046.main(["--allow-stale-provenance"])
+    result = json.loads(out_path.read_text())
+    assert result["inputs"]["allow_stale_provenance"] is True
+    assert result["inputs"]["resolution_ambiguous"] is False
+
+
+def test_build_result_provenance_request_shape_fallback_chain():
+    pin, base = _fixture_pin()
+    pin_fp = json.loads(json.dumps(pin))
+    del pin_fp["meta"]["request_shape"]
+    pin_fp["meta"]["request_shape_fingerprint"] = "pin-fp"
+    assert t046.build_result(pin_fp, base)["inputs"]["provenance"]["request_shape"] == "pin-fp"
+    pin_no_shape = json.loads(json.dumps(pin))
+    del pin_no_shape["meta"]["request_shape"]
+    base_fp = json.loads(json.dumps(base))
+    base_fp["meta"]["request_shape_fingerprint"] = "base-fp"
+    assert (
+        t046.build_result(pin_no_shape, base_fp)["inputs"]["provenance"]["request_shape"]
+        == "base-fp"
+    )
+    assert t046.build_result(pin_no_shape, base)["inputs"]["provenance"]["request_shape"] is None
+
+
+@pytest.mark.parametrize(
+    "base,pattern",
+    [
+        ([], "baseline root"),
+        ({"cases": {}}, "baseline meta"),
+        ({"meta": "x", "cases": {}}, "baseline meta"),
+    ],
+)
+def test_build_result_rejects_malformed_baseline_shapes(base, pattern):
+    pin, _ = _fixture_pin()
+    with pytest.raises(SystemExit, match=pattern):
+        t046.build_result(pin, base)
+
+
+def test_build_result_rejects_non_mapping_baseline_cases():
+    pin, _ = _fixture_pin()
+    with pytest.raises(SystemExit, match="baseline cases"):
+        t046.build_result(pin, {"meta": _base_meta(), "cases": []})

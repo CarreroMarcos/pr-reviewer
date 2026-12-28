@@ -265,6 +265,8 @@ def round_measurements(
     (inconclusive), never a pass/improvement signal."""
     if not isinstance(record, Mapping):
         return None
+    if "inputs" in record and not isinstance(record["inputs"], Mapping):
+        return None
     inputs = record.get("inputs")
     provenance = inputs.get("provenance") if isinstance(inputs, Mapping) else None
     if provenance is None:
