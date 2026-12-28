@@ -75,7 +75,8 @@ class ScriptedLegs:
     deterministic; the final count assertion pins the 5-call shape
     against sequencer drift."""
 
-    VERIFIED_NOTE = "smoke-verified"
+    VERIFIED_NOTE = "smoke-verified: `+    return cur.fetchall()`"
+    SYNTH_REPLY = "## Summary\n\nSmoke summary.\n\n## Risk Notes\n\nNone.\n"
 
     def __init__(self):
         self.calls = []
@@ -127,7 +128,7 @@ class ScriptedLegs:
             else:
                 finding = wave_finding(category="correctness")
             return ok_result(json.dumps({"findings": [finding]}))
-        return ok_result("## Findings\n\n- [HIGH] `a.py:10` — Smoke flaw. Fix: f.\n")
+        return ok_result(self.SYNTH_REPLY)
 
 
 def stub_embed(texts):

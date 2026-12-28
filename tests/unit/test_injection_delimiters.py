@@ -2,11 +2,13 @@
 (ARCHITECTURE.md §5.2).
 
 Stage nonce = `secrets.token_hex(8)` (16 hex chars), fresh per
-model-visible prompt string; specialist prompts carry NO nonce;
-verifier/synthesizer prompts carry nonced blocks with each nonce
-appearing EXACTLY TWICE in its own string (own open/close tags), never
-reused across strings; the diff rides VERBATIM in fenced blocks (no
-escaping, no mutation); `reasoning_excerpt` enters downstream prompts
+model-visible prompt string; specialist prompts carry NO nonce; the
+verifier prompt carries ONE nonced block (candidates only — specialist
+reasoning excerpts are never sent to the verifier); the synthesizer
+prompt carries TWO blocks (no candidate block; reasoning block); each
+nonce appears EXACTLY TWICE in its own string (own open/close tags),
+never reused across strings; the diff rides VERBATIM in fenced blocks
+(no escaping, no mutation); `reasoning_excerpt` enters downstream prompts
 ONLY inside nonced SPECIALIST_REASONING blocks — never spliced into
 prose, instructions, or structured fields.
 
@@ -156,21 +158,19 @@ def test_unknown_slots_survive_untouched():
     assert "{{FUTURE_SLOT}}" in prompt
 
 
-# --- verifier prompt: two blocks, two nonces ---------------------------------------
+# --- verifier prompt: one block, one nonce (blind to specialist reasoning) ---------
 
 
 def test_verifier_nonces_each_exactly_twice():
     prompt = assemble_verifier_prompt(
         template=VER_TEMPLATE,
         candidates=CANDIDATES,
-        excerpts=[("correctness", "trace one")],
         diff_text="d",
     )
     found = nonces_in(prompt)
-    assert len(found) == 4
-    assert len(set(found)) == 2
-    for nonce in set(found):
-        assert prompt.count(nonce) == 2
+    assert len(found) == 2
+    assert len(set(found)) == 1
+    assert prompt.count(found[0]) == 2
     assert "{{CANDIDATE_FINDINGS}}" not in prompt
     assert "{{DIFF}}" not in prompt
 
@@ -179,7 +179,6 @@ def test_verifier_candidates_round_trip_inside_block():
     prompt = assemble_verifier_prompt(
         template=VER_TEMPLATE,
         candidates=CANDIDATES,
-        excerpts=[("correctness", "t")],
         diff_text="d",
     )
     open_tag = prompt.index("<<<CANDIDATE_FINDINGS")
@@ -188,12 +187,25 @@ def test_verifier_candidates_round_trip_inside_block():
     assert json.loads(body) == CANDIDATES
 
 
-def test_reasoning_only_inside_its_block():
+def test_verifier_prompt_carries_no_reasoning_block():
+    """Verifier blindness: specialist reasoning excerpts are never sent
+    to the verifier — no special-reasoning block, no excerpt text."""
     prompt = assemble_verifier_prompt(
         template=VER_TEMPLATE,
         candidates=CANDIDATES,
-        excerpts=[("correctness", HOSTILE_EXCERPT)],
         diff_text="d",
+    )
+    assert "SPECIALIST_REASONING" not in prompt
+    assert "<<<CANDIDATE_FINDINGS" in prompt
+    assert "<<<END_CANDIDATE_FINDINGS" in prompt
+
+
+def test_reasoning_only_inside_its_block():
+    prompt = assemble_synth_prompt(
+        template=SYNTH_TEMPLATE,
+        findings_section="## Findings\n",
+        residuals=[],
+        excerpts=[("correctness", HOSTILE_EXCERPT)],
     )
     assert prompt.count(HOSTILE_EXCERPT) == 1
     at = prompt.index(HOSTILE_EXCERPT)
@@ -230,7 +242,6 @@ def test_no_cross_string_reuse():
     verifier = assemble_verifier_prompt(
         template=VER_TEMPLATE,
         candidates=CANDIDATES,
-        excerpts=[("correctness", "t")],
         diff_text="d",
     )
     synth = assemble_synth_prompt(
@@ -241,9 +252,9 @@ def test_no_cross_string_reuse():
     )
     verifier_nonces = nonces_in(verifier)
     synth_nonces = nonces_in(synth)
-    assert len(verifier_nonces) == 4 and len(synth_nonces) == 2
-    assert len(set(verifier_nonces)) == 2 and len(set(synth_nonces)) == 1
-    assert len(set(verifier_nonces + synth_nonces)) == 3
+    assert len(verifier_nonces) == 2 and len(synth_nonces) == 2
+    assert len(set(verifier_nonces)) == 1 and len(set(synth_nonces)) == 1
+    assert len(set(verifier_nonces + synth_nonces)) == 2
     assert nonces_in(specialist) == []
     for nonce in verifier_nonces:
         assert nonce not in synth and nonce not in specialist
@@ -258,10 +269,9 @@ def test_fresh_nonce_per_invocation_of_same_assembler():
     kwargs = dict(
         template=VER_TEMPLATE,
         candidates=CANDIDATES,
-        excerpts=[("correctness", "t")],
         diff_text="d",
     )
     first = nonces_in(assemble_verifier_prompt(**kwargs))
     second = nonces_in(assemble_verifier_prompt(**kwargs))
-    assert len(first) == 4 and len(second) == 4
+    assert len(first) == 2 and len(second) == 2
     assert set(first).isdisjoint(second)

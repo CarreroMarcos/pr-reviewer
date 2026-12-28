@@ -526,3 +526,19 @@ def test_read_timeout_resolved_once_per_wave(monkeypatch):
     invoke(review)
     assert len(calls) == 1
     assert all(call["read_timeout_s"] == 240 for call in review.calls)
+
+
+def test_specialist_leg_passes_empty_diff_text():
+    """Diff-once: the specialist template embeds the fenced diff; the
+    LLM callable receives `diff_text=""` (no duplicate user-message
+    copy)."""
+    calls = []
+
+    def capture(**kwargs):
+        calls.append(kwargs)
+        return ok_result()
+
+    survivors, _ = invoke(capture)
+    assert len(survivors) == 3
+    assert len(calls) == 3
+    assert all(call["diff_text"] == "" for call in calls)

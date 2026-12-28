@@ -2,15 +2,18 @@
 closed-schema pin).
 
 Policy (code-enforced — severity rides trusted candidate data, so both
-rules are mechanically checkable): unverifiable HIGH → `escalated`
-(never killed, no exceptions); MEDIUM/LOW killed ONLY with a non-empty
-`kill_reason` (the "citing missing evidence" substance is prompt
-contract) — a kill without one reroutes to `escalated`, never fails.
-Closed §6 Verifier Output schema: any field outside the pinned
-properties, any unknown/duplicated/omitted `candidate_id` → the stage
-fails (`verification_failed` event + `FanoutDegraded`, never forwarded).
-The verifier re-anchors coordinates; the code counts moves onto
-`verification_done.coordinates_reanchored_n`.
+rules are mechanically checkable): a `verified` item stands ONLY when
+its `verification_note` cites a backticked verbatim diff quote, else it
+reroutes to `escalated`; a HIGH kill stands ONLY with a cited backticked
+diff quote, else reroutes to `escalated`; MEDIUM/LOW kills stand ONLY
+with a non-blank `kill_reason`, else reroute to `escalated` — never a
+stage failure. Closed §6 Verifier Output schema: any field outside the
+pinned properties, any unknown/duplicated/omitted `candidate_id` → the
+stage fails (`verification_failed` event + `FanoutDegraded`, never
+forwarded). The verifier re-anchors coordinates; the code counts moves
+onto `verification_done.coordinates_reanchored_n`. The verifier leg
+receives the diff ONLY inside its system template (`diff_text=""` on the
+LLM callable — no duplicate user-message diff).
 """
 
 import concurrent.futures
@@ -35,6 +38,10 @@ MODEL = "glm-5.3-flash"
 ENDPOINT = "https://api.z.ai/v1/chat/completions"
 
 REROUTE_MARKER = "rerouted by policy: kill lacked evidence citation"
+UNVERIFIED_REROUTE_NOTE = "rerouted by policy: verification note cited no diff evidence"
+# A verification note that cites a verbatim diff quote (backticked span
+# present in DIFF_TEXT) — passes the evidence gate.
+VERIFIED_NOTE = "confirmed: `diff --git a/foo.py b/foo.py` reproduces the failure"
 
 
 def make_cfg(**overrides):
@@ -90,7 +97,7 @@ def verified_item(cid, **overrides):
         "suggested_fix": "f",
         "severity": "HIGH",
         "category": "correctness",
-        "verification_note": "reproduced against the diff",
+        "verification_note": VERIFIED_NOTE,
     }
     item.update(overrides)
     return item
@@ -197,7 +204,7 @@ def test_verified_item_passes_through():
     }
     outcome, events = result_of(ScriptedVerifierCall(("ok", payload)))
     assert len(outcome["verified"]) == 1
-    assert outcome["verified"][0]["verification_note"] == "reproduced against the diff"
+    assert outcome["verified"][0]["verification_note"] == VERIFIED_NOTE
     assert len(outcome["killed"]) == 1
     assert len(outcome["escalated"]) == 1
     done = failed_events(events, "verification_done")
@@ -239,6 +246,79 @@ def test_high_kill_without_reason_escalates_with_marker():
     outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
     assert outcome["killed"] == []
     assert outcome["escalated"][0]["escalation_reason"] == REROUTE_MARKER
+
+
+def test_high_kill_with_cited_diff_quote_stands():
+    payload = {
+        "verified": [],
+        "killed": [
+            {
+                "candidate_id": "correctness:0",
+                "kill_reason": "refuted: `diff --git a/foo.py b/foo.py` is a no-op",
+            }
+        ],
+        "escalated": [],
+    }
+    outcome, events = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert outcome["killed"] == [
+        {
+            "candidate_id": "correctness:0",
+            "kill_reason": "refuted: `diff --git a/foo.py b/foo.py` is a no-op",
+        }
+    ]
+    assert outcome["escalated"] == []
+    assert failed_events(events, "verification_done")[0]["killed_n"] == 1
+
+
+def test_high_kill_with_non_diff_backtick_reroutes():
+    payload = {
+        "verified": [],
+        "killed": [
+            {"candidate_id": "correctness:0", "kill_reason": "refuted by `unrelated quote`"}
+        ],
+        "escalated": [],
+    }
+    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert outcome["killed"] == []
+    assert len(outcome["escalated"]) == 1
+    assert outcome["escalated"][0]["escalation_reason"] == "refuted by `unrelated quote`"
+
+
+# --- policy: verified items need a cited diff quote ---------------------------------
+
+
+def test_verified_without_diff_quote_reroutes_to_escalated():
+    payload = {
+        "verified": [verified_item("correctness:0", verification_note="reproduced offline")],
+        "killed": [],
+        "escalated": [],
+    }
+    outcome, events = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert outcome["verified"] == []
+    assert len(outcome["escalated"]) == 1
+    escalated = outcome["escalated"][0]
+    assert escalated["escalation_reason"] == UNVERIFIED_REROUTE_NOTE
+    assert escalated["severity"] == "HIGH"
+    assert (escalated["file_path"], escalated["line_start"], escalated["line_end"]) == (
+        "a.py",
+        10,
+        12,
+    )
+    done = failed_events(events, "verification_done")[0]
+    assert (done["survived_n"], done["escalated_n"]) == (0, 1)
+
+
+def test_verified_with_backtick_not_in_diff_reroutes():
+    payload = {
+        "verified": [
+            verified_item("correctness:0", verification_note="proven by `not in the diff`")
+        ],
+        "killed": [],
+        "escalated": [],
+    }
+    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert outcome["verified"] == []
+    assert outcome["escalated"][0]["escalation_reason"] == UNVERIFIED_REROUTE_NOTE
 
 
 # --- policy: MEDIUM/LOW kills need cited reasons -----------------------------------
@@ -490,7 +570,7 @@ def test_single_llm_call_per_invocation():
     assert len(call.calls) == 1
     assert call.calls[0]["thinking_enabled"] is True
     assert call.calls[0]["system_prompt"] == V_PROMPT
-    assert call.calls[0]["diff_text"] == DIFF_TEXT
+    assert call.calls[0]["diff_text"] == ""
     assert call.calls[0]["extra_kwargs"] == {}
     assert len(outcome["verified"]) == 1
     assert failed_events(events, "verification_done")[0]["tokens_in"] == 200

@@ -12,8 +12,9 @@ Contract pins (tasks.md T021a):
   `FanoutDegraded("insufficient_budget", <upcoming stage>)` — reason
   strings are determined by the code (D9 pins the arithmetic, not the strings).
 - `run_fanout` is the nonce authority: specialist prompts nonce-free
-  end-to-end; the verifier prompt carries its own two fresh nonces, the
-  synthesizer prompt its own one; no nonce crosses prompt strings.
+  end-to-end; the verifier prompt carries one fresh nonce (candidates
+  only — blind to specialist reasoning), the synthesizer prompt its own
+  one; no nonce crosses prompt strings.
 - candidate_id `{specialty}:{index}` assigned post-wave (index = position
   in that specialist's findings array); specialists never see IDs;
   candidates location-sorted before the verifier (deterministic chain
@@ -23,8 +24,11 @@ Contract pins (tasks.md T021a):
   `agent_completed` event as `coordinates_clamped_n`); unknown files
   pass through untouched, never dropped.
 - Verifier output is accepted without runtime clamping: clamping applies
-  to *specialist* coordinates only; synthesizer fidelity is
-  prompt-contract + eval-measured (§5.4), never runtime-rejected.
+  to *specialist* coordinates only; the synthesizer's `## Findings`
+  section is code-rendered and spliced (model emits only `## Summary` +
+  `## Risk Notes`).
+- Diff sent once: every leg passes `diff_text=""` on the LLM callable
+  (the diff lives only inside the assembled system template).
 - Emitted events are the stages' own (`agent_*` / `verification_*` /
   `review_synthesized`); the sequencer emits none of its own and everything
   appends on the loop thread (the T023 closure owns `review_started` /
@@ -229,7 +233,7 @@ class ScriptedFanoutCall:
                         "suggested_fix": c["suggested_fix"],
                         "severity": c["severity"],
                         "category": c["category"],
-                        "verification_note": "reproduced against the diff",
+                        "verification_note": "reproduced: `+real change`",
                     }
                     for c in candidates
                 ],
@@ -247,7 +251,11 @@ class ScriptedFanoutCall:
     def _synth_leg(self):
         if isinstance(self.synth, BaseException):
             raise self.synth
-        content = self.synth if isinstance(self.synth, str) else "## Findings\n\nHello.\n"
+        content = (
+            self.synth
+            if isinstance(self.synth, str)
+            else "## Summary\n\nHello.\n\n## Risk Notes\n\nNone.\n"
+        )
         return ReviewResult(
             content=content,
             prompt_tokens=300,
@@ -312,9 +320,14 @@ def candidate_block(prompt):
 
 
 def test_happy_path_returns_synth_comment_with_five_calls():
-    double = ScriptedFanoutCall(synth="## Findings\n\nShipped comment.\n")
+    double = ScriptedFanoutCall(synth="## Summary\n\nShipped summary.\n\n## Risk Notes\n\nNone.\n")
     comment, events, _, _ = invoke(double)
-    assert comment == "## Findings\n\nShipped comment.\n"
+    assert comment.startswith("## Summary\n\nShipped summary.\n\n## Findings\n\n")
+    assert "- [HIGH] `a.py:10` — Missing bound check." in comment
+    assert comment.endswith("## Risk Notes\n\nNone.\n")
+    assert (
+        comment.index("## Summary") < comment.index("## Findings") < comment.index("## Risk Notes")
+    )
     assert len(double.calls) == 5  # D8: 3 specialists + 1 verifier + 1 synthesizer
     assert len(double.prompts_with("SPEC-")) == 3
     assert len(double.prompts_with("VERIFIER")) == 1
@@ -717,7 +730,7 @@ def test_verifier_output_accepted_unclamped_with_documentation():
                     "suggested_fix": c["suggested_fix"],
                     "severity": c["severity"],
                     "category": c["category"],
-                    "verification_note": "reproduced against the diff",
+                    "verification_note": "reproduced: `+real change`",
                 }
                 for c in candidates
             ],
@@ -754,9 +767,10 @@ def test_nonce_authority_across_stages():
     verifier_prompts = double.prompts_with("VERIFIER")
     assert len(verifier_prompts) == 1
     verifier_nonces = bound_nonces(verifier_prompts[0])
-    assert len(verifier_nonces) == 2  # candidates + reasoning blocks, distinct
+    assert len(verifier_nonces) == 1  # candidates block only (blind verifier)
     for nonce in verifier_nonces:
         assert verifier_prompts[0].count(nonce) == 2
+    assert "SPECIALIST_REASONING" not in verifier_prompts[0]
 
     synth_prompts = double.prompts_with("SYNTH")
     assert len(synth_prompts) == 1
@@ -766,8 +780,11 @@ def test_nonce_authority_across_stages():
 
     # No cross-string reuse: verifier/synth bind DIFFERENT nonces.
     assert verifier_nonces.isdisjoint(synth_nonces)
-    # Reasoning excerpts ride only inside the nonced blocks.
-    assert "[correctness]\ntrace-correctness" in verifier_prompts[0]
+    # Reasoning excerpts ride only inside the synth's nonced block —
+    # never to the verifier.
+    assert "trace-correctness" not in verifier_prompts[0]
+    assert "trace-security" not in verifier_prompts[0]
+    assert "[correctness]\ntrace-correctness" in synth_prompts[0]
     assert "[security]\ntrace-security" in synth_prompts[0]
 
 
