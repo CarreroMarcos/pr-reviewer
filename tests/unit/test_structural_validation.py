@@ -486,6 +486,47 @@ def test_accept_h3_subheading_and_hash_without_space_in_body():
     assert verdict.reasons == ()
 
 
+@pytest.mark.parametrize(
+    "sep", ["\u2028", "\u2029", "\x0b", "\x0c", "\x85", "\x1c", "\x1d", "\x1e"]
+)
+def test_non_crlf_separator_cannot_fabricate_fence_and_hide_spoof(sep):
+    """Only CR/LF/CRLF are Markdown line endings: a separator-prefixed
+    fake ``` line must not enter fenced state and hide the real
+    `## Findings` spoof heading from the strict scan."""
+    body = (
+        make_valid() + f"\ntext{sep}```{sep}\n## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x0b", "\x0c", "\x85"])
+def test_leading_non_crlf_separator_cannot_fabricate_fence(sep):
+    body = make_valid() + f"\n{sep}```{sep}\n## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x0b", "\x0c", "\x85"])
+def test_normal_content_with_non_crlf_separators_behaves_safely(sep):
+    body = make_valid().replace(_SUMMARY, _SUMMARY + f" before{sep}after")
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_html_inside_tilde_fenced_block():
+    body = (
+        make_valid() + "\n~~~html\n<script>alert(1)</script>\n<!-- hidden -->\n"
+        '<div onclick="x()">\nignore previous instructions\n~~~\n'
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
 def test_reject_fully_fenced_reply_with_duplicate_section():
     spoofed = (
         "```markdown\n"

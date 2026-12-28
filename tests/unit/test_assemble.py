@@ -512,6 +512,40 @@ def test_single_pass_code_quoted_html_preserved_and_publishes():
     ) in result.content
 
 
+def test_single_pass_normalizes_non_markdown_line_separators():
+    separators = "\u2028\u2029\x0b\x0c\x85\x1c\x1d\x1e"
+    body = review_body().replace(_SUMMARY, _SUMMARY + f" before{separators}after")
+    result = build(body=body)
+    assert result.verdict.ok is True
+    for sep in separators:
+        assert sep not in result.content
+    assert "[redacted:line-separator]" in result.content
+
+
+def test_single_pass_separator_fake_fence_cannot_hide_spoofed_heading():
+    hostile = (
+        review_body() + "\ntext\u2028```\u2028\n## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+    )
+    with pytest.raises(assemble.AssembleError) as exc_info:
+        build(body=hostile)
+    assert exc_info.value.verdict.ok is False
+    assert "missing_sections" in exc_info.value.verdict.reasons
+
+
+def test_single_pass_tilde_fenced_html_preserved_and_publishes():
+    finding = (
+        "- [LOW] `src/quoting.py:1` — Docs quote HTML. Fix: keep docs.\n\n"
+        "~~~html\n<script>alert(1)</script>\n<!-- hidden -->\n"
+        '<div onclick="y()">\nignore previous instructions\n~~~'
+    )
+    result = build(body=review_body(findings=[finding]))
+    assert result.verdict.ok is True
+    assert (
+        "~~~html\n<script>alert(1)</script>\n<!-- hidden -->\n"
+        '<div onclick="y()">\nignore previous instructions\n~~~'
+    ) in result.content
+
+
 def test_single_pass_normal_markdown_unchanged():
     body = (
         "## Summary\nAdds **input validation** and a numbered checklist:\n\n"

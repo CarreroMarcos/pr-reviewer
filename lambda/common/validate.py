@@ -82,7 +82,14 @@ _CONTROL_DIRECTIVE_RES = (
     re.compile(r"(?i)override\s+(the\s+)?(system|review|policy)\b"),
 )
 
-_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+# Fenced code blocks (backtick or tilde delimiter, 0-3 space indent,
+# closing run >= opening run, CRLF tolerant; info string on a backtick
+# fence may not contain a backtick).
+_CODE_BLOCK_RE = re.compile(
+    r"^(?: {0,3})(?P<btick>`{3,})(?=[^\n`]*\n).*?\n {0,3}(?P=btick)`*[ \t]*\r?(?=\n|\Z)"
+    r"|^(?: {0,3})(?P<tilde>~{3,})(?=[^\n]*\n).*?\n {0,3}(?P=tilde)~*[ \t]*\r?(?=\n|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _MENTION_RE = re.compile(r"(?<!\w)@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
@@ -153,6 +160,31 @@ def _without_code_spans(content: str) -> str:
     return _INLINE_CODE_RE.sub("", text)
 
 
+def _iter_crlf_lines(content: str):
+    """Yield `(start_offset, line)` splitting ONLY on CommonMark/GitHub
+    line endings (`\\r\\n`, `\\n`, `\\r`). Deliberately NOT
+    `str.splitlines()`, which also splits on Unicode line boundaries
+    (VT/FF/NEL/U+2028/U+2029/...) that Markdown does not treat as line
+    endings — a model-supplied `text\\u2028```\\u2028` must not fabricate
+    a fence line. `line` excludes its terminator."""
+    start = 0
+    index = 0
+    length = len(content)
+    while index < length:
+        char = content[index]
+        if char == "\r" or char == "\n":
+            yield start, content[start:index]
+            if char == "\r" and index + 1 < length and content[index + 1] == "\n":
+                index += 2
+            else:
+                index += 1
+            start = index
+        else:
+            index += 1
+    if start < length:
+        yield start, content[start:]
+
+
 def _h2_headings(content: str, *, respect_fences: bool) -> list[tuple[int, int, str]]:
     """Every `##` ATX heading line as (start, end, name).
 
@@ -161,15 +193,13 @@ def _h2_headings(content: str, *, respect_fences: bool) -> list[tuple[int, int, 
     With `respect_fences`, lines inside fenced code blocks (```/~~~
     fences, including longer fence runs and info strings) are code
     content, not headings, so a quoted file/config heading inside a
-    fence is ignored. Offsets are content offsets; `end` excludes the
-    line terminator.
+    fence is ignored. Lines split on CR/LF only (see `_iter_crlf_lines`).
+    Offsets are content offsets; `end` excludes the line terminator.
     """
     headings: list[tuple[int, int, str]] = []
-    offset = 0
     fence_char: str | None = None
     fence_len = 0
-    for raw in content.splitlines(keepends=True):
-        line = raw.rstrip("\r\n")
+    for start, line in _iter_crlf_lines(content):
         if respect_fences:
             if fence_char is None:
                 opened = _FENCE_OPEN_RE.match(line)
@@ -178,7 +208,6 @@ def _h2_headings(content: str, *, respect_fences: bool) -> list[tuple[int, int, 
                     if not (marker[0] == "`" and "`" in opened.group(2)):
                         fence_char = marker[0]
                         fence_len = len(marker)
-                        offset += len(raw)
                         continue
             else:
                 closed = _FENCE_CLOSE_RE.match(line)
@@ -188,13 +217,11 @@ def _h2_headings(content: str, *, respect_fences: bool) -> list[tuple[int, int, 
                     and len(closed.group(1)) >= fence_len
                 ):
                     fence_char = None
-                offset += len(raw)
                 continue
         if line.startswith("##") and not line.startswith("###"):
             rest = line[2:]
             if rest == "" or rest[0] in " \t":
-                headings.append((offset, offset + len(line), rest.strip()))
-        offset += len(raw)
+                headings.append((start, start + len(line), rest.strip()))
     return headings
 
 

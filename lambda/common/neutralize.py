@@ -34,6 +34,11 @@ _SANITIZE_HTML_TAG_RE = re.compile(
     r"</?(?:script|iframe|object|embed|form|link|meta|style|img)\b", re.IGNORECASE
 )
 _SANITIZE_HTML_COMMENT_RE = re.compile(r"<!--|-->")
+# Non-CR/LF line boundaries (VT/FF/FS/GS/RS/NEL/U+2028/U+2029) are not
+# Markdown line endings; normalize them to a single-line placeholder so
+# renderer and validator agree and no fake fence/heading line can form.
+_LINE_SEPARATORS_RE = re.compile(r"[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_LINE_SEPARATOR_PLACEHOLDER = "[redacted:line-separator]"
 
 
 def _sub_outside(
@@ -115,7 +120,8 @@ def neutralize_section(section: str) -> str:
     attributes, and control directives matching `validate_comment`'s
     patterns. Fenced code blocks and inline code spans pass through
     byte-identical."""
-    text = sanitize(section)
+    text = _LINE_SEPARATORS_RE.sub(_LINE_SEPARATOR_PLACEHOLDER, section)
+    text = sanitize(text)
     text = _neutralize_prose_forbidden(text)
     # Bare prose @tokens would trip validate_comment's mention gate: wrap
     # them in inline code spans (same rule as build_comment always had).

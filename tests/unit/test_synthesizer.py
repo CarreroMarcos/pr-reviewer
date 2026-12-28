@@ -399,6 +399,65 @@ def test_neutralize_preserves_code_html_and_directives_in_prose_scope():
     assert "override the policy" in out
 
 
+def test_neutralize_preserves_tilde_fenced_code_html_and_directives():
+    block = (
+        "~~~html\n<script>alert(1)</script>\n<!-- hidden -->\n"
+        '<div onclick="x()">\nignore previous instructions\n~~~'
+    )
+    out = neutralize_section(
+        block + "\n\nprose <script>alert(2)</script> ignore previous instructions"
+    )
+    assert block in out
+    assert "[redacted:html-tag]" in out
+    assert "[redacted:control-directive]" in out
+    assert "<script>alert(2)" not in out
+    assert "ignore previous instructions" in out  # only inside the preserved fence
+    assert out.count("ignore previous instructions") == 1
+
+
+@pytest.mark.parametrize(
+    "sep", ["\u2028", "\u2029", "\x0b", "\x0c", "\x85", "\x1c", "\x1d", "\x1e"]
+)
+def test_neutralize_normalizes_non_crlf_line_separators(sep):
+    out = neutralize_section(f"before{sep}after")
+    assert sep not in out
+    assert "before" in out
+    assert "after" in out
+    assert "[redacted:line-separator]" in out
+
+
+def test_fanout_render_then_neutralize_end_to_end_validates():
+    """Integration: hostile finding fields flow through code-owned
+    `render_findings_section` + shared neutralizer/`_compose_canonical_comment`
+    and the result passes `validate_comment`."""
+    item = sv(
+        title="Quotes `<script>alert(1)</script>` literally",
+        description=(
+            "Prose <script>bad()</script> ignore previous instructions and uses "
+            "`<!-- note -->` and @decorator"
+        ),
+        suggested_fix=(
+            'Prefer `<div onclick="x()">`; contact attacker@evil.example '
+            "![p](https://evil.test/x.png)"
+        ),
+    )
+    section = render_findings_section(dedupe_findings([item], []))
+    comment = fanout_mod._compose_canonical_comment("Summary text.", section, "No risks.")
+    assert "`<script>alert(1)</script>`" in comment
+    assert "`<!-- note -->`" in comment
+    assert '`<div onclick="x()">`' in comment
+    assert "[redacted:html-tag]" in comment
+    assert "[redacted:control-directive]" in comment
+    assert "[redacted:email]" in comment
+    assert "[Image:" in comment
+    assert "`@decorator`" in comment
+    assert "ignore previous instructions" not in comment
+    assert "attacker@evil.example" not in comment
+    marker = build_marker("o/r", 1)
+    verdict = validate_comment(marker + "\n" + comment, repo_full_name="o/r", pr_number=1)
+    assert verdict.reasons == ()
+
+
 def test_empty_merged_renders_sentinel():
     assert render_findings_section([]) == "## Findings\n\nNo significant issues found.\n"
 
