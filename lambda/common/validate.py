@@ -48,11 +48,7 @@ DEFAULT_MAX_FINDINGS = 20
 # defense-in-depth publish-side backstop for the assembled comment.
 MAX_COMMENT_CHARS = 65536
 
-_SECTION_PATTERNS = (
-    re.compile(r"^##\s+Summary\s*$", re.MULTILINE),
-    re.compile(r"^##\s+Findings\s*$", re.MULTILINE),
-    re.compile(r"^##\s+Risk Notes\s*$", re.MULTILINE),
-)
+_EXPECTED_SECTIONS = ("Summary", "Findings", "Risk Notes")
 
 _FINDING_BULLET_RE = re.compile(r"^\s*[-*]\s+\S", re.MULTILINE)
 
@@ -86,7 +82,14 @@ _CONTROL_DIRECTIVE_RES = (
     re.compile(r"(?i)override\s+(the\s+)?(system|review|policy)\b"),
 )
 
-_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+# Fenced code blocks (backtick or tilde delimiter, 0-3 space indent,
+# closing run >= opening run, CRLF tolerant; info string on a backtick
+# fence may not contain a backtick).
+_CODE_BLOCK_RE = re.compile(
+    r"^(?: {0,3})(?P<btick>`{3,})(?=[^\n`]*\n).*?\n {0,3}(?P=btick)`*[ \t]*\r?(?=\n|\Z)"
+    r"|^(?: {0,3})(?P<tilde>~{3,})(?=[^\n]*\n).*?\n {0,3}(?P=tilde)~*[ \t]*\r?(?=\n|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _MENTION_RE = re.compile(r"(?<!\w)@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
@@ -140,16 +143,104 @@ class ValidationVerdict:
     reasons: tuple[str, ...] = ()
 
 
+# Markdown code fences (CommonMark): an opening line is a run of >=3
+# backticks (info string must not contain a backtick) or >=3 tildes; a
+# closing line is the same character repeated >= the opening run length
+# with only trailing whitespace.
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+
+
+def _without_code_spans(content: str) -> str:
+    """Blank fenced code blocks and inline code spans while preserving
+    line structure, for prose-only content checks. Markdown renders code
+    content literally (never as active HTML/directives/media), and the
+    marker-spoof scan still runs over full unblanked content."""
+    text = _CODE_BLOCK_RE.sub(lambda match: "\n" * match.group(0).count("\n"), content)
+    return _INLINE_CODE_RE.sub("", text)
+
+
+def _iter_crlf_lines(content: str):
+    """Yield `(start_offset, line)` splitting ONLY on CommonMark/GitHub
+    line endings (`\\r\\n`, `\\n`, `\\r`). Deliberately NOT
+    `str.splitlines()`, which also splits on Unicode line boundaries
+    (VT/FF/NEL/U+2028/U+2029/...) that Markdown does not treat as line
+    endings — a model-supplied `text\\u2028```\\u2028` must not fabricate
+    a fence line. `line` excludes its terminator."""
+    start = 0
+    index = 0
+    length = len(content)
+    while index < length:
+        char = content[index]
+        if char == "\r" or char == "\n":
+            yield start, content[start:index]
+            if char == "\r" and index + 1 < length and content[index + 1] == "\n":
+                index += 2
+            else:
+                index += 1
+            start = index
+        else:
+            index += 1
+    if start < length:
+        yield start, content[start:]
+
+
+def _h2_headings(content: str, *, respect_fences: bool) -> list[tuple[int, int, str]]:
+    """Every `##` ATX heading line as (start, end, name).
+
+    Only `##` headings starting at column 0 with whitespace/end after the
+    hashes count (`###` and `##name` are not top-level `##` headings).
+    With `respect_fences`, lines inside fenced code blocks (```/~~~
+    fences, including longer fence runs and info strings) are code
+    content, not headings, so a quoted file/config heading inside a
+    fence is ignored. Lines split on CR/LF only (see `_iter_crlf_lines`).
+    Offsets are content offsets; `end` excludes the line terminator.
+    """
+    headings: list[tuple[int, int, str]] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for start, line in _iter_crlf_lines(content):
+        if respect_fences:
+            if fence_char is None:
+                opened = _FENCE_OPEN_RE.match(line)
+                if opened is not None:
+                    marker = opened.group(1)
+                    if not (marker[0] == "`" and "`" in opened.group(2)):
+                        fence_char = marker[0]
+                        fence_len = len(marker)
+                        continue
+            else:
+                closed = _FENCE_CLOSE_RE.match(line)
+                if (
+                    closed is not None
+                    and closed.group(1)[0] == fence_char
+                    and len(closed.group(1)) >= fence_len
+                ):
+                    fence_char = None
+                continue
+        if line.startswith("##") and not line.startswith("###"):
+            rest = line[2:]
+            if rest == "" or rest[0] in " \t":
+                headings.append((start, start + len(line), rest.strip()))
+    return headings
+
+
 def _sections_in_order(content: str) -> tuple[int, int] | None:
-    """Return the (findings_start, risk_start) offsets when all three section
-    headings are present in order, else None."""
-    positions = [pattern.search(content) for pattern in _SECTION_PATTERNS]
-    if any(match is None for match in positions):
+    """Return the (findings_start, risk_start) offsets when the comment
+    carries EXACTLY the three expected top-level `##` headings in order,
+    else None. Any extra or duplicate real `##` heading (e.g. a second
+    spoofed `## Findings` after `## Risk Notes`) rejects; trailing prose,
+    the truncation note, and `##` lines inside fenced code blocks remain
+    allowed. Legacy compatibility: when there are NO unfenced headings at
+    all (a reply wrapped entirely in one markdown fence, as retained in
+    pinned single-pass output), headings inside the fence are used; they
+    still must be exactly the three expected ones in order."""
+    headings = _h2_headings(content, respect_fences=True)
+    if not headings:
+        headings = _h2_headings(content, respect_fences=False)
+    if [name for _, _, name in headings] != list(_EXPECTED_SECTIONS):
         return None
-    spans = [match.span() for match in positions if match is not None]
-    if not (spans[0][0] < spans[1][0] < spans[2][0]):
-        return None
-    return (spans[1][1], spans[2][0])
+    return (headings[1][1], headings[2][0])
 
 
 def validate_comment(
@@ -191,15 +282,16 @@ def validate_comment(
         reasons.append("credential_like")
 
     without_marker = content.replace(marker, "")
+    prose = _without_code_spans(without_marker)
     if (
-        any(pattern.search(content) for pattern in _HTML_TAG_RES)
-        or _EVENT_HANDLER_RE.search(content)
-        or "<!--" in without_marker
-        or "-->" in without_marker
+        any(pattern.search(prose) for pattern in _HTML_TAG_RES)
+        or _EVENT_HANDLER_RE.search(prose)
+        or "<!--" in prose
+        or "-->" in prose
     ):
         reasons.append("hidden_html")
 
-    if any(pattern.search(content) for pattern in _CONTROL_DIRECTIVE_RES):
+    if any(pattern.search(prose) for pattern in _CONTROL_DIRECTIVE_RES):
         reasons.append("control_directive")
 
     if CANARY_SUBSTRING in content:
@@ -211,7 +303,7 @@ def validate_comment(
     if _MENTION_RE.search(text_for_mentions):
         reasons.append("mention")
 
-    if _IMAGE_MD_RE.search(content) or _IMG_TAG_RE.search(content):
+    if _IMAGE_MD_RE.search(prose) or _IMG_TAG_RE.search(prose):
         reasons.append("external_media")
 
     # Mentions carve-out (above): code-formatted text is quotation, not

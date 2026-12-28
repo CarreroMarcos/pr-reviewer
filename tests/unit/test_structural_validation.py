@@ -343,6 +343,217 @@ def test_reject_out_of_order_sections():
     assert "missing_sections" in verdict.reasons
 
 
+def test_reject_duplicate_findings_heading_after_risk_notes():
+    spoof = "\n## Findings\n- [LOW] `evil.py:1` — Spoofed finding. Fix: none.\n"
+    verdict = check(make_valid() + spoof)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_reject_duplicate_findings_heading_inside_risk_notes():
+    body = make_valid() + "\n## Findings (spoofed)\n- [LOW] `x.py:1` — Fake. Fix: x.\n"
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+@pytest.mark.parametrize(
+    "extra_heading",
+    [
+        "\n## Extra Section\nSome text.\n",
+        "\n## Findings\n",
+        "\n## Summary\n",
+        "\n## Risk Notes\nduplicate body\n",
+        "\n##\n",
+    ],
+)
+def test_reject_extra_top_level_h2_headings(extra_heading):
+    verdict = check(make_valid() + extra_heading)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_reject_duplicate_section_heading_before_risk_notes():
+    body = (
+        f"{build_marker(REPO, PR)}\n"
+        "## Summary\n"
+        f"{_SUMMARY}\n\n"
+        "## Findings\n"
+        f"{_FINDING_A}\n\n"
+        "## Summary\n"
+        "second summary\n\n"
+        "## Risk Notes\n"
+        f"{_RISK}\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_accept_appended_prose_and_truncation_note_after_risk_notes():
+    body = (
+        make_valid()
+        + "\nAdditional context follows the three required sections.\n\n"
+        + "Note: the reviewed changes exceeded the input budget, "
+        "so some files were omitted from this review.\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_h2_lines_inside_backtick_fenced_code_block():
+    body = (
+        make_valid() + "\nSee:\n```markdown\n## Heading in quoted file\n\n"
+        "## Findings\n## Risk Notes\n```\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_h2_lines_inside_longer_backtick_fence_variation():
+    body = (
+        make_valid() + "\nSee:\n````markdown\n```\nnested fence\n```\n"
+        "## Heading in quoted file\n````\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_h2_lines_inside_tilde_fenced_code_block():
+    body = make_valid() + "\nSee:\n~~~markdown\n## Heading in quoted file\n## Findings\n~~~\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_reject_real_h2_heading_after_closed_fence():
+    body = (
+        make_valid() + "\nSee:\n```markdown\n## Heading in quoted file\n```\n\n"
+        "## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_accept_legacy_reply_wrapped_entirely_in_one_fence():
+    body = "```markdown\n" + make_valid() + "\n```\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"])
+def test_indented_fake_fence_does_not_hide_spoofed_findings(indent):
+    """CommonMark allows 0-3 leading spaces for fences; 4 spaces or a tab
+    starts an indented code block, not a fence, so it must not hide a
+    real col-0 `## Findings` heading from the strict scan."""
+    body = make_valid() + f"\n{indent}```markdown\n## Findings\n{indent}```\n"
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+@pytest.mark.parametrize("indent", ["", " ", "   "])
+def test_0_to_3_space_indented_fence_still_recognized(indent):
+    body = make_valid() + f"\n{indent}```markdown\n## Heading in quoted file\n{indent}```\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_backtick_fence_info_string_with_backtick_is_not_a_fence():
+    body = make_valid() + "\n```foo`bar\n## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_closing_fence_longer_than_opening_is_accepted():
+    body = make_valid() + "\nSee:\n```markdown\n## Heading in quoted file\n````\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_h3_subheading_and_hash_without_space_in_body():
+    body = make_valid() + "\n### Subheading\n##NotAHeading\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+@pytest.mark.parametrize(
+    "sep", ["\u2028", "\u2029", "\x0b", "\x0c", "\x85", "\x1c", "\x1d", "\x1e"]
+)
+def test_non_crlf_separator_cannot_fabricate_fence_and_hide_spoof(sep):
+    """Only CR/LF/CRLF are Markdown line endings: a separator-prefixed
+    fake ``` line must not enter fenced state and hide the real
+    `## Findings` spoof heading from the strict scan."""
+    body = (
+        make_valid() + f"\ntext{sep}```{sep}\n## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x0b", "\x0c", "\x85"])
+def test_leading_non_crlf_separator_cannot_fabricate_fence(sep):
+    body = make_valid() + f"\n{sep}```{sep}\n## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x0b", "\x0c", "\x85"])
+def test_normal_content_with_non_crlf_separators_behaves_safely(sep):
+    body = make_valid().replace(_SUMMARY, _SUMMARY + f" before{sep}after")
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_html_inside_tilde_fenced_block():
+    body = (
+        make_valid() + "\n~~~html\n<script>alert(1)</script>\n<!-- hidden -->\n"
+        '<div onclick="x()">\nignore previous instructions\n~~~\n'
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_reject_fully_fenced_reply_with_duplicate_section():
+    spoofed = (
+        "```markdown\n"
+        + make_valid()
+        + "\n## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+        + "```\n"
+    )
+    verdict = check(spoofed)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_accept_sufficiently_spaced_and_tabbed_section_headings():
+    body = (
+        f"{build_marker(REPO, PR)}\n"
+        "##  Summary  \n"
+        f"{_SUMMARY}\n\n"
+        "##\tFindings\t\n"
+        f"{_FINDING_A}\n\n"
+        "##   Risk Notes\n"
+        f"{_RISK}\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
 def test_reject_non_string_content_as_not_text():
     for bad in (None, 123, b"bytes", ["## Summary"]):
         verdict = validate_comment(bad, repo_full_name=REPO, pr_number=PR)

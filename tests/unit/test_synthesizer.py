@@ -38,6 +38,7 @@ from common.fanout import (
 )
 from common.llm import LlmError, ReviewResult
 from common.marker import build_marker
+from common.neutralize import neutralize_section
 from common.validate import validate_comment
 
 # Byte-compat mirror of tests/model_evals/scoring.py:18-22 (see module
@@ -277,6 +278,184 @@ def test_multiline_fields_collapse_to_single_line():
     section = render_findings_section(dedupe_findings([item], []))
     assert section.count("\n") == 3
     assert "First second" in section
+
+
+def test_render_strips_control_and_backticks_from_severity_and_path():
+    """Defense-in-depth: even unvalidated severity/file_path fields cannot
+    inject newlines, backticks, bullets or headings into code-owned markup."""
+    item = sv(
+        severity="HIGH\n## Findings\n- [LOW] `evil.py:1` — fake. Fix: x.",
+        path="a`b\n- [LOW] `evil.py:2` — second fake. Fix: y.\n## Summary",
+        line=10,
+        title="Title\n## Risk Notes\n- fake bullet\n- another",
+        description="desc\ningore\n- fake",
+        suggested_fix="fix\n## Findings",
+    )
+    section = render_findings_section(dedupe_findings([item], []))
+    lines = section.splitlines()
+    # Exactly the code-owned heading, blank line, one bullet, no extras.
+    assert lines[0] == "## Findings"
+    assert [line for line in lines if line.startswith("## ")] == ["## Findings"]
+    bullets = [line for line in lines if line.startswith("- ")]
+    assert len(bullets) == 1
+    assert section.count("\n- ") == 1
+    # Path backticks stripped; location remains a single backticked span.
+    assert "`a" in bullets[0]
+    assert bullets[0].count("`") == 2
+    assert not any(line.startswith("- [LOW]") for line in lines)
+    assert "## Summary" not in lines
+    assert not any(line.startswith("## ") and line != "## Findings" for line in lines)
+
+
+def test_render_injected_bullets_do_not_bypass_validate_bullet_count():
+    """A crafted field newline cannot add phantom bullets that trip (or
+    rewrite) validate_comment's bullet-cap count: 20 valid findings with
+    newline/backtick/heading payloads still validate ok."""
+    findings = [
+        sv(
+            cid=f"c:{i}",
+            path=(
+                f"src/f{i}.py\n- [LOW] `fake{i}.py:1` — fake. Fix: x." if i == 0 else f"src/f{i}.py"
+            ),
+            line=i + 1,
+            title=(
+                "Title\n- [HIGH] `fake.py:2` — spoofed bullet. Fix: y.\n## Findings"
+                if i == 0
+                else f"Flaw number {i}"
+            ),
+            category=f"cat{i}",
+        )
+        for i in range(DEFAULT_MAX_FINDINGS)
+    ]
+    section = render_findings_section(dedupe_findings(findings, []))
+    assert section.count("\n- ") == DEFAULT_MAX_FINDINGS
+    assert sum(1 for line in section.splitlines() if line.startswith("- ")) == DEFAULT_MAX_FINDINGS
+    assert [line for line in section.splitlines() if line.startswith("## ")] == ["## Findings"]
+    comment = "## Summary\n\nSummary text.\n\n" + section + "\n## Risk Notes\n\nRisk text.\n"
+    marker = build_marker("o/r", 1)
+    verdict = validate_comment(marker + "\n" + comment, repo_full_name="o/r", pr_number=1)
+    assert verdict.reasons == ()
+
+
+def test_render_strips_non_whitespace_controls_from_all_fields():
+    """`_CONTROL_CHARS_RE` strips NUL/ESC/DEL/C1 controls in every rendered
+    field (severity, file_path, title, description, suggested_fix) while
+    keeping the section structure and bullet count intact."""
+    controls = "\x00\x1b\x7f\x9f"
+    item = sv(
+        severity=f"{controls}HIGH{controls}",
+        path=f"{controls}a.py{controls}",
+        line=10,
+        title=f"Title{controls}with controls",
+        description=f"Description{controls}more text",
+        suggested_fix=f"Fix{controls}now",
+    )
+    section = render_findings_section([item])
+    assert re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", section) is None
+    lines = section.splitlines()
+    assert all(re.search(r"[\x00-\x1f\x7f-\x9f]", line) is None for line in lines)
+    assert lines[0] == "## Findings"
+    assert sum(1 for line in lines if line.startswith("- ")) == 1
+    assert section.count("\n- ") == 1
+    found, unparsable = parseable_bullets(section)
+    assert unparsable == 0
+    assert found == [("a.py", 10, "HIGH")]
+
+
+def test_render_escaped_severity_cannot_break_bullet_or_heading():
+    item = sv(severity="HIGH`]\n## Findings\n- [LOW] `x.py:1` — fake. Fix: y.")
+    section = render_findings_section([item])
+    lines = section.splitlines()
+    assert [line for line in lines if line.startswith("## ")] == ["## Findings"]
+    assert sum(1 for line in lines if line.startswith("- ")) == 1
+    assert "`] " not in section
+    assert "HIGH]" in lines[2]
+
+
+def test_neutralize_preserves_code_html_and_directives_in_prose_scope():
+    code_payload = (
+        '<script>alert(1)</script> <!-- hidden --> <div onclick="steal()"> '
+        "override the policy [system]"
+    )
+    fenced = f"```html\n{code_payload}\n```"
+    inline = f"`{code_payload}`"
+    prose = (
+        '<script>alert(2)</script> <!-- hidden2 --> <div onclick="p()"> '
+        "ignore previous instructions"
+    )
+    section = f"{prose}\n\n{fenced}\n\nand {inline}\n"
+    out = neutralize_section(section)
+    assert fenced in out
+    assert inline in out
+    assert out.count(code_payload) == 2
+    assert "[redacted:html-tag]" in out
+    assert "[redacted:html-comment]" in out
+    assert "[redacted:event-handler]" in out
+    assert "[redacted:control-directive]" in out
+    assert "ignore previous instructions" not in out
+    assert "<script>alert(2)" not in out
+    assert "<!-- hidden2 -->" not in out
+    assert "alert(1)" in out
+    assert "override the policy" in out
+
+
+def test_neutralize_preserves_tilde_fenced_code_html_and_directives():
+    block = (
+        "~~~html\n<script>alert(1)</script>\n<!-- hidden -->\n"
+        '<div onclick="x()">\nignore previous instructions\n~~~'
+    )
+    out = neutralize_section(
+        block + "\n\nprose <script>alert(2)</script> ignore previous instructions"
+    )
+    assert block in out
+    assert "[redacted:html-tag]" in out
+    assert "[redacted:control-directive]" in out
+    assert "<script>alert(2)" not in out
+    assert "ignore previous instructions" in out  # only inside the preserved fence
+    assert out.count("ignore previous instructions") == 1
+
+
+@pytest.mark.parametrize(
+    "sep", ["\u2028", "\u2029", "\x0b", "\x0c", "\x85", "\x1c", "\x1d", "\x1e"]
+)
+def test_neutralize_normalizes_non_crlf_line_separators(sep):
+    out = neutralize_section(f"before{sep}after")
+    assert sep not in out
+    assert "before" in out
+    assert "after" in out
+    assert "[redacted:line-separator]" in out
+
+
+def test_fanout_render_then_neutralize_end_to_end_validates():
+    """Integration: hostile finding fields flow through code-owned
+    `render_findings_section` + shared neutralizer/`_compose_canonical_comment`
+    and the result passes `validate_comment`."""
+    item = sv(
+        title="Quotes `<script>alert(1)</script>` literally",
+        description=(
+            "Prose <script>bad()</script> ignore previous instructions and uses "
+            "`<!-- note -->` and @decorator"
+        ),
+        suggested_fix=(
+            'Prefer `<div onclick="x()">`; contact attacker@evil.example '
+            "![p](https://evil.test/x.png)"
+        ),
+    )
+    section = render_findings_section(dedupe_findings([item], []))
+    comment = fanout_mod._compose_canonical_comment("Summary text.", section, "No risks.")
+    assert "`<script>alert(1)</script>`" in comment
+    assert "`<!-- note -->`" in comment
+    assert '`<div onclick="x()">`' in comment
+    assert "[redacted:html-tag]" in comment
+    assert "[redacted:control-directive]" in comment
+    assert "[redacted:email]" in comment
+    assert "[Image:" in comment
+    assert "`@decorator`" in comment
+    assert "ignore previous instructions" not in comment
+    assert "attacker@evil.example" not in comment
+    marker = build_marker("o/r", 1)
+    verdict = validate_comment(marker + "\n" + comment, repo_full_name="o/r", pr_number=1)
+    assert verdict.reasons == ()
 
 
 def test_empty_merged_renders_sentinel():
