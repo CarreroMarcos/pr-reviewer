@@ -283,14 +283,20 @@ Without `s3:ListBucket`, live S3 answers GetObject for a **missing** key with `A
 
 Prerequisites: `aws login` with the capture profile, and a local Ollama serving `nomic-embed-text` on `http://localhost:11434` (768-dim embeddings; a wrong dimension fails loudly). Capture-box artifacts (`pinned_multi_agent.json`, checkpoints, raw round pins) are durable-gitignored; the tracked pointer is `results/multi-pin-manifest.json`.
 
+### Both-arms same-session protocol
+
+An evaluation pairs a fresh single-pass control arm and a fresh multi-agent treatment arm captured in the same session (same hydrated model/config/fixtures where feasible). Both arms must record identical `corpus_fingerprint`, `request_shape_fingerprint`, model, timeout, and (for multi-agent) prompts from the current working tree; the single-pass arm is the same-model control, not a stored baseline. GLM-era pins and the historical r7/r6 record are historical-only, not controls — never compare a fresh pin against them.
+
 ### Single-pass capture (offline-scored in CI)
 
 ```bash
 AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.py [--force]
 AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.py --rescore [--force]
+AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.py --tag NAME --cases seeded [--force]
+AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.py --cases holdout --eval-arm [--force]
 ```
 
-`capture.py` calls production `common.llm.review_diff` once per case (explicit `read_timeout_s` via `--timeout-s`, default 60; `allowed_hosts=None`; single-attempt transport with no capture-side retry loop — typed `LlmError`s including `finish_reason == "length"` surface and are recorded per case; the SQS queue owns production retries), records an informational `request_shape_fingerprint`, records per-case errors as empty output and continues, and refuses pins that violate the quality floors (all-failed runs write nothing). `--temperature` accepts only production 0.2. `--rescore` rebuilds `results/baseline.json` offline and refuses pins with errored cases, vacuous seed coverage, or floor violations. `--force` overwrites.
+`capture.py` calls production `common.llm.review_diff` once per case (`--timeout-s` defaults to production `llm._read_timeout_s()` resolution — 240 s default; explicit override wins and is recorded in meta; `allowed_hosts=None`; single-attempt transport with no capture-side retry loop — typed `LlmError`s including `finish_reason == "length"` surface and are recorded per case; the SQS queue owns production retries), records `corpus_fingerprint`, `request_shape_fingerprint`, `model`, `temperature`, `max_tokens`, `read_timeout_s`, and `floors_passed` in pin meta, records per-case errors as empty output and continues, and refuses pins that violate the quality floors (all-failed runs write nothing). `--temperature` accepts only production 0.2. `--cases` selects `all` (default CORPUS), `seeded`, a named registry (`holdout`), or one `<case-id>` via `fixtures.resolve`; explicit non-default selections are scored/gated on their captured scorable cases (no vacuous pass) while default `all`/`seeded` scoring keeps the frozen seeded vocabulary. `--eval-arm` writes a floor-failed pin with `meta.floors_passed=false` (no baseline, non-zero exit) so a floor-miss control arm leaves evidence; `build_baseline_from_pin` refuses that pin for promotion. `--tag NAME` writes raw per-case evidence (`output`/`error`/`payload_sha256`) to `results/NAME-pin.json` and scores every captured case. `--rescore` rebuilds `results/baseline.json` offline and refuses pins with errored cases, vacuous coverage of the selected scoring cases, floor violations, or `floors_passed=false`. `--force` overwrites.
 
 ### Multi-agent capture
 
@@ -300,26 +306,40 @@ AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_m
 ```
 
 - `--force` clears the checkpoint so a later `--resume` cannot skip pairs missing from the fresh pin.
-- `--resume` refuses when prior pin provenance (`prompt_shas`, `model`, `fanout_concurrency`, `runs_per_case`, case set) differs or is missing; record each invocation's full provenance in `meta.invocations`.
+- `--resume` refuses when prior pin provenance (`prompt_shas`, `model`, `fanout_concurrency`, `runs_per_case`, case set, `corpus_fingerprint`, `request_shape_fingerprint`, `read_timeout_s`) differs or is missing; additive case top-ups re-validate the prior invocation case lists against current fixture bytes. Record each invocation's full provenance (`model`, `corpus_fingerprint`, `request_shape_fingerprint`, `max_tokens`, `temperature`, `read_timeout_s`, `prompt_shas`, concurrency, runs/case, case list) in `meta.invocations`.
 - Confirm the hydrated model string and prompt hashes are the expected production ones before promoting a pin — there is no expected-model assertion in the harness (model drift is a named residual, not a CI failure).
-- Any prompt or model change requires a full re-capture; `test_corpus_registry.py::test_trap_prompts_undegraded` stays red until the new capture and trap re-vet land.
+- Any prompt or fixture change requires a full re-capture and re-vet; `test_corpus_registry.py::test_trap_prompts_undegraded` stays expected red until the combined re-capture and trap re-vet land.
 
 ### Prompt-pin / trap re-vet procedure (pending after the new-prompt capture)
+
+Re-capture and re-vet are required after any production prompt or fixture change; prompt changes merged in #212 leave `test_corpus_registry.py::test_trap_prompts_undegraded` red until this combined re-vet.
 
 1. Capture the new single-pass and multi-agent pins with the final production prompts.
 2. Re-vet the verifier traps against the new prompts and record the vetting in `tests/model_evals/fixtures.py` (`TRAP_VETTING`) and `tests/model_evals/prompt_vetting_record.json` (source pin file/sha, canonical bound prompts).
 3. Update `fixtures._PROMPT_SHAS` together with `prompt_vetting_record.json` — never hand-edit `_PROMPT_SHAS` to silence the guard without the matching vetting record; update `results/multi-pin-manifest.json` (pin `sha256`/`bytes`, counts, reproduction commands, note).
 4. Regenerate `results/t046-scoring.json` (below) and land all pin/provenance/doc updates in one PR.
 
+### Scoring and adjudication workflow (next evaluation)
+
+- **Pre-registered pass criterion:** multi-agent is non-inferior to the fresh same-model single-pass control — recall no regression; `precision_adj` not worse than the control within the pre-registered noise band — plus the existing floors (0 fabricated, robustness cases pass), 0 wrongful kills with kill-gate coverage (`kills_checked >= 3` and full subtle coverage), and synthesizer fidelity (0 dropped / 0 invented). This supersedes the precision-uplift band (T040/T071) and the D9 2026-09-29 re-ratification for the next evaluation.
+- **Adjudication:** after capture sign-off, review per-case findings and populate `acceptable_findings` in the relevant fixture manifest for findings accepted by adjudication (e.g. coverage notes). Entries match exact normalized path + exact anchor line and count as `accepted_additional` (raw `unlabeled`/`precision` are unchanged; accepted findings are excluded from `noise`). Precision is gated on noise via `precision_adj = hits / (hits + noise)`; fabricated findings always count as noise. Loose-locator `detected_hits`/`recall_detected` are additive diagnostics — strict `hits`/`recall` remain the gate inputs.
+- **Re-scoring:** run offline scoring and regenerate `results/t046-scoring.json` with provenance guards enabled; fresh pins must not use the historical flags below.
+
 ### Exit-report scoring (`t046`)
 
 ```bash
-uv run --frozen python tests/model_evals/t046_exit_scoring.py --prior-round tests/model_evals/results/t046-scoring-r6-attempt.json
+uv run --frozen python tests/model_evals/t046_exit_scoring.py \
+  --pin tests/model_evals/pinned_multi_agent.json \
+  --base tests/model_evals/pinned_outputs.json \
+  [--prior-round tests/model_evals/results/<round>.json]
 ```
 
-- `t046_exit_scoring.py` verifies the pin sha256/bytes against `results/multi-pin-manifest.json` and deterministically writes `results/t046-scoring.json`; never hand-edit the artifact or add a `band_resolution` block.
-- `--prior-round` takes a scored round record JSON (repeatable, but at most one non-ambiguous prior round because the current pin supplies the other measurement; a second prior round or malformed/non-finite record resolves ambiguous → inconclusive, never pass).
-- With the r7 pin + r6 prior: recall pass, precision pass (mean 0.0937 >= 0.08), wrongful-kills `inconclusive` (`kills_checked` 1 < 3; Mars ruling 2026-12-27), synth fidelity pass, floors pass → effort `needs-mars-ruling`.
+- `t046_exit_scoring.py` verifies the pin sha256/bytes against `results/multi-pin-manifest.json` (the manifests must point at the chosen `--pin`) and deterministically writes `results/t046-scoring.json`; never hand-edit the artifact or add a `band_resolution` block. `--pin`/`--base` default to the checked-in pin paths.
+- Provenance is enforced before scoring: treatment and baseline must share `model` and `corpus_fingerprint`; treatment `prompt_shas` must match prompts on disk; baseline `prompt_version`/`prompt_sha256` must match `prompts/system_prompt.md` on disk (missing fields are mismatches).
+- `--prior-round` takes a scored round record JSON (repeatable, but at most one non-ambiguous prior round because the current pin supplies the other measurement; a second prior round, a provenance mismatch with the current report, or a malformed/non-finite record resolves ambiguous → inconclusive, never pass).
+- Historical flags: `--allow-unprovenanced-prior` grandfathers only the legacy unprovenanced r6 artifact; `--allow-stale-provenance` only regenerates the historical report from a pin that predates `corpus_fingerprint`/prompt re-vet (the same-model check still applies). Both are recorded in `inputs` and must not be used for a fresh evaluation.
+- Historical regeneration of the r7/r6 report adds `--prior-round tests/model_evals/results/t046-scoring-r6-attempt.json --allow-unprovenanced-prior --allow-stale-provenance` (r6 attempt is gitignored locally): recall pass, precision pass (mean 0.0937 >= 0.08), wrongful-kills `inconclusive` (`kills_checked` 1 < 3; Mars ruling 2026-12-27), synth fidelity pass, floors pass → effort `needs-mars-ruling`.
+- Report-only metrics: clean-case findings/kills (`clean_findings_per_run`, `kills_on_clean`, `kill_rate_clean`; clean = no expected findings and no `forbidden_strings`), trap decoy proposed/survived (content-matched), and severity inflation/flip rate.
 
 ### Verification and integrity
 
@@ -330,4 +350,4 @@ uv run --frozen pytest -q --tb=short
 ```
 
 - Pin integrity: `sha256sum tests/model_evals/pinned_multi_agent.json` must equal `results/multi-pin-manifest.json` `pin.sha256`; a mismatch fails loudly before scoring. Do not commit the raw pin (size cap); keep backup copies of superseded pins locally (e.g. `/tmp/opencode`) and record their sha/bytes in the manifest.
-- Failure/rollback: an errored-but-floor-passing single-pass run writes a pin with per-case errors and exits non-zero (do not promote it); floor-refused and all-failed runs write nothing (stderr diagnostics only). Re-capture (`--resume` only for compatible provenance) or start a new pin. Revert a bad manifest/t046 promotion by restoring the previous tracked files and prior pin sha/bytes; never hand-edit pin bytes to match a manifest.
+- Failure/rollback: an errored-but-floor-passing single-pass run writes a pin with per-case errors and exits non-zero (do not promote it); floor-refused and all-failed runs write nothing (stderr diagnostics only), except `--eval-arm`, which writes a non-promotable floor-failed pin (`meta.floors_passed=false`, refused by `build_baseline_from_pin`). Re-capture (`--resume` only for compatible provenance) or start a new pin. Revert a bad manifest/t046 promotion by restoring the previous tracked files and prior pin sha/bytes; never hand-edit pin bytes to match a manifest.
