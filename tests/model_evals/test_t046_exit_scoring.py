@@ -577,13 +577,11 @@ def test_main_allow_unprovenanced_prior_flag_recorded_in_inputs(tmp_path, monkey
 # --- A5 --pin / --base ---------------------------------------------------
 
 
-def test_main_honors_custom_pin_and_base_paths(tmp_path, monkeypatch):
-    _wire_main_fixtures(tmp_path, monkeypatch)
+def _write_alt_pin_base(tmp_path, name="alt"):
     pin, base = _fixture_pin()
-    alt_pin = tmp_path / "alt-pin.json"
-    alt_base = tmp_path / "alt-base.json"
-    alt_manifest = tmp_path / "alt-manifest.json"
-    alt_out = tmp_path / "alt-out.json"
+    alt_pin = tmp_path / f"{name}-pin.json"
+    alt_base = tmp_path / f"{name}-base.json"
+    alt_manifest = tmp_path / f"{name}-manifest.json"
     alt_pin.write_text(json.dumps(pin))
     alt_base.write_text(json.dumps(base))
     alt_bytes = alt_pin.read_bytes()
@@ -592,10 +590,17 @@ def test_main_honors_custom_pin_and_base_paths(tmp_path, monkeypatch):
             {"pin": {"sha256": hashlib.sha256(alt_bytes).hexdigest(), "bytes": len(alt_bytes)}}
         )
     )
+    return alt_pin, alt_base, alt_manifest
+
+
+def test_main_honors_custom_pin_manifest_and_base_paths(tmp_path, monkeypatch):
+    _wire_main_fixtures(tmp_path, monkeypatch)
+    alt_pin, alt_base, alt_manifest = _write_alt_pin_base(tmp_path)
+    alt_out = tmp_path / "alt-out.json"
     # Default PIN/BASE/MANIFEST point nowhere useful; explicit args must win.
     monkeypatch.setattr(t046, "PIN", tmp_path / "missing-pin.json")
     monkeypatch.setattr(t046, "BASE", tmp_path / "missing-base.json")
-    monkeypatch.setattr(t046, "MANIFEST", alt_manifest)
+    monkeypatch.setattr(t046, "MANIFEST", tmp_path / "missing-manifest.json")
     monkeypatch.setattr(t046, "OUT", alt_out)
     prior = tmp_path / "prior.json"
     prior.write_text(json.dumps(_prior(0.0, 0.10, provenance=_provenance())))
@@ -603,6 +608,8 @@ def test_main_honors_custom_pin_and_base_paths(tmp_path, monkeypatch):
         [
             "--pin",
             str(alt_pin),
+            "--manifest",
+            str(alt_manifest),
             "--base",
             str(alt_base),
             "--prior-round",
@@ -612,6 +619,28 @@ def test_main_honors_custom_pin_and_base_paths(tmp_path, monkeypatch):
     result = json.loads(alt_out.read_text())
     assert result["inputs"]["baseline_cases"] == 1
     assert result["verdicts"]["precision"] == "pass"
+
+
+def test_main_custom_pin_with_mismatched_manifest_fails(tmp_path, monkeypatch):
+    _wire_main_fixtures(tmp_path, monkeypatch)
+    alt_pin, alt_base, _alt_manifest = _write_alt_pin_base(tmp_path)
+    alt_out = tmp_path / "alt-out.json"
+    wrong_manifest = tmp_path / "wrong-manifest.json"
+    wrong_manifest.write_text(json.dumps({"pin": {"sha256": "0" * 64, "bytes": 1}}))
+    monkeypatch.setattr(t046, "OUT", alt_out)
+    # Manifest references different pin bytes -> must fail even with explicit args.
+    with pytest.raises(SystemExit, match="pin integrity failure"):
+        t046.main(
+            [
+                "--pin",
+                str(alt_pin),
+                "--manifest",
+                str(wrong_manifest),
+                "--base",
+                str(alt_base),
+            ]
+        )
+    assert not alt_out.exists()
 
 
 def test_main_default_pin_and_base_unchanged(tmp_path, monkeypatch):
@@ -885,6 +914,56 @@ def test_severity_pairing_same_distance_prefers_expected_severity_and_non_covera
         }
         out = t046.build_result(local, base)
         assert out["metrics"]["severity_inflation_medium_to_high"] == 0, label
+
+
+def test_severity_pairing_global_nearest_assignment_beats_manifest_order():
+    """Two expected defects share candidate neighborhood; global closest-pair
+    assignment (not manifest-order greedy) assigns candidate X (line 12,
+    HIGH) to the closer defect B (line 12, expected HIGH), leaving A (line
+    11, expected MEDIUM) to take Y (line 13, MEDIUM) -> no inflation, even
+    though manifest-order greedy would hand X to A and report MEDIUM->HIGH."""
+    pin, base = _fixture_pin()
+    manifest = {
+        "expected_findings": [
+            {"path": "m.py", "line": 11, "severity": "MEDIUM", "hint": "a"},
+            {"path": "m.py", "line": 12, "severity": "HIGH", "hint": "b"},
+        ],
+        "changed_paths": ["m.py"],
+    }
+    cands = [
+        {
+            "candidate_id": "x",
+            "path": "m.py",
+            "line": 12,
+            "severity": "HIGH",
+            "title": "defect",
+            "description": "d",
+        },
+        {
+            "candidate_id": "y",
+            "path": "m.py",
+            "line": 13,
+            "severity": "MEDIUM",
+            "title": "defect",
+            "description": "d",
+        },
+    ]
+
+    def build(candidate_runs):
+        local = json.loads(json.dumps(pin))
+        local["cases"]["sev"] = {
+            "manifest": manifest,
+            "runs": [
+                _run(idx, comment=_comment_for(manifest), candidates=runs)
+                for idx, runs in enumerate(candidate_runs)
+            ],
+        }
+        return t046.build_result(local, base)
+
+    forward = build([cands, cands])
+    reversed_candidates = build([list(reversed(cands)), list(reversed(cands))])
+    assert forward["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert reversed_candidates["metrics"]["severity_inflation_medium_to_high"] == 0
 
 
 def test_expected_severities_has_no_positional_mispairing():

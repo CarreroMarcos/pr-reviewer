@@ -61,7 +61,8 @@ def verify_pin(pin_path: Path | str | None = None, manifest_path: Path | str | N
     got_sha = hashlib.sha256(raw).hexdigest()
     if got_sha != expected["sha256"] or len(raw) != expected["bytes"]:
         raise SystemExit(
-            f"pin integrity failure: sha256 {got_sha[:12]}... / {len(raw)} bytes"
+            f"pin integrity failure for {Path(pin_path)} against manifest "
+            f"{Path(manifest_path)}: sha256 {got_sha[:12]}... / {len(raw)} bytes"
             f" != manifest {expected['sha256'][:12]}... / {expected['bytes']} bytes"
         )
 
@@ -276,12 +277,14 @@ def _severity_metrics(cases: Mapping) -> tuple[int, float]:
     of the scoring.py severity fields. Candidate severities are uppercased;
     missing severity is treated as unknown (not HIGH / not a flip by itself).
 
-    Pairing is order-insensitive: per expected defect the closest-line
-    candidate wins (ties broken by expected-severity agreement, then by
-    stable candidate content fields — never input-list order). Coverage-
-    note-like candidates are skipped when a non-coverage candidate matches
-    the same defect, so test-gap severity noise cannot mask the defect's
-    reported severity.
+    Pairing is a global closest-pair assignment per run (not per-defect
+    greedy in manifest order): every eligible candidate-defect pair is
+    ranked by line distance, then expected-severity agreement, then stable
+    candidate content fields, and assigned closest-first only when both
+    the defect and candidate are still free. This is deterministic and
+    invariant to both candidate list order and manifest defect order.
+    Coverage-note-like candidates are skipped for a defect when that
+    defect has any non-coverage candidate in range.
     """
     inflation = 0
     eligible = 0
@@ -295,16 +298,16 @@ def _severity_metrics(cases: Mapping) -> tuple[int, float]:
         per_defect: list[list[str | None]] = [[] for _ in expected]
         for run in case.get("runs", []):
             candidates = run.get("candidates", [])
-            used: set[int] = set()
+            # pair = (expected_index, cand_index, candidate, distance, reported)
+            pools: list[list[tuple[int, int, Mapping, int, str | None]]] = []
             for index, item in enumerate(expected):
                 want_path = scoring.normalize_path(str(item.get("path", "")))
                 want_line = item.get("line")
                 if not isinstance(want_line, int) or isinstance(want_line, bool):
+                    pools.append([])
                     continue
-                eligible_candidates: list[tuple[int, Mapping, int, str | None]] = []
+                eligible_candidates: list[tuple[int, int, Mapping, int, str | None]] = []
                 for cand_index, candidate in enumerate(candidates):
-                    if cand_index in used:
-                        continue
                     got_path, got_line = mas._norm_finding(candidate)
                     if got_path != want_path or got_line is None:
                         continue
@@ -312,32 +315,41 @@ def _severity_metrics(cases: Mapping) -> tuple[int, float]:
                     if distance > scoring.LINE_WINDOW:
                         continue
                     reported = _normalize_severity(candidate.get("severity"))
-                    eligible_candidates.append((cand_index, candidate, distance, reported))
-                if not eligible_candidates:
-                    continue
+                    eligible_candidates.append((index, cand_index, candidate, distance, reported))
                 non_coverage = [
-                    entry for entry in eligible_candidates if not _is_coverage_note(entry[1])
+                    entry for entry in eligible_candidates if not _is_coverage_note(entry[2])
                 ]
-                pool = non_coverage or eligible_candidates
+                pools.append(non_coverage or eligible_candidates)
+
+            def pair_key(pair, expected_sev=expected_sev):
+                index, cand_index, candidate, distance, reported = pair
                 want_sev = expected_sev[index]
+                severity_rank = 0 if want_sev is not None and reported == want_sev else 1
+                return (
+                    distance,
+                    severity_rank,
+                    reported or "",
+                    str(candidate.get("candidate_id") or ""),
+                    str(candidate.get("title") or ""),
+                    str(candidate.get("description") or ""),
+                    index,
+                    cand_index,
+                )
 
-                def sort_key(entry, want_sev=want_sev):
-                    cand_index, candidate, distance, reported = entry
-                    severity_rank = 0 if want_sev is not None and reported == want_sev else 1
-                    return (
-                        distance,
-                        severity_rank,
-                        reported or "",
-                        str(candidate.get("candidate_id") or ""),
-                        str(candidate.get("title") or ""),
-                        str(candidate.get("description") or ""),
-                        cand_index,
-                    )
-
-                cand_index, _candidate, _distance, reported = min(pool, key=sort_key)
-                used.add(cand_index)
+            all_pairs = [pair for pool in pools for pair in pool]
+            assigned_defects: set[int] = set()
+            assigned_candidates: set[int] = set()
+            assigned_reports: dict[int, str | None] = {}
+            for pair in sorted(all_pairs, key=pair_key):
+                index, cand_index, _candidate, _distance, reported = pair
+                if index in assigned_defects or cand_index in assigned_candidates:
+                    continue
+                assigned_defects.add(index)
+                assigned_candidates.add(cand_index)
+                assigned_reports[index] = reported
+            for index, reported in assigned_reports.items():
                 per_defect[index].append(reported)
-                if want_sev == "MEDIUM" and reported == "HIGH":
+                if expected_sev[index] == "MEDIUM" and reported == "HIGH":
                     inflation += 1
         for observations in per_defect:
             known = [sev for sev in observations if sev is not None]
@@ -658,6 +670,14 @@ def main(argv: list[str] | None = None) -> None:
         help="multi-agent pin path (default: pinned_multi_agent.json)",
     )
     parser.add_argument(
+        "--manifest",
+        default=None,
+        metavar="PATH",
+        help=(
+            "pin integrity manifest paired with --pin (default: results/multi-pin-manifest.json)"
+        ),
+    )
+    parser.add_argument(
         "--base",
         default=None,
         metavar="PATH",
@@ -681,8 +701,9 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     pin_path = Path(args.pin) if args.pin is not None else Path(PIN)
+    manifest_path = Path(args.manifest) if args.manifest is not None else Path(MANIFEST)
     base_path = Path(args.base) if args.base is not None else Path(BASE)
-    verify_pin(pin_path, MANIFEST)
+    verify_pin(pin_path, manifest_path)
     # Pin the scorer's nearest-rank p95 contract: a future mas.p95
     # refactor that would silently move every percentile in the report
     # must fail loudly here (SystemExit, not assert — must survive -O).
