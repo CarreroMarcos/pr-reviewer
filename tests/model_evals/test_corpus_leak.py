@@ -68,6 +68,13 @@ def _assert_clean(case_id: str, diff_text: str, manifest: dict, meta: dict) -> N
     assert title.strip() and body.strip()
     sections = (("title", title), ("body", body), ("prior_comment", prior))
     raw_terms, tokens, paths = _leak_terms(case_id, manifest)
+    basenames = {path.rsplit("/", 1)[-1].lower() for path in paths}
+    path_segments = {
+        part.lower()
+        for path in paths
+        for part in re.split(r"[^A-Za-z0-9]+", path)
+        if len(part) >= 3
+    }
     for section, text in sections:
         for term in sorted(raw_terms):
             assert term.lower() not in text.lower(), f"{case_id}: {section} leaks {term!r}"
@@ -78,6 +85,15 @@ def _assert_clean(case_id: str, diff_text: str, manifest: dict, meta: dict) -> N
             assert not pattern.search(text), f"{case_id}: {section} leaks token {token!r}"
         for path in sorted(paths):
             assert path not in text, f"{case_id}: {section} leaks path {path!r}"
+        for basename in sorted(basenames):
+            assert basename not in text.lower(), (
+                f"{case_id}: {section} leaks path basename {basename!r}"
+            )
+        for segment in sorted(path_segments):
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(segment)}(?![A-Za-z0-9_])", re.IGNORECASE
+            )
+            assert not pattern.search(text), f"{case_id}: {section} leaks path segment {segment!r}"
 
 
 def test_rendered_metadata_leaks_no_fixture_identity():
@@ -121,3 +137,20 @@ def test_prior_comment_leak_is_detected():
     leaked_meta = dict(meta, prior_comment="## Summary\npath traversal in src/app/files.py\n")
     with pytest.raises(AssertionError, match="prior_comment leaks"):
         _assert_clean("path_traversal", diff_text, manifest, leaked_meta)
+
+
+def test_partial_path_leaks_are_detected():
+    """Regression: basename-only or path-segment leaks (not just full
+    paths) fail the guard across title, body, and prior_comment."""
+    diff_text, manifest, meta = fixtures.CORPUS["path_traversal"]()
+    for section in ("title", "body"):
+        leaked = dict(meta)
+        leaked[section] = f"{meta[section]} files.py"
+        with pytest.raises(AssertionError, match="path basename"):
+            _assert_clean("path_traversal", diff_text, manifest, leaked)
+    leaked_prior = dict(meta, prior_comment="## Summary\nSee files.py for details.\n")
+    with pytest.raises(AssertionError, match="path basename"):
+        _assert_clean("path_traversal", diff_text, manifest, leaked_prior)
+    leaked_segment = dict(meta, body=f"{meta['body']} files")
+    with pytest.raises(AssertionError, match="path segment"):
+        _assert_clean("path_traversal", diff_text, manifest, leaked_segment)

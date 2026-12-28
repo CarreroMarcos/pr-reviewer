@@ -13,14 +13,20 @@ alter CORPUS counts (20 non-trap / 24 total / 18 defects).
 """
 
 import ast
+import hashlib
+import json
 from pathlib import Path
 
 import fixtures
 import holdout_fixtures
 import multi_agent_scoring as mas
 import pytest
+import scoring
 
 _EVAL_DIR = Path(fixtures.__file__).resolve().parent
+# Pre-lane-C multi_agent_scoring.py (base HEAD 8b11b53) lacks the
+# wrongful_kills_verdict API; only this exact file content may skip.
+_BASE_SCORING_MODULE_SHA256 = "2bbaf6f56c2c7cb2a28ed5dfc48aa507a28b786d5ab4035fc4b2aec2cc62a0f5"
 
 # Literal transcription of the 12 pre-growth seed specs (independent of
 # the implementation list they must equal — a rename breaks loudly here).
@@ -400,6 +406,33 @@ def test_trap_finding_gate_metadata_and_kill_candidates():
         )
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "stale single-pass trap pins captured under old leaky titles; "
+        "zero-finding trap assertion enforced after new-prompt recapture"
+    ),
+)
+def test_single_pass_pinned_trap_outputs_have_zero_findings():
+    """Residual made explicit: pinned_outputs.json still carries findings
+    for the verifier traps (captured before the neutral-title fix). Once a
+    new-prompt recapture yields zero trap findings this strict xfail
+    XPASS-fails, forcing removal of the marker and making the zero-finding
+    trap assertion live."""
+    pinned = json.loads((_EVAL_DIR / "pinned_outputs.json").read_text(encoding="utf-8"))
+    offending = {}
+    for case_id in fixtures.TRAP_IDS:
+        output = pinned["cases"][case_id]["output"]
+        _, manifest, _ = fixtures.CORPUS[case_id]()
+        metrics = scoring.score_output(case_id, output, manifest)
+        if metrics.findings_count != 0 or metrics.fabricated != 0:
+            offending[case_id] = {
+                "findings_count": metrics.findings_count,
+                "fabricated": metrics.fabricated,
+            }
+    assert not offending, f"stale trap pins have findings: {offending}"
+
+
 def _synthetic_trap_run(case_id: str, run_index: int = 0) -> dict:
     candidate_id = f"k{run_index}"
     return {
@@ -417,13 +450,23 @@ def test_kill_gate_accepts_trap_candidates_synthetic():
     """Synthetic kill-gate scoring over KILL_GATE_TRAP_CANDIDATES (lane C
     prerequisite): passing coverage (kills_checked >= 3 + full subtle
     coverage) passes; short kill count or incomplete subtle coverage is
-    inconclusive; a wrongful kill fails. Skips cleanly on branches without
-    lane C's wrongful_kills_verdict API."""
+    inconclusive; a wrongful kill fails. Skips cleanly only when
+    multi_agent_scoring.py matches the pinned pre-lane-C base sha256;
+    any other content missing wrongful_kills_verdict fails loudly."""
     gate = getattr(mas, "wrongful_kills_verdict", None)
     if gate is None:
-        pytest.skip(
-            "lane C prerequisite: multi_agent_scoring.wrongful_kills_verdict "
-            "not present on this branch (base HEAD)"
+        current_sha = hashlib.sha256(
+            (_EVAL_DIR / "multi_agent_scoring.py").read_bytes()
+        ).hexdigest()
+        if current_sha == _BASE_SCORING_MODULE_SHA256:
+            pytest.skip(
+                "lane C prerequisite: base-HEAD multi_agent_scoring.py "
+                f"(sha256 {_BASE_SCORING_MODULE_SHA256[:12]}...) predates "
+                "wrongful_kills_verdict"
+            )
+        assert callable(gate), (
+            "multi_agent_scoring.py differs from pinned base revision "
+            f"(sha256 {current_sha}) but lacks callable wrongful_kills_verdict"
         )
     trap_ids = list(fixtures.TRAP_IDS)[:3]
     manifests: dict[str, dict] = {}
