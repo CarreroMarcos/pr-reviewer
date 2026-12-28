@@ -659,7 +659,7 @@ def _candidate_is_decoy(cand: Mapping, signature: set[str], phrases: list[str]) 
         return True
     if not signature:
         return False
-    needed = min(len(signature), 3 if len(signature) > 3 else 2)
+    needed = len(signature) if len(signature) <= 3 else 3
     return len(signature & _content_tokens(title)) >= needed
 
 

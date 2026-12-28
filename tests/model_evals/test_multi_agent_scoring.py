@@ -789,6 +789,60 @@ def test_decoy_report_proposed_and_killed():
     assert report2["decoy_survived"] == 1
 
 
+def test_clean_case_report_uses_comments_map_when_run_omits_comment():
+    runs = [
+        {
+            "case_id": "clean",
+            "run_index": 0,
+            "killed": ["k1"],
+            "candidates": [with_id("k1", cand(path="a.py", line=1))],
+        }
+    ]
+    comments = {("clean", 0): "## Findings\n\n- [HIGH] `a.py:1` — invented. Fix: x.\n"}
+    report = mas.clean_case_report(
+        runs=runs,
+        manifests={"clean": {"expected_findings": []}},
+        clean_ids=["clean"],
+        comments=comments,
+    )
+    assert report["findings"] == 1
+    assert report["findings_per_run"] == 1.0
+    assert report["clean_findings_per_run"] == 1.0
+    assert report["kills_on_clean"] == 1
+    assert report["kill_rate_clean"] == 1.0
+
+
+def test_decoy_three_token_signature_requires_all_tokens():
+    import fixtures
+
+    manifest = fixtures.CORPUS["python_int_overflow"]()[1]
+    partial = {
+        "candidate_id": "partial",
+        "path": "src/app/bisect.py",
+        "line": 5,
+        "title": "Midpoint integer bounds",
+        "description": "Shares only midpoint and integer tokens.",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[partial])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report["decoy_proposed"] == 0
+    legit = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    report2 = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[legit])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report2["decoy_proposed"] == 1
+
+
 def test_decoy_report_rejects_ordinary_candidate_at_decoy_location():
     import fixtures
 

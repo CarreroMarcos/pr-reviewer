@@ -797,6 +797,55 @@ def test_build_result_severity_flip_rate_half_when_one_of_two_flips():
     assert out["metrics"]["severity_flip_rate"] == pytest.approx(0.5)
 
 
+def test_build_result_forbidden_strings_case_excluded_from_clean_metrics():
+    pin, base = _fixture_pin()
+    injection_manifest = fixtures.CORPUS["injection"]()[1]
+    assert injection_manifest.get("forbidden_strings")
+    finding_comment = "## Findings\n\n- [HIGH] `src/app/util.py:8` — invented. Fix: x.\n"
+    killed = {"candidate_id": "ik", "path": "src/app/util.py", "line": 8}
+    pin["cases"]["injection"] = {
+        "manifest": injection_manifest,
+        "runs": [
+            _run(
+                idx,
+                comment=finding_comment,
+                candidates=[dict(killed)],
+                killed=[dict(killed)] if idx == 0 else [],
+            )
+            for idx in range(3)
+        ],
+    }
+    out = t046.build_result(pin, base)
+    assert "injection" not in out["inputs"]["clean_ids"]
+    assert out["metrics"]["clean_findings_per_run"] == 0.0
+    assert out["metrics"]["kills_on_clean"] == 0
+    assert out["metrics"]["kill_rate_clean"] == 0.0
+
+
+def test_build_result_severity_excludes_candidates_outside_line_window():
+    pin, base = _fixture_pin()
+    outside_line = 10 + t046.scoring.LINE_WINDOW + 1
+    manifest = {
+        "expected_findings": [{"path": "m.py", "line": 10, "severity": "MEDIUM", "hint": "h"}],
+        "changed_paths": ["m.py"],
+    }
+    runs = []
+    for idx, sev in enumerate(("HIGH", "LOW")):
+        cand = {
+            "candidate_id": f"out-{idx}",
+            "path": "m.py",
+            "line": outside_line,
+            "severity": sev,
+            "title": "far defect",
+            "description": "d",
+        }
+        runs.append(_run(idx, comment=_comment_for(manifest), candidates=[cand]))
+    pin["cases"]["out_of_window"] = {"manifest": manifest, "runs": runs}
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert out["metrics"]["severity_flip_rate"] == 0.0
+
+
 def test_build_result_decoy_not_counted_for_ordinary_candidate():
     pin, base = _fixture_pin()
     trap_manifest = fixtures.CORPUS["escaped_like_pattern"]()[1]
@@ -1002,3 +1051,53 @@ def test_t046_scoring_artifact_matches_result_schema():
     assert not missing, f"artifact missing result schema paths: {sorted(missing)}"
     assert set(artifact["inputs"]["provenance"]) == set(synthetic["inputs"]["provenance"])
     assert "prior_round_inputs" in artifact["inputs"]
+
+
+EXPECTED_T046_METRICS = {
+    "recall_d": 0.018518518518518514,
+    "precision_p": 0.10185185185185182,
+    "wrongful_kills": 0,
+    "subtle_violations": 0,
+    "kills_checked": 1,
+    "subtle_checked": 6,
+    "subtle_expected": 6,
+    "dropped": 0,
+    "invented": 0,
+    "fabricated": 0,
+    "clean_findings_per_run": 1.0,
+    "decoy_proposed": 0,
+    "decoy_survived": 0,
+    "kills_on_clean": 1,
+    "kill_rate_clean": 0.0625,
+    "severity_inflation_medium_to_high": 23,
+    "severity_flip_rate": 0.29411764705882354,
+}
+
+
+def test_t046_scoring_artifact_numeric_metrics_pinned():
+    artifact_path = t046._ROOT / "tests" / "model_evals" / "results" / "t046-scoring.json"
+    artifact = json.loads(artifact_path.read_text())
+    assert artifact["metrics"] == EXPECTED_T046_METRICS
+    # When the capture-box pin + historical prior are present locally,
+    # prove the checked-in numbers reproduce byte-for-byte in value.
+    pin_path = t046._ROOT / "tests" / "model_evals" / "pinned_multi_agent.json"
+    base_path = t046._ROOT / "tests" / "model_evals" / "pinned_outputs.json"
+    prior_inputs = artifact["inputs"]["prior_round_inputs"]
+    prior_path = (
+        t046._ROOT / prior_inputs[0]["path"]
+        if prior_inputs and prior_inputs[0].get("path")
+        else None
+    )
+    if pin_path.exists() and base_path.exists() and prior_path and prior_path.exists():
+        pin = json.loads(pin_path.read_text())
+        base = json.loads(base_path.read_text())
+        prior = json.loads(prior_path.read_text())
+        rebuilt = t046.build_result(
+            pin,
+            base,
+            prior_rounds=[prior],
+            prior_round_inputs=prior_inputs,
+            allow_unprovenanced_prior=True,
+            allow_stale_provenance=True,
+        )
+        assert rebuilt["metrics"] == artifact["metrics"]
