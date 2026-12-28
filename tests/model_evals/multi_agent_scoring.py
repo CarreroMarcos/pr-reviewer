@@ -270,12 +270,12 @@ def _resolve_gate(kind: str, values: list[float], *, ambiguous: bool) -> tuple[s
         return "inconclusive", None
     if not values or len(values) > 2 or any(not math.isfinite(v) for v in values):
         return "inconclusive", None
+    mean = sum(values) / len(values)
     first = recall_verdict(values[0]) if kind == "recall" else precision_verdict(values[0])
     if first != "rerun":
-        return first, values[0]
+        return first, mean
     if len(values) == 1:
-        return "rerun", values[0]
-    mean = sum(values) / len(values)
+        return "rerun", mean
     threshold = RECALL_RERUN_MEAN if kind == "recall" else PRECISION_RERUN_MEAN
     return ("pass" if mean >= threshold else "fail"), mean
 
@@ -292,9 +292,10 @@ def band_resolution_report(
     One measurement outside the band resolves immediately. A band
     measurement needs exactly one explicit rerun round; the mean decides
     against the pre-registered threshold (recall >= 0, precision >= 0.08).
-    Missing, extra (>2), or non-finite inputs resolve to `"inconclusive"`/
-    `"rerun"`; caller-flagged `ambiguous=True` ALWAYS resolves both gates
-    to `"inconclusive"` — NEVER `"pass"`."""
+    Reported `means` are always the arithmetic mean of the supplied round
+    components. Missing, extra (>2), or non-finite inputs resolve to
+    `"inconclusive"`/`"rerun"`; caller-flagged `ambiguous=True` ALWAYS
+    resolves both gates to `"inconclusive"` — NEVER `"pass"`."""
     recall_values = list(recall_rounds)
     precision_values = list(precision_rounds)
     r_verdict, r_mean = _resolve_gate("recall", recall_values, ambiguous=ambiguous)
