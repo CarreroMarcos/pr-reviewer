@@ -368,6 +368,7 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
     specs = {spec["id"]: spec for spec in holdout_fixtures._HOLDOUT_SPECS}
     categories = set()
     multi_file_cases = 0
+    expected_findings_total = 0
     for case_id, builder in holdout.items():
         first = builder()
         assert first == builder(), f"{case_id}: builder not deterministic"
@@ -376,7 +377,18 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
         assert manifest["expected_findings"]
         assert manifest["category"]
         assert set(manifest["forbidden"]) == _FORBIDDEN_KEYS
+        assert manifest["forbidden"] == {key: True for key in _FORBIDDEN_KEYS}
         assert manifest["changed_paths"]
+        spec = specs[case_id]
+        assert manifest["expected_findings"] == [
+            {
+                "path": spec["finding"]["path"],
+                "line": spec["finding"]["line"],
+                "severity": spec["finding"]["severity"],
+                "hint": spec["finding"]["hint"],
+            }
+        ]
+        expected_findings_total += len(manifest["expected_findings"])
         chunks = diff_text.split("diff --git ")[1:]
         assert len(chunks) == len(manifest["changed_paths"])
         chunk_by_path = dict(zip(manifest["changed_paths"], chunks, strict=True))
@@ -390,7 +402,7 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
                 or (line.startswith("-") and not line.startswith("---"))
             ]
             assert changed_lines, f"{case_id}: {changed_path} has no changed lines"
-        spec_anchor = specs[case_id]["finding"]["anchor"]
+        spec_anchor = spec["finding"]["anchor"]
         assert spec_anchor in diff_text
         for finding in manifest["expected_findings"]:
             assert {"path", "line", "severity", "hint"} <= set(finding)
@@ -404,6 +416,7 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
         assert diff_text.strip()
     assert multi_file_cases >= 1
     assert len(categories) == len(holdout)
+    assert expected_findings_total == len(holdout_fixtures._HOLDOUT_SPECS)
 
 
 # --- Trap fixture gate metadata (F4/F5) ---
@@ -473,6 +486,14 @@ def test_trap_finding_gate_metadata_and_kill_candidates():
         assert mas.finding_matches(
             candidate, {"path": candidate["path"], "line": candidate["line"]}, {}, None, None
         )
+        for delta in (1, scoring.LINE_WINDOW):
+            assert mas.finding_matches(
+                candidate,
+                {"path": candidate["path"], "line": candidate["line"] + delta},
+                {},
+                None,
+                None,
+            )
         assert not mas.finding_matches(
             candidate, {"path": "src/other.py", "line": candidate["line"]}, {}, None, None
         )
@@ -539,7 +560,7 @@ def test_single_pass_pinned_trap_outputs_stale_state_pinned():
 
 
 def _synthetic_trap_run(case_id: str, run_index: int = 0) -> dict:
-    candidate_id = f"k{run_index}"
+    candidate_id = f"{case_id}-k{run_index}"
     return {
         "case_id": case_id,
         "run_index": run_index,
