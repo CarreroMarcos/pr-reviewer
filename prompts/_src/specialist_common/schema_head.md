@@ -1,4 +1,4 @@
-## Output contract (closed JSON schema, HLD-004 §6)
+## Output contract (closed JSON schema)
 
 Emit exactly one JSON object:
 
