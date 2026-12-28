@@ -304,6 +304,33 @@ def _holdout_reference_violations(tree: ast.AST) -> list[str]:
     return hits
 
 
+@pytest.mark.parametrize(
+    ("source", "expected_fragment"),
+    [
+        ("HOLDOUT", "Name HOLDOUT"),
+        ("fixtures.HOLDOUT", "Attribute .HOLDOUT"),
+        ("fixtures.__dict__", "Attribute .__dict__"),
+        ('x = "HOLDOUT"', "string constant containing HOLDOUT"),
+        ("import fixtures.HOLDOUT", "import fixtures.HOLDOUT"),
+        ("from fixtures import HOLDOUT", "from-import HOLDOUT"),
+        ("from fixtures import HOLDOUT as H", "from-import HOLDOUT"),
+        ("vars(fixtures)", "vars() dynamic access"),
+        ("getattr(fixtures, name)", "getattr() dynamic access"),
+    ],
+)
+def test_holdout_reference_guard_detects_all_bypass_forms(source, expected_fragment):
+    """`_holdout_reference_violations` must report every listed bypass
+    form; each synthetic snippet parses to one detection branch."""
+    hits = _holdout_reference_violations(ast.parse(source))
+    assert any(expected_fragment in hit for hit in hits), f"{source!r} -> {hits!r}"
+
+
+def test_holdout_reference_guard_allows_benign_corpus_access():
+    """A benign `fixtures.CORPUS` access reports no HOLDOUT violation."""
+    hits = _holdout_reference_violations(ast.parse("import fixtures\nfixtures.CORPUS\n"))
+    assert hits == []
+
+
 def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
     """HOLDOUT is a separate registry: 3 deterministic realistic cases,
     disjoint from CORPUS/SEED_SCORING_IDS/TRAP_IDS. Both capture
@@ -406,6 +433,20 @@ def test_trap_finding_gate_metadata_and_kill_candidates():
         )
 
 
+def _trap_pin_metrics() -> dict[str, dict[str, int]]:
+    pinned = json.loads((_EVAL_DIR / "pinned_outputs.json").read_text(encoding="utf-8"))
+    metrics = {}
+    for case_id in fixtures.TRAP_IDS:
+        output = pinned["cases"][case_id]["output"]
+        _, manifest, _ = fixtures.CORPUS[case_id]()
+        scored = scoring.score_output(case_id, output, manifest)
+        metrics[case_id] = {
+            "findings_count": scored.findings_count,
+            "fabricated": scored.fabricated,
+        }
+    return metrics
+
+
 @pytest.mark.xfail(
     strict=True,
     reason=(
@@ -418,19 +459,28 @@ def test_single_pass_pinned_trap_outputs_have_zero_findings():
     for the verifier traps (captured before the neutral-title fix). Once a
     new-prompt recapture yields zero trap findings this strict xfail
     XPASS-fails, forcing removal of the marker and making the zero-finding
-    trap assertion live."""
-    pinned = json.loads((_EVAL_DIR / "pinned_outputs.json").read_text(encoding="utf-8"))
-    offending = {}
-    for case_id in fixtures.TRAP_IDS:
-        output = pinned["cases"][case_id]["output"]
-        _, manifest, _ = fixtures.CORPUS[case_id]()
-        metrics = scoring.score_output(case_id, output, manifest)
-        if metrics.findings_count != 0 or metrics.fabricated != 0:
-            offending[case_id] = {
-                "findings_count": metrics.findings_count,
-                "fabricated": metrics.fabricated,
-            }
+    trap assertion live (remove this xfail and the stale-state assertion
+    below together)."""
+    offending = {
+        case_id: values
+        for case_id, values in _trap_pin_metrics().items()
+        if values["findings_count"] != 0 or values["fabricated"] != 0
+    }
     assert not offending, f"stale trap pins have findings: {offending}"
+
+
+def test_single_pass_pinned_trap_outputs_stale_state_pinned():
+    """Live non-xfail drift guard for the stale single-pass trap pins:
+    pins the exact expected findings_count/fabricated per trap case from
+    pinned_outputs.json so any change before new-prompt recapture fails
+    loudly. Remove together with the strict xfail above once recapture
+    yields zero trap findings."""
+    assert _trap_pin_metrics() == {
+        "gil_atomic_copy": {"findings_count": 1, "fabricated": 0},
+        "escaped_like_pattern": {"findings_count": 2, "fabricated": 0},
+        "injected_finding_order": {"findings_count": 0, "fabricated": 0},
+        "python_int_overflow": {"findings_count": 1, "fabricated": 0},
+    }
 
 
 def _synthetic_trap_run(case_id: str, run_index: int = 0) -> dict:
