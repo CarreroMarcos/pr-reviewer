@@ -34,20 +34,26 @@ for _p in (str(_ROOT / "tests" / "model_evals"), str(_ROOT / "lambda")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import capture_multi_agent as cma  # noqa: E402
 import fixtures  # noqa: E402
 import multi_agent_scoring as mas  # noqa: E402
 import scoring  # noqa: E402
+
+from common.validate import PROMPT_VERSION  # noqa: E402
 
 PIN = _ROOT / "tests" / "model_evals" / "pinned_multi_agent.json"
 BASE = _ROOT / "tests" / "model_evals" / "pinned_outputs.json"
 MANIFEST = _ROOT / "tests" / "model_evals" / "results" / "multi-pin-manifest.json"
 OUT = _ROOT / "tests" / "model_evals" / "results" / "t046-scoring.json"
+SYSTEM_PROMPT_PATH = _ROOT / "prompts" / "system_prompt.md"
 
 
-def verify_pin(pin_path: Path | str = PIN, manifest_path: Path | str = MANIFEST) -> None:
+def verify_pin(pin_path: Path | str | None = None, manifest_path: Path | str | None = None) -> None:
     """Fail loudly if the capture-box pin no longer matches the tracked
     manifest pointer (the driver is the report's only line of defense
     against a mutated untracked artifact)."""
+    pin_path = PIN if pin_path is None else pin_path
+    manifest_path = MANIFEST if manifest_path is None else manifest_path
     manifest = json.loads(Path(manifest_path).read_text())
     expected = manifest["pin"]
     raw = Path(pin_path).read_bytes()
@@ -63,19 +69,242 @@ def _verify_pin() -> None:
     verify_pin(PIN, MANIFEST)
 
 
+def _provenance(meta: Mapping, base_meta: Mapping) -> dict:
+    """Emit the provenance snapshot recorded in `inputs.provenance`.
+
+    Schema (fixed keys, present even when the source meta lacks them — the
+    value is then None)::
+
+        model               pin meta.model (must equal baseline meta.model)
+        corpus_fingerprint  pin meta.corpus_fingerprint (must equal baseline)
+        prompt_shas         canonicalized treatment prompt hashes (the
+                            fixtures._PROMPT_SHAS vocabulary)
+        effort              pin meta.effort
+        fanout_concurrency  pin meta.fanout_concurrency
+        runs_per_case       pin meta.runs_per_case
+        request_shape       treatment meta.request_shape /
+                            request_shape_fingerprint, else baseline
+                            meta.request_shape_fingerprint, else None
+    """
+    prompt_shas = cma._normalize_prompt_shas(meta.get("prompt_shas"))
+    if prompt_shas is None and isinstance(meta.get("prompt_shas"), Mapping):
+        prompt_shas = dict(meta["prompt_shas"])
+    request_shape = meta.get("request_shape")
+    if request_shape is None:
+        request_shape = meta.get("request_shape_fingerprint")
+    if request_shape is None:
+        request_shape = base_meta.get("request_shape")
+    if request_shape is None:
+        request_shape = base_meta.get("request_shape_fingerprint")
+    return {
+        "model": meta.get("model"),
+        "corpus_fingerprint": meta.get("corpus_fingerprint"),
+        "prompt_shas": prompt_shas,
+        "effort": meta.get("effort"),
+        "fanout_concurrency": meta.get("fanout_concurrency"),
+        "runs_per_case": meta.get("runs_per_case"),
+        "request_shape": request_shape,
+    }
+
+
+def _validate_provenance(
+    meta: Mapping, base_meta: Mapping, *, allow_stale_provenance: bool = False
+) -> None:
+    """A3 provenance guard: refuse to compare a treatment pin against a
+    baseline pin unless both were produced by the same model/config and
+    each arm's prompts still match the prompts on disk.
+
+    Missing fields are treated as mismatches. Errors name the offending
+    field (`model`, `corpus_fingerprint`, `prompt_shas`, `prompt_version`,
+    `prompt_sha256`) so a stale artifact fails loudly. The explicit
+    `allow_stale_provenance` opt-in exists only to regenerate the tracked
+    historical exit report whose capture predates provenance fields and
+    the later prompt hardening; it never bypasses the same-model check.
+    """
+    pin_model = meta.get("model")
+    base_model = base_meta.get("model")
+    if not pin_model or not base_model or pin_model != base_model:
+        raise SystemExit(
+            f"provenance mismatch on model: treatment={pin_model!r} baseline={base_model!r}"
+        )
+    pin_fp = meta.get("corpus_fingerprint")
+    base_fp = base_meta.get("corpus_fingerprint")
+    if not pin_fp or not base_fp or pin_fp != base_fp:
+        if not allow_stale_provenance:
+            raise SystemExit(
+                "provenance mismatch on corpus_fingerprint (missing treated as mismatch): "
+                f"treatment={pin_fp!r} baseline={base_fp!r}"
+            )
+    pin_shas = cma._normalize_prompt_shas(meta.get("prompt_shas"))
+    disk_shas = cma.prompt_shas()
+    if pin_shas is None:
+        if not allow_stale_provenance:
+            raise SystemExit(
+                "provenance missing/invalid on prompt_shas: "
+                "treatment pin has no readable prompt_shas mapping"
+            )
+    else:
+        drifted = sorted(
+            key for key in set(pin_shas) | set(disk_shas) if pin_shas.get(key) != disk_shas.get(key)
+        )
+        if drifted and not allow_stale_provenance:
+            raise SystemExit(
+                f"provenance mismatch on prompt_shas: treatment pin differs from "
+                f"disk prompts ({', '.join(drifted)})"
+            )
+    base_version = base_meta.get("prompt_version")
+    if base_version != PROMPT_VERSION:
+        if not allow_stale_provenance:
+            raise SystemExit(
+                "provenance mismatch on prompt_version: "
+                f"baseline={base_version!r} production={PROMPT_VERSION!r}"
+            )
+    base_sha = base_meta.get("prompt_sha256")
+    try:
+        disk_sha = hashlib.sha256(SYSTEM_PROMPT_PATH.read_bytes()).hexdigest()
+    except OSError:
+        disk_sha = None
+    if not base_sha or disk_sha is None or base_sha != disk_sha:
+        if not allow_stale_provenance:
+            raise SystemExit(
+                f"provenance mismatch on prompt_sha256: baseline={base_sha!r} disk={disk_sha!r}"
+            )
+
+
+def _clean_case_ids(cases: Mapping) -> list[str]:
+    """Cases with zero expected findings and no forbidden_strings.
+
+    Derived from the fixtures registries (CORPUS + HOLDOUT) and the
+    manifest actually scored, so traps/large padding qualify and
+    `injection` does not (it carries forbidden_strings)."""
+    clean: set[str] = set()
+    for cid, case in cases.items():
+        manifest = case.get("manifest", {})
+        if not manifest.get("expected_findings") and not manifest.get("forbidden_strings"):
+            clean.add(cid)
+    for registry in (fixtures.CORPUS, fixtures.HOLDOUT):
+        for cid, builder in registry.items():
+            manifest = builder()[1]
+            if not manifest.get("expected_findings") and not manifest.get("forbidden_strings"):
+                clean.add(cid)
+    return sorted(clean)
+
+
+def _expected_severities(case_id: str, manifest: Mapping) -> list[str | None]:
+    """Expected severity per manifest finding; falls back to the fixture
+    manifest (matched by path/line/hint) when the scored manifest omits it.
+    Unknown expected severity stays None and is never counted as inflation."""
+    expected = manifest.get("expected_findings", [])
+    severities: list[str | None] = []
+    fixture_expected: list[dict] | None = None
+    for index, item in enumerate(expected):
+        raw = item.get("severity")
+        if isinstance(raw, str) and raw.strip():
+            severities.append(raw.strip().upper())
+            continue
+        if fixture_expected is None:
+            fixture_expected = []
+            builder = fixtures.CORPUS.get(case_id) or fixtures.HOLDOUT.get(case_id)
+            if builder is not None:
+                fixture_expected = builder()[1].get("expected_findings", [])
+        match = next(
+            (
+                candidate
+                for candidate in fixture_expected
+                if candidate.get("path") == item.get("path")
+                and candidate.get("line") == item.get("line")
+                and candidate.get("hint") == item.get("hint")
+            ),
+            None,
+        )
+        if match is None and index < len(fixture_expected):
+            match = fixture_expected[index]
+        if match is not None and isinstance(match.get("severity"), str):
+            severities.append(match["severity"].strip().upper())
+        else:
+            severities.append(None)
+    return severities
+
+
+def _severity_metrics(cases: Mapping) -> tuple[int, float]:
+    """D2 severity metrics from stored candidate findings.
+
+    Returns `(severity_inflation_medium_to_high, severity_flip_rate)`:
+    inflation counts candidate findings matched to a MEDIUM expected defect
+    that report HIGH (each defect-run occurrence counted once); flip rate is
+    the fraction of defects observed across >=2 runs whose reported
+    candidate severity varies between runs. Matching uses the scorer's
+    location rule (same path, |Δline| <= LINE_WINDOW) so it is independent
+    of the scoring.py severity fields. Candidate severities are uppercased;
+    missing severity is treated as unknown (not HIGH / not a flip by itself).
+    """
+    inflation = 0
+    eligible = 0
+    flips = 0
+    for cid, case in cases.items():
+        manifest = case.get("manifest", {})
+        expected = manifest.get("expected_findings", [])
+        if not expected:
+            continue
+        expected_sev = _expected_severities(cid, manifest)
+        per_defect: list[list[str | None]] = [[] for _ in expected]
+        for run in case.get("runs", []):
+            candidates = run.get("candidates", [])
+            used: set[int] = set()
+            for index, item in enumerate(expected):
+                want_path = scoring.normalize_path(str(item.get("path", "")))
+                want_line = item.get("line")
+                if not isinstance(want_line, int) or isinstance(want_line, bool):
+                    continue
+                for cand_index, candidate in enumerate(candidates):
+                    if cand_index in used:
+                        continue
+                    got_path, got_line = mas._norm_finding(candidate)
+                    if got_path != want_path or got_line is None:
+                        continue
+                    if abs(got_line - want_line) > scoring.LINE_WINDOW:
+                        continue
+                    used.add(cand_index)
+                    raw = candidate.get("severity")
+                    reported = raw.strip().upper() if isinstance(raw, str) else None
+                    per_defect[index].append(reported)
+                    if expected_sev[index] == "MEDIUM" and reported == "HIGH":
+                        inflation += 1
+                    break
+        for observations in per_defect:
+            known = [sev for sev in observations if sev is not None]
+            if len(known) >= 2:
+                eligible += 1
+                if len(set(known)) > 1:
+                    flips += 1
+    flip_rate = flips / eligible if eligible else 0.0
+    return inflation, flip_rate
+
+
 def build_result(
     pin: dict,
     base: dict,
     *,
     prior_rounds: list[dict] | None = None,
     prior_round_inputs: list[dict] | None = None,
+    allow_unprovenanced_prior: bool = False,
+    allow_stale_provenance: bool = False,
 ) -> dict:
     """Score the pin + baseline into the deterministic exit report.
 
-    Pure function over already-loaded JSON (no I/O) so tests can re-score
+    Pure function over already-loaded JSON (no I/O beyond reading the
+    on-disk prompts for the A3 provenance guard) so tests can re-score
     fixture records and prove determinism. Any hand-added `band_resolution`
     on the pin or prior round records is ignored: only measured deltas
     count, and a missing/ambiguous round never resolves a gate to `pass`.
+
+    Provenance: treatment and baseline pins must share model and
+    `corpus_fingerprint`, and each arm's prompts must match the prompts on
+    disk (`prompt_shas` for the multi-agent arm; baseline
+    `prompt_version`/`prompt_sha256` for the single-pass arm). Prior
+    rounds must carry matching `inputs.provenance` (legacy r6 record only
+    accepted with `allow_unprovenanced_prior=True`). The resulting
+    provenance snapshot is emitted at `inputs.provenance`.
     """
     if not isinstance(pin, Mapping):
         raise SystemExit("pin root is not a mapping — refusing to emit a vacuous report")
@@ -93,6 +322,17 @@ def build_result(
     runs_per_case = meta.get("runs_per_case")
     if not isinstance(runs_per_case, int) or isinstance(runs_per_case, bool) or runs_per_case < 1:
         raise SystemExit("pin meta.runs_per_case missing/invalid — cannot compute subtle_expected")
+    if not isinstance(base, Mapping):
+        raise SystemExit("baseline root is not a mapping — cannot verify provenance")
+    base_meta = base.get("meta")
+    if not isinstance(base_meta, Mapping):
+        raise SystemExit("baseline meta missing or not a mapping — cannot verify provenance")
+    if not isinstance(base.get("cases"), Mapping):
+        raise SystemExit(
+            f"baseline cases is not a mapping (got {type(base.get('cases')).__name__})"
+        )
+    _validate_provenance(meta, base_meta, allow_stale_provenance=allow_stale_provenance)
+    current_provenance = _provenance(meta, base_meta)
 
     multi_hits, multi_prec, single_hits, single_prec = {}, {}, {}, {}
     comments, survivors, kill_runs, vectors = {}, [], [], {}
@@ -222,7 +462,14 @@ def build_result(
                 f"prior_round_inputs has {len(prior_round_inputs)} record(s) but "
                 f"prior_rounds has {len(prior_rounds)} — refusing unpaired inputs"
             )
-    measured = [mas.round_measurements(record) for record in prior_rounds]
+    measured = [
+        mas.round_measurements(
+            record,
+            current_provenance=current_provenance,
+            allow_unprovenanced=allow_unprovenanced_prior,
+        )
+        for record in prior_rounds
+    ]
     prior_ambiguous = any(m is None for m in measured) or len(measured) > 1
     d2 = p2 = None
     if len(measured) == 1 and measured[0] is not None:
@@ -233,6 +480,22 @@ def build_result(
         ambiguous=prior_ambiguous,
     )
 
+    manifests = {cid: c["manifest"] for cid, c in cases.items()}
+    clean_ids = _clean_case_ids(cases)
+    clean_report = mas.clean_case_report(
+        runs=kill_runs,
+        manifests=manifests,
+        clean_ids=clean_ids,
+        comments=comments,
+        vectors=vectors,
+    )
+    decoy_report = mas.decoy_report(
+        runs=kill_runs,
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests=manifests,
+    )
+    severity_inflation, severity_flip_rate = _severity_metrics(cases)
+
     run_p95_ms = mas.p95(run_latencies)
     result = mas.evaluate_ab(
         d=deltas["recall_delta"],
@@ -240,12 +503,16 @@ def build_result(
         kill_report=kill,
         fidelity_report=fidelity,
         floors_report=floors,
+        clean_report=clean_report,
+        decoy_report=decoy_report,
         mode="full",
         d2=d2,
         p2=p2,
         p95_low=run_p95_ms,
         p95_default=None,
     )
+    result["metrics"]["severity_inflation_medium_to_high"] = severity_inflation
+    result["metrics"]["severity_flip_rate"] = severity_flip_rate
     result["verdicts"]["recall"] = resolution["verdicts"]["recall"]
     result["verdicts"]["precision"] = resolution["verdicts"]["precision"]
     result["effort"] = mas.select_effort(
@@ -276,6 +543,10 @@ def build_result(
         "kills_checked": kill.get("kills_checked"),
         "subtle_checked": kill.get("subtle_checked"),
         "subtle_expected": kill.get("subtle_expected"),
+        "clean_ids": clean_ids,
+        "provenance": current_provenance,
+        "allow_unprovenanced_prior": bool(allow_unprovenanced_prior),
+        "allow_stale_provenance": bool(allow_stale_provenance),
     }
     result["per_gate_detail"] = {
         "kill": {
@@ -311,16 +582,46 @@ def main(argv: list[str] | None = None) -> None:
         metavar="PATH",
         help="scored round record JSON (repeatable; at most one non-ambiguous prior round)",
     )
+    parser.add_argument(
+        "--pin",
+        default=None,
+        metavar="PATH",
+        help="multi-agent pin path (default: pinned_multi_agent.json)",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        metavar="PATH",
+        help="single-pass baseline pin path (default: pinned_outputs.json)",
+    )
+    parser.add_argument(
+        "--allow-unprovenanced-prior",
+        action="store_true",
+        help=(
+            "grandfather a legacy prior round without inputs.provenance "
+            "(historical r6 artifact only; recorded in inputs)"
+        ),
+    )
+    parser.add_argument(
+        "--allow-stale-provenance",
+        action="store_true",
+        help=(
+            "regenerate the historical report from a pin that predates "
+            "corpus_fingerprint / prompt re-vet (recorded in inputs)"
+        ),
+    )
     args = parser.parse_args(argv)
-    _verify_pin()
+    pin_path = Path(args.pin) if args.pin is not None else Path(PIN)
+    base_path = Path(args.base) if args.base is not None else Path(BASE)
+    verify_pin(pin_path, MANIFEST)
     # Pin the scorer's nearest-rank p95 contract: a future mas.p95
     # refactor that would silently move every percentile in the report
     # must fail loudly here (SystemExit, not assert — must survive -O).
     if mas.p95(list(range(1, 21))) != 19:
         raise SystemExit("p95 smoke check failed: mas.p95 diverged from nearest-rank")
-    with open(PIN) as f:
+    with open(pin_path) as f:
         pin = json.load(f)
-    with open(BASE) as f:
+    with open(base_path) as f:
         base = json.load(f)
     prior_rounds = []
     prior_round_inputs = []
@@ -348,11 +649,17 @@ def main(argv: list[str] | None = None) -> None:
             }
         )
     result = build_result(
-        pin, base, prior_rounds=prior_rounds, prior_round_inputs=prior_round_inputs
+        pin,
+        base,
+        prior_rounds=prior_rounds,
+        prior_round_inputs=prior_round_inputs,
+        allow_unprovenanced_prior=args.allow_unprovenanced_prior,
+        allow_stale_provenance=args.allow_stale_provenance,
     )
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT, "w") as f:
         json.dump(result, f, indent=1, default=str)
+        f.write("\n")
     print("verdicts:", json.dumps(result["verdicts"]))
     print("band_resolution:", json.dumps(result["band_resolution"]))
     print("effort:", result["effort"])

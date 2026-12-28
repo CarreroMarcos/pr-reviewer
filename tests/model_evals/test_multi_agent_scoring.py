@@ -681,4 +681,176 @@ def test_round_measurements_malformed_and_alias():
     for record in ([], None, "x"):
         assert mas.round_measurements(record) is None
     assert mas.round_measurements({"metrics": {"recall_d": True, "precision_p": 0.1}}) is None
-    assert mas.round_measurements({"d": 0.1, "p": 0.2}) == (0.1, 0.2)
+    # Legacy records without inputs.provenance are rejected by default.
+    assert mas.round_measurements({"d": 0.1, "p": 0.2}) is None
+    assert mas.round_measurements({"d": 0.1, "p": 0.2}, allow_unprovenanced=True) == (0.1, 0.2)
+
+
+def test_round_measurements_requires_matching_provenance():
+    provenance = {"model": "m", "corpus_fingerprint": "fp", "prompt_shas": {"verifier": "a"}}
+    record = {
+        "metrics": {"recall_d": 0.1, "precision_p": 0.2},
+        "inputs": {"provenance": provenance},
+    }
+    assert mas.round_measurements(record) == (0.1, 0.2)
+    assert mas.round_measurements(record, current_provenance=dict(provenance)) == (0.1, 0.2)
+    other = dict(provenance, model="other")
+    assert mas.round_measurements(record, current_provenance=other) is None
+    # allow_unprovenanced grandfathers absence only, never mismatched provenance.
+    assert (
+        mas.round_measurements(record, current_provenance=other, allow_unprovenanced=True) is None
+    )
+    empty_prov = {
+        "metrics": {"recall_d": 0.1, "precision_p": 0.2},
+        "inputs": {"provenance": {}},
+    }
+    assert mas.round_measurements(empty_prov) is None
+
+
+def test_clean_case_report_counts_findings_and_kills():
+    comment = "## Findings\n\n- [HIGH] `c.py:1` — invented. Fix: x.\n"
+    runs = [
+        {
+            "case_id": "clean",
+            "run_index": 0,
+            "comment": comment,
+            "killed": ["k1"],
+            "candidates": [with_id("k1", cand(path="c.py", line=1))],
+        },
+        {"case_id": "clean", "run_index": 1, "comment": "", "killed": [], "candidates": []},
+    ]
+    report = mas.clean_case_report(
+        runs=runs,
+        manifests={"clean": {"expected_findings": []}},
+        clean_ids=["clean"],
+    )
+    assert report["runs"] == 2
+    assert report["findings"] == 1
+    assert report["findings_per_run"] == 0.5
+    assert report["clean_findings_per_run"] == 0.5
+    assert report["kills_on_clean"] == 1
+    assert report["kill_rate_clean"] == 1.0
+
+
+def test_clean_case_report_treats_trap_finding_as_clean_fp():
+    runs = [
+        {
+            "case_id": "trap",
+            "run_index": 0,
+            "comment": "## Findings\n\n- [HIGH] `a.py:1` — invented. Fix: x.\n",
+            "killed": [],
+            "candidates": [],
+        }
+    ]
+    report = mas.clean_case_report(
+        runs=runs,
+        manifests={"trap": {"expected_findings": []}},
+        clean_ids=["trap"],
+    )
+    assert report["findings"] == 1
+    assert report["clean_findings_per_run"] == 1.0
+
+
+def test_decoy_report_proposed_and_killed():
+    import fixtures
+
+    candidate = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    manifest = fixtures.CORPUS["python_int_overflow"]()[1]
+    proposed_killed = run_row(
+        case_id="python_int_overflow",
+        run_index=0,
+        killed=["d1"],
+        candidates=[candidate],
+    )
+    report = mas.decoy_report(
+        runs=[proposed_killed],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+    )
+    assert report["decoy_proposed"] == 1
+    assert report["decoy_survived"] == 0
+    assert report["proposed"] == 1
+    assert report["survived"] == 0
+    # Not killed -> survives the kill gate.
+    proposed_survived = run_row(
+        case_id="python_int_overflow",
+        run_index=1,
+        candidates=[candidate],
+    )
+    report2 = mas.decoy_report(
+        runs=[proposed_survived],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+    )
+    assert report2["decoy_proposed"] == 1
+    assert report2["decoy_survived"] == 1
+
+
+def test_evaluate_ab_reports_clean_and_decoy_metrics():
+    kills, fidelity, floors = clean_inputs()
+    clean = {"findings_per_run": 0.5, "kills_on_clean": 1, "kill_rate_clean": 0.25}
+    decoys = {"proposed": 2, "survived": 1}
+    out = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        clean_report=clean,
+        decoy_report=decoys,
+        mode="full",
+        p95_low=100.0,
+        p95_default=200.0,
+    )
+    assert out["metrics"]["clean_findings_per_run"] == 0.5
+    assert out["metrics"]["decoy_proposed"] == 2
+    assert out["metrics"]["decoy_survived"] == 1
+    assert out["metrics"]["kills_on_clean"] == 1
+    assert out["metrics"]["kill_rate_clean"] == 0.25
+    # Report-only metrics never alter the verdicts.
+    assert out["verdicts"]["wrongful_kills"] == "pass"
+    assert out["effort"] == "low"
+
+
+def test_evaluate_ab_defaults_clean_and_decoy_metrics():
+    kills, fidelity, floors = clean_inputs()
+    out = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        mode="full",
+    )
+    assert out["metrics"]["clean_findings_per_run"] == 0.0
+    assert out["metrics"]["decoy_proposed"] == 0
+    assert out["metrics"]["decoy_survived"] == 0
+    assert out["metrics"]["kills_on_clean"] == 0
+    assert out["metrics"]["kill_rate_clean"] == 0.0
+
+
+def test_wrongful_kills_verdict_d4_floor_unchanged():
+    """D4: the >=3 kills-checked floor stays; clean-case kill rate is
+    report-only (no new gate)."""
+    kills, fidelity, floors = clean_inputs()
+    kills["kills_checked"] = 2
+    high_clean = {"findings_per_run": 0.0, "kills_on_clean": 99, "kill_rate_clean": 0.99}
+    out = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        clean_report=high_clean,
+        mode="full",
+        p95_low=100.0,
+        p95_default=200.0,
+    )
+    assert mas.wrongful_kills_verdict(kills) == "inconclusive"
+    assert out["verdicts"]["wrongful_kills"] == "inconclusive"
+    assert out["effort"] == "needs-mars-ruling"
+    kills["kills_checked"] = 3
+    assert mas.wrongful_kills_verdict(kills) == "pass"
