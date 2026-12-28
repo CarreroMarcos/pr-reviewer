@@ -579,6 +579,68 @@ def test_band_resolution_multi_round_and_ambiguous_inputs():
     assert ambiguous_pass["verdicts"] == {"recall": "inconclusive", "precision": "inconclusive"}
 
 
+@pytest.mark.parametrize(
+    "recall_rounds,precision_rounds,expected",
+    [
+        (
+            [0.018518518518518514, 0.05555555555555555],
+            [0.10185185185185182, 0.08564814814814814],
+            {"recall": "pass", "precision": "pass"},
+        ),
+        # First round already resolves the gate, yet the reported mean
+        # must still average both rounds (regression: carried round 0).
+        (
+            [0.03, -0.03],
+            [0.20, 0.10],
+            {"recall": "pass", "precision": "pass"},
+        ),
+        # Recall rounds straddle zero: mean -0.005 < 0 fails, proving the
+        # band outcome uses the mean rather than either round alone.
+        (
+            [-0.03, 0.02],
+            [0.10, 0.05],
+            {"recall": "fail", "precision": "fail"},
+        ),
+        (
+            [-0.03, 0.05],
+            [0.10, 0.06],
+            {"recall": "pass", "precision": "pass"},
+        ),
+        (
+            [-0.05, -0.01],
+            [0.10, 0.0],
+            {"recall": "fail", "precision": "fail"},
+        ),
+        # First round alone would pass recall / fail precision; the two-round
+        # mean must override both (recall mean -0.01 fail, precision mean
+        # 0.12 pass), proving the verdict is the threshold comparison on the
+        # mean rather than an early single-round verdict.
+        (
+            [0.03, -0.05],
+            [0.04, 0.20],
+            {"recall": "fail", "precision": "pass"},
+        ),
+    ],
+)
+def test_band_resolution_means_and_verdicts_for_every_gate(
+    recall_rounds, precision_rounds, expected
+):
+    """Every gate reports the arithmetic mean of its round components
+    and a verdict consistent with that mean's threshold comparison."""
+    report = mas.band_resolution_report(
+        recall_rounds=recall_rounds,
+        precision_rounds=precision_rounds,
+    )
+    rounds = {"recall": recall_rounds, "precision": precision_rounds}
+    thresholds = {"recall": mas.RECALL_RERUN_MEAN, "precision": mas.PRECISION_RERUN_MEAN}
+    for gate in ("recall", "precision"):
+        assert report["components"][gate] == rounds[gate]
+        mean = sum(rounds[gate]) / len(rounds[gate])
+        assert report["means"][gate] == pytest.approx(mean)
+        assert report["verdicts"][gate] == expected[gate]
+        assert report["verdicts"][gate] == ("pass" if mean >= thresholds[gate] else "fail")
+
+
 def test_wrongful_kill_runs_per_case_none_and_invalid():
     for kwargs in ({}, {"runs_per_case": None}):
         report = mas.wrongful_kill_report(

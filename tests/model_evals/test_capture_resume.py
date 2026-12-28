@@ -160,7 +160,24 @@ def _pin(meta):
             id="runs-per-case-bool",
         ),
         pytest.param(_pin(None), "meta", id="meta-not-mapping"),
+        pytest.param(_pin("not-a-mapping"), "meta", id="meta-string-not-mapping"),
         pytest.param([], "meta", id="prior-pin-not-mapping"),
+        pytest.param("not-a-mapping", "meta", id="prior-pin-string-not-mapping"),
+        pytest.param(
+            _pin(_meta(invocations="not-a-list")),
+            "invocations",
+            id="meta-invocations-string",
+        ),
+        pytest.param(
+            _pin(_meta(invocations={"effort": "low"})),
+            "invocations",
+            id="meta-invocations-mapping",
+        ),
+        pytest.param(
+            _pin(_meta(invocations=None)),
+            "invocations",
+            id="meta-invocations-none",
+        ),
     ],
 )
 def test_resume_provenance_guard(prior, reason):
@@ -202,6 +219,72 @@ def _pin_with_runs(meta, case_id, run_count):
             _meta(runs_per_case=3, cases=["path_traversal"]),
             None,
             id="retained-case-matching-run-count-allowed",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": []},
+            _meta(cases=["path_traversal"]),
+            "cases is not a mapping",
+            id="cases-list-not-mapping",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": "corrupt"},
+            _meta(cases=["path_traversal"]),
+            "cases is not a mapping",
+            id="cases-string-not-mapping",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": None},
+            _meta(cases=["path_traversal"]),
+            "cases is not a mapping",
+            id="cases-none-not-mapping",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": {"representative": []}},
+            _meta(cases=["path_traversal"]),
+            "record is not a mapping",
+            id="case-record-list-not-mapping",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": {"representative": "corrupt"}},
+            _meta(cases=["representative"]),
+            "record is not a mapping",
+            id="case-record-string-not-mapping-even-when-selected",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": {"representative": {"runs": "abc"}}},
+            _meta(cases=["path_traversal"]),
+            "runs is not a list",
+            id="case-runs-string-not-list",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": {"representative": {"runs": {"0": {}}}}},
+            _meta(cases=["path_traversal"]),
+            "runs is not a list",
+            id="case-runs-mapping-not-list",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": {"representative": {"runs": None}}},
+            _meta(cases=["path_traversal"]),
+            "runs is not a list",
+            id="case-runs-none-not-list",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": {"representative": {"runs": "abc"}}},
+            _meta(cases=["representative"]),
+            "runs is not a list",
+            id="case-runs-non-list-refused-even-when-selected",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": {"representative": {"runs": []}}},
+            _meta(runs_per_case=3, cases=["path_traversal"]),
+            "not in the current --cases",
+            id="case-empty-runs-retained-mismatch-refused",
+        ),
+        pytest.param(
+            {"meta": _meta(), "cases": {"representative": {"runs": []}}},
+            _meta(runs_per_case=3, cases=["representative"]),
+            None,
+            id="case-empty-runs-selected-top-up-allowed",
         ),
     ],
 )
@@ -301,3 +384,38 @@ def test_resume_allows_mixed_effort_and_records_invocation_provenance(tmp_path, 
     output.write_text(json.dumps(pinned), encoding="utf-8")
     with pytest.raises(SystemExit, match="model"):
         cma.main([*base_args, "--effort", "default", "--resume"], _creds=creds, **stubs)
+
+
+def test_resume_main_refuses_non_list_invocations_without_char_concatenation(tmp_path):
+    output = tmp_path / "pinned_multi_agent.json"
+    checkpoint = tmp_path / "resume.json"
+    prior = {
+        "meta": {
+            "prompt_shas": cma.prompt_shas(),
+            "model": "stub",
+            "fanout_concurrency": 3,
+            "runs_per_case": 1,
+            "effort": "low",
+            "invocations": "corrupt-invocations",
+        },
+        "cases": {},
+    }
+    output.write_text(json.dumps(prior), encoding="utf-8")
+    with pytest.raises(SystemExit, match="invocations"):
+        cma.main(
+            [
+                "--cases",
+                "representative",
+                "--runs",
+                "1",
+                "--output",
+                str(output),
+                "--checkpoint",
+                str(checkpoint),
+                "--resume",
+            ],
+            _creds=("stub-key", "stub-model", "https://stub.example.test/v1"),
+            _review_fn=lambda **kw: "unused",
+            _embed_fn=lambda texts: [[1.0, 2.0] for _ in texts],
+        )
+    assert json.loads(output.read_text(encoding="utf-8")) == prior
