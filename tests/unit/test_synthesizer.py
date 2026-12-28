@@ -730,6 +730,27 @@ def test_stage_caps_survivors_and_notes_omission():
     assert verdict.reasons == ()
 
 
+def test_duplicate_drop_count_independent_of_finding_cap():
+    duplicates = [sv(cid="dup:0"), sv(cid="dup:1")]
+    distinct = [
+        sv(
+            cid=f"d:{i}",
+            path="b.py",
+            line=10 + i,
+            title=f"Distinct flaw {i}",
+            category=f"cat{i}",
+        )
+        for i in range(DEFAULT_MAX_FINDINGS)
+    ]
+    call = ScriptedSynth(("ok", VALID_SYNTH))
+    outcome, events = invoke(call, verified=duplicates + distinct, escalated=[])
+    assert outcome.dropped_as_duplicate_n == 1
+    assert len(outcome.merged) == DEFAULT_MAX_FINDINGS
+    done = [e for e in events if e["type"] == "review_synthesized"][0]
+    assert done["dropped_as_duplicate_n"] == 1
+    assert done["findings_merged_n"] == DEFAULT_MAX_FINDINGS
+
+
 # --- synthesizer two-section contract: parse + splice (+ degrade) -------------------
 
 
