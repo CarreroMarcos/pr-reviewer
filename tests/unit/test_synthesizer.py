@@ -663,11 +663,15 @@ def test_cap_findings_keeps_top_by_severity_and_preserves_input_order():
     assert omitted_n == 2
     assert len(kept) == DEFAULT_MAX_FINDINGS
     # The two lowest-ranked items were dropped: stable tie order keeps
-    # the earlier LOW entries and drops the trailing ones (c:16, c:17).
+    # the earlier LOW entries and drops the trailing ones.
+    expected_dropped = [
+        f"c:{DEFAULT_MAX_FINDINGS - 4}",
+        f"c:{DEFAULT_MAX_FINDINGS - 3}",
+    ]
     dropped = [m for m in merged if m not in kept]
     assert len(dropped) == 2
     assert all(m["severity"] == "LOW" for m in dropped)
-    assert [m["candidate_id"] for m in dropped] == ["c:16", "c:17"]
+    assert [m["candidate_id"] for m in dropped] == expected_dropped
     # Kept preserves dedupe input order (the event/eval-truth list order).
     assert [m["candidate_id"] for m in kept] == [m["candidate_id"] for m in merged if m in kept]
     severities = [m["severity"] for m in kept]
@@ -721,7 +725,6 @@ def test_stage_caps_survivors_and_notes_omission():
     assert "Note: 2 additional findings omitted from this comment." in prompt
     assert "lower-severity" not in prompt
     assert outcome.comment.count("\n- [") == DEFAULT_MAX_FINDINGS
-    assert outcome.comment.count("\n- [") <= DEFAULT_MAX_FINDINGS
     marker = build_marker("o/r", 1)
     verdict = validate_comment(marker + "\n" + outcome.comment, repo_full_name="o/r", pr_number=1)
     assert verdict.reasons == ()
@@ -735,6 +738,9 @@ def test_parse_synth_sections_accepts_summary_then_risk_notes():
         "## Summary\n\nOne paragraph.\n\n## Risk Notes\n\nResidual risk.\n"
     )
     assert parsed == ("One paragraph.", "Residual risk.")
+    # CommonMark allows up to 3 leading spaces before an ATX heading.
+    indented = fanout_mod._parse_synth_sections("  ## Summary\n\nS\n\n   ## Risk Notes\n\nR\n")
+    assert indented == ("S", "R")
 
 
 @pytest.mark.parametrize(
@@ -746,11 +752,30 @@ def test_parse_synth_sections_accepts_summary_then_risk_notes():
         "## Summary\n\nEmpty risk.\n\n## Risk Notes\n\n   \n",
         "## Summary\n\nHas extra.\n\n## Findings\n\n- x\n\n## Risk Notes\n\nNone.\n",
         "## Summary\n\n#not-h2\n\n## Risk Notes\n\nNone.\n\n## Extra\n\ny\n",
+        "## Summary\n\nS\n\n ## Findings\n\n- x\n\n## Risk Notes\n\nR\n",
+        "## Summary\n\nS\n\n  ## Findings\n\n- x\n\n## Risk Notes\n\nR\n",
+        "## Summary\n\n# Evil\n\nS\n\n## Risk Notes\n\nR\n",
+        "## Summary\n\n### Sub\n\nS\n\n## Risk Notes\n\nR\n",
+        "> # Evil\n## Summary\n\nS\n\n## Risk Notes\n\nR\n",
         "No headings at all.\n",
         "",
     ],
 )
 def test_parse_synth_sections_rejects_malformed(content):
+    assert fanout_mod._parse_synth_sections(content) is None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "~~~\n## Summary\n\nS\n\n## Risk Notes\n\nR\n~~~\n",
+        "~~~markdown\n## Summary\n\nS\n\n## Risk Notes\n\nR\n",
+        "## Summary\n\nS\n\n## Risk Notes\n\nR\n~~~\n",
+        "## Summary\n\nS\n\n~~~\ncode\n~~~\n\n## Risk Notes\n\nR\n",
+        " > ~~~\n## Summary\n\nS\n\n## Risk Notes\n\nR\n",
+    ],
+)
+def test_parse_synth_sections_rejects_tilde_fences(content):
     assert fanout_mod._parse_synth_sections(content) is None
 
 

@@ -1479,8 +1479,13 @@ async def _synth_coro(
     return result.content, result.prompt_tokens, result.completion_tokens
 
 
-_SYNTH_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
-_SYNTH_FENCE_RE = re.compile(r"^\s*`{3,}", re.MULTILINE)
+_SYNTH_HEADING_RE = re.compile(r"^[ \t]{0,3}##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
+# Any CommonMark ATX heading line (1-6 #'s, optional <=3 leading spaces/
+# tabs, optional blockquote prefix) — used to reject headings beyond the
+# two contract headings (`# Evil`, `### Sub`, ` ## Findings`, `> # x`).
+_SYNTH_ANY_HEADING_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*#{1,6}(?:[ \t].*)?$", re.MULTILINE)
+# Backtick or tilde CommonMark fence line (optionally blockquote-prefixed).
+_SYNTH_FENCE_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*(?:`{3,}|~{3,})", re.MULTILINE)
 
 
 def _parse_synth_sections(content: str) -> tuple[str, str] | None:
@@ -1488,10 +1493,12 @@ def _parse_synth_sections(content: str) -> tuple[str, str] | None:
 
     Contract: the model emits ONLY `## Summary` and `## Risk Notes` (code
     owns `## Findings`), never wrapping them in a markdown fence. Returns
-    None when a fence line appears anywhere (leading fence wrapping the
-    reply, or a closing fence that would otherwise leak into Risk Notes),
-    when either heading is missing, out of order, empty-bodied, or when
-    extra `##` headings appear (a stale model still echoing a
+    None when a fence line appears anywhere (backtick or tilde, optionally
+    indented/blockquote-prefixed — leading fence wrapping the reply or a
+    closing fence that would otherwise leak into Risk Notes), when either
+    heading is missing, out of order, empty-bodied, or when any other
+    CommonMark ATX heading line appears anywhere (indented headings and
+    `#`/`###` headings included; a stale model still echoing a
     `## Findings` section is unparseable under this contract — degrade,
     never splice duplicate findings)."""
     if not isinstance(content, str):
@@ -1499,7 +1506,10 @@ def _parse_synth_sections(content: str) -> tuple[str, str] | None:
     if _SYNTH_FENCE_RE.search(content):
         return None
     headings = list(_SYNTH_HEADING_RE.finditer(content))
-    if len(headings) != 2:
+    atx_headings = list(_SYNTH_ANY_HEADING_RE.finditer(content))
+    if len(headings) != 2 or len(atx_headings) != 2:
+        return None
+    if [(m.start(), m.end()) for m in atx_headings] != [(m.start(), m.end()) for m in headings]:
         return None
     summary_head, risk_head = headings
     if summary_head.group(1).strip() != "Summary":

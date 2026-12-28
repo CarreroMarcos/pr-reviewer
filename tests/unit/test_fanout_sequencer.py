@@ -348,7 +348,6 @@ def test_fanout_caps_survivors_and_notes_omission_end_to_end():
     double = ScriptedFanoutCall(wave={"correctness": distinct, "security": [], "tests": []})
     comment, _, double, _ = invoke(double)
     assert comment.count("\n- [") == DEFAULT_MAX_FINDINGS
-    assert comment.count("\n- [") <= DEFAULT_MAX_FINDINGS
     note = f"Note: {omitted_n} additional findings omitted from this comment."
     assert f"\n{note}\n" in comment
     synth_prompts = double.prompts_with("SYNTH")
