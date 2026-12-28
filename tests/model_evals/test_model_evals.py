@@ -218,6 +218,9 @@ def test_floor_violations_table() -> None:
     """Floor checker: clean aggregate passes; each floor fires independently."""
     clean = {"recall": 1.0, "fabricated": 0, "unparsable": 0}
     assert capture.floor_violations(clean) == []
+    # Fail closed on empty/non-mapping aggregates (never a vacuous pass or TypeError).
+    assert capture.floor_violations([]) == ["empty aggregate"]
+    assert capture.floor_violations({}) == ["empty aggregate"]
     assert len(capture.floor_violations({**clean, "recall": 0.92})) == 1
     assert len(capture.floor_violations({**clean, "fabricated": 1})) == 1
     assert len(capture.floor_violations({**clean, "unparsable": 6})) == 1

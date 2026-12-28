@@ -42,6 +42,7 @@ import hashlib
 import json
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -100,7 +101,13 @@ QUALITY_FLOORS = {"recall_min": 1.0, "fabricated_max": 0, "unparsable_max": 5}
 
 
 def floor_violations(aggregate: dict) -> list[str]:
-    """Return human-readable violations of QUALITY_FLOORS for an aggregate."""
+    """Return human-readable violations of QUALITY_FLOORS for an aggregate.
+
+    Fails closed on a non-mapping/empty aggregate: an empty aggregate is a
+    violation, never an AttributeError/TypeError or a vacuous pass.
+    """
+    if not isinstance(aggregate, Mapping) or not aggregate:
+        return ["empty aggregate"]
     bad: list[str] = []
     if aggregate.get("recall", 0.0) < QUALITY_FLOORS["recall_min"]:
         bad.append(f"recall {aggregate.get('recall')} < {QUALITY_FLOORS['recall_min']}")
