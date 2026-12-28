@@ -161,6 +161,7 @@ BUILDERS = [
         | {
             "findings_merged_n",
             "dropped_as_duplicate_n",
+            "findings_omitted_n",
             "latency_ms",
             "tokens_in",
             "tokens_out",
@@ -170,7 +171,7 @@ BUILDERS = [
     (
         "synthesizer_failed",
         lambda: synthesizer_failed(error_class="length", latency_ms=1000),
-        ENVELOPE_KEYS | {"error_class", "latency_ms"},
+        ENVELOPE_KEYS | {"error_class", "latency_ms", "tokens_in", "tokens_out"},
     ),
     (
         "degraded_to_single_pass",
@@ -427,3 +428,62 @@ def test_coordinates_reanchored_n_round_trips():
     )
     assert event["coordinates_reanchored_n"] == 3
     assert json.loads(to_jsonl(event))["coordinates_reanchored_n"] == 3
+
+
+def test_review_synthesized_findings_omitted_n_defaults_and_round_trips():
+    default = review_synthesized(
+        findings_merged_n=20,
+        dropped_as_duplicate_n=0,
+        latency_ms=10,
+        tokens_in=100,
+        tokens_out=50,
+        findings=[],
+    )
+    assert default["findings_omitted_n"] == 0
+    capped = review_synthesized(
+        findings_merged_n=20,
+        dropped_as_duplicate_n=0,
+        findings_omitted_n=2,
+        latency_ms=10,
+        tokens_in=100,
+        tokens_out=50,
+        findings=[],
+    )
+    assert capped["findings_omitted_n"] == 2
+    assert json.loads(to_jsonl(capped))["findings_omitted_n"] == 2
+
+
+@pytest.mark.parametrize("bad", [-1, True, "2", None])
+def test_review_synthesized_rejects_bad_findings_omitted_n(bad):
+    with pytest.raises(EventsError) as excinfo:
+        review_synthesized(
+            findings_merged_n=20,
+            dropped_as_duplicate_n=0,
+            findings_omitted_n=bad,
+            latency_ms=10,
+            tokens_in=1,
+            tokens_out=1,
+            findings=[],
+        )
+    assert excinfo.value.field == "findings_omitted_n"
+    assert excinfo.value.reason == "bad_count"
+
+
+def test_synthesizer_failed_tokens_default_zero_and_round_trip():
+    default = synthesizer_failed(error_class="timeout", latency_ms=10)
+    assert (default["tokens_in"], default["tokens_out"]) == (0, 0)
+    parse_fail = synthesizer_failed(
+        error_class="invalid_response", latency_ms=10, tokens_in=150, tokens_out=80
+    )
+    assert (parse_fail["tokens_in"], parse_fail["tokens_out"]) == (150, 80)
+    round_tripped = json.loads(to_jsonl(parse_fail))
+    assert (round_tripped["tokens_in"], round_tripped["tokens_out"]) == (150, 80)
+
+
+@pytest.mark.parametrize("field", ["tokens_in", "tokens_out"])
+@pytest.mark.parametrize("bad", [-1, True, "5", None])
+def test_synthesizer_failed_rejects_bad_tokens(field, bad):
+    with pytest.raises(EventsError) as excinfo:
+        synthesizer_failed(error_class="invalid_response", latency_ms=10, **{field: bad})
+    assert excinfo.value.field == field
+    assert excinfo.value.reason == "bad_count"
