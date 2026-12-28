@@ -314,20 +314,27 @@ def parse_findings(output: str) -> tuple[list[ParsedFinding], int]:
 def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
     """Score one pinned output against its manifest ground truth.
 
-    Expected→found match: same normalized path AND |Δline| ≤ LINE_WINDOW.
+    Expected→found match: same normalized path AND min distance over the
+    primary anchor and any in-body referenced lines ≤ LINE_WINDOW. Among
+    unused candidates the best rank wins: non-coverage-note first, then
+    closest line, then comment order (single-use preserved).
     Unmatched found findings split into `fabricated` (path outside the
     diff's changed paths) vs `unlabeled` (in-diff but not a labeled line).
     Manifest `acceptable_findings` entries (exact normalized path + exact
     anchor line — no line window) mark an unmatched in-diff finding as
     `accepted_additional`; it stays in the raw `unlabeled` count and raw
     `precision` (`hits / findings_count`) but is excluded from `noise`,
-    which feeds `precision_adj = hits / (hits + noise)`.
+    which feeds `precision_adj = hits / (hits + noise)` with the same
+    zero-denominator convention as `precision` (`1.0` when no expected
+    findings, else `0.0`).
 
     `detected_hits`/`recall_detected` add loose (non-backticked) bullet
     locators on top of strict hits; strict `hits`/`recall` are unchanged.
     `severity_confusion` maps expected severity → reported severity counts
     across strict hits; `severity_agreed`/`severity_total` sum to the
-    existing "agreed/hits" `severity_agreement` string.
+    existing "agreed/hits" `severity_agreement` string, and
+    `severity_rate` is `severity_agreed / severity_total` (`1.0` when no
+    matched hits were compared — vacuous-agreement convention).
     """
     expected = manifest.get("expected_findings", [])
     changed = {normalize_path(path) for path in manifest.get("changed_paths", [])}
@@ -443,7 +450,15 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
 
 
 def aggregate(metrics: list[CaseMetrics]) -> dict:
-    """Aggregate seeded-case metrics (recall/precision over the corpus)."""
+    """Aggregate seeded-case metrics (recall/precision over the corpus).
+
+    Conventions mirror the per-case metrics: `recall`,
+    `recall_detected`, and `precision` return `1.0` when their denominator
+    is zero (empty expected/findings); `precision_adj` is
+    `hits / (hits + noise)` and returns `1.0` only when expected is zero,
+    else `0.0` when that denominator is zero; `severity_rate` returns
+    `1.0` when no hits were compared (vacuous agreement).
+    """
     hits = sum(m.hits for m in metrics)
     expected = sum(m.expected_total for m in metrics)
     findings = sum(m.findings_count for m in metrics)
@@ -477,7 +492,9 @@ def aggregate(metrics: list[CaseMetrics]) -> dict:
         "recall_detected": round(detected_hits / expected, 4) if expected else 1.0,
         "accepted_additional": accepted_additional,
         "noise": noise,
-        "precision_adj": round(hits / adj_denominator, 4) if adj_denominator else 1.0,
+        "precision_adj": (
+            round(hits / adj_denominator, 4) if adj_denominator else (1.0 if not expected else 0.0)
+        ),
         "severity_confusion": severity_confusion,
         "severity_agreed": severity_agreed,
         "severity_total": severity_total,

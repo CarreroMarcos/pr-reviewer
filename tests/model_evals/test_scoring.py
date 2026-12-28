@@ -247,6 +247,57 @@ def test_severity_confusion_and_agreement_counts() -> None:
     assert flipped.to_dict()["severity_confusion"] == {"MEDIUM": {"HIGH": 1}}
 
 
+def test_aggregate_precision_adj_zero_denominator_respects_expected() -> None:
+    missed = score_output("c", _output("No significant issues found."), _MANIFEST)
+    assert missed.precision_adj == 0.0
+    agg = aggregate([missed])
+    assert agg["precision_adj"] == 0.0
+    assert agg["recall_detected"] == 0.0
+    assert agg["severity_rate"] == 1.0
+
+
+def test_aggregate_zero_denominator_values() -> None:
+    empty = aggregate([])
+    assert empty["recall_detected"] == 1.0
+    assert empty["precision_adj"] == 1.0
+    assert empty["severity_rate"] == 1.0
+
+    zero_manifest = {"expected_findings": [], "changed_paths": []}
+    zero = score_output("z", _output("No significant issues found."), zero_manifest)
+    zero_agg = aggregate([zero])
+    assert zero_agg["recall_detected"] == 1.0
+    assert zero_agg["precision_adj"] == 1.0
+    assert zero_agg["severity_rate"] == 1.0
+
+    accepted_manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [{"path": "src/app/db.py", "line": 40, "note": "ok"}],
+    }
+    accepted_only = score_output(
+        "c", _output("- [LOW] `src/app/db.py:40` — Accepted. Fix: x."), accepted_manifest
+    )
+    assert (accepted_only.hits, accepted_only.noise) == (0, 0)
+    accepted_agg = aggregate([accepted_only])
+    assert accepted_agg["recall_detected"] == 0.0
+    assert accepted_agg["precision_adj"] == 0.0
+    assert accepted_agg["severity_rate"] == 1.0
+
+
+def test_aggregate_severity_confusion_sums_same_buckets() -> None:
+    def _case(severity: str):
+        return score_output(
+            "c",
+            _output(f"- [{severity}] `src/app/db.py:14` — SQLi. Fix: x."),
+            _MANIFEST,
+        )
+
+    agg = aggregate([_case("HIGH"), _case("HIGH"), _case("MEDIUM")])
+    assert agg["severity_confusion"] == {"HIGH": {"HIGH": 2, "MEDIUM": 1}}
+    assert agg["severity_agreed"] == 2
+    assert agg["severity_total"] == 3
+    assert agg["severity_rate"] == 0.6667
+
+
 def test_coverage_note_at_expected_line_loses_to_defect_one_away() -> None:
     """r7 path_traversal shape: coverage note sits on the expected line while
     the real defect bullet is one line away."""
