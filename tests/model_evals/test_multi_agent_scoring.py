@@ -532,6 +532,7 @@ def test_band_resolution_multi_round_and_ambiguous_inputs():
         ([-0.03], [0.10], False),
         ([-0.01, 0.0, 0.01], [0.10], False),
         ([-0.03], [0.10], True),
+        ([0.05], [0.20], True),  # hunt repro: ambiguous overrides pass
         ([float("nan")], [0.10], False),
     ]
     for recall_rounds, precision_rounds, ambiguous in cases:
@@ -543,3 +544,7 @@ def test_band_resolution_multi_round_and_ambiguous_inputs():
         assert out["resolved"] is False
         assert out["verdicts"]["recall"] != "pass"
         assert out["verdicts"]["precision"] != "pass"
+    ambiguous_pass = mas.band_resolution_report(
+        recall_rounds=[0.05], precision_rounds=[0.20], ambiguous=True
+    )
+    assert ambiguous_pass["verdicts"] == {"recall": "inconclusive", "precision": "inconclusive"}

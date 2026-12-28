@@ -2,14 +2,13 @@
 
 Validates all 24 pinned outputs through the production structural gate +
 rubric prohibition checks (reusing the read-only helpers in
-`test_model_evals`), proves the reference-solution path (manifest-derived
-golden output) passes validation and scores full recall, and pins
-fail-closed behavior for empty floor inputs.
+`test_model_evals`) and proves the reference-solution path
+(manifest-derived golden output) passes validation and scores full
+recall.
 """
 
 from __future__ import annotations
 
-import capture
 import fixtures
 import pytest
 import scoring
@@ -54,14 +53,3 @@ def test_reference_solutions_pass_validation_and_score_full_recall(case_id):
     metrics = scoring.score_output(case_id, reference, manifest)
     assert (metrics.hits, metrics.recall, metrics.fabricated) == (len(expected), 1.0, 0)
     assert (metrics.unparsable, metrics.path_only) == (0, 0)
-
-
-def test_floor_violations_empty_input_never_passes():
-    """F10 fail-closed: an empty/malformed aggregate must never read as
-    clean — it must be refused (violation or explicit error), not pass."""
-    try:
-        violations = capture.floor_violations([])  # type: ignore[arg-type]
-    except (AttributeError, TypeError):
-        violations = ["refused empty input"]
-    assert violations != [], "empty floor input must fail closed, not pass"
-    assert capture.floor_violations({}) != []

@@ -81,4 +81,11 @@ def test_path_only_classification_preserves_unparsable_and_miss() -> None:
     bare = score_output("c", _output("- [HIGH] src/app/db.py:14 — bare anchor. Fix: x."), _MANIFEST)
     assert (bare.hits, bare.missed) == (0, 1)
     assert (bare.path_only, bare.unparsable) == (0, 1)
+    for token in ("`os.path.join`", "`dict.get`", "`os.path`"):
+        ident = score_output(
+            "c",
+            _output(f"- [LOW] Use {token} for path joins. Fix: x."),
+            _MANIFEST,
+        )
+        assert (ident.hits, ident.path_only, ident.unparsable) == (0, 0, 1)
     assert aggregate([path_only])["path_only"] == 1

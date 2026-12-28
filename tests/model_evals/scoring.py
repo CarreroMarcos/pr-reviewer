@@ -25,7 +25,14 @@ _BACKTICK_RE = re.compile(r"`([^`\s]+)`")
 # `:LINE` anchor (e.g. `src/app/worker.py`). Additive diagnostic only —
 # such bullets still count as `unparsable` and can never produce a hit
 # (adversary M3: do NOT loosen the anchor parser to accept bare paths).
-_PATH_ONLY_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]*$")
+# Path-like means a directory slash OR a plausible file extension, so
+# dotted code identifiers (`os.path.join`, `dict.get`) are NOT paths.
+_PATH_ONLY_RE = re.compile(
+    r"^(?:/?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+"
+    r"|/?[A-Za-z0-9_.-]+\.(?:py|md|json|ya?ml|toml|txt|js|jsx|ts|tsx|sh|tf|cfg|ini"
+    r"|sql|html|css|lock|env|proto|go|rs|java|rb))$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
