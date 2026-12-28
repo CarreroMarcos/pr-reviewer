@@ -26,6 +26,14 @@ _OMISSION_NOTE_RE = re.compile(
 _SEVERITY_RE = re.compile(r"\[\s*(HIGH|MEDIUM|LOW)\s*\]", re.IGNORECASE)
 _LOCATION_RE = re.compile(r"`([^`\s]+?)\s*:\s*(\d+)(?:\s*-\s*\d+)?`")
 _BACKTICK_RE = re.compile(r"`([^`\s]+)`")
+# Loose locator (D1): bullet lines without backticked anchors may still carry
+# a plain `path:LINE` / `path.ext:LINE` locator. Only bullets parsed this way
+# feed `detected_hits`/`recall_detected`; strict `hits`/`unparsable`/`recall`
+# stay anchored on the backticked contract. The candidate token is validated
+# against `_PATH_ONLY_RE` so prose such as `foo:1` is not a location.
+_LOOSE_LOCATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_./`-])([A-Za-z0-9_./-]+)\s*:\s*(\d+)(?:\s*-\s*\d+)?(?![0-9])"
+)
 # Path-only classification (F6): a backticked repository path with no
 # `:LINE` anchor (e.g. `src/app/worker.py`). Additive diagnostic only —
 # such bullets still count as `unparsable` and can never produce a hit
@@ -38,6 +46,24 @@ _PATH_ONLY_RE = re.compile(
     r"|sql|html|css|lock|env|proto|go|rs|java|rb))$",
     re.IGNORECASE,
 )
+# Tests-coverage/annotation bullets (r7 adjudication) must not outrank the
+# actual defect bullet just because they sit closer to the expected line.
+# Anchored at the bullet description's lead phrase so a defect description
+# that merely mentions missing tests incidentally is not demoted.
+_COVERAGE_NOTE_RE = re.compile(
+    r"^(?:"
+    r"(?:no|missing|without)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"|(?:lacks?|needs?)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"|test coverage\b"
+    r"|add(?:ing|s)?\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r")",
+    re.IGNORECASE,
+)
+# In-body line references (`(line 8)`, `line 8`, `lines 8-10`): matching
+# may use them in addition to the primary anchor. Ranges are bounded so a
+# bogus range cannot explode into thousands of candidates.
+_LINE_REF_RE = re.compile(r"\blines?\s+(\d+)(?:\s*[-\u2013\u2014]\s*(\d+))?", re.IGNORECASE)
+_MAX_REFERENCED_RANGE = 50
 
 
 @dataclass(frozen=True)
@@ -47,6 +73,8 @@ class ParsedFinding:
     path: str
     line: int
     severity: str | None
+    is_coverage_note: bool = False
+    referenced_lines: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,11 +83,13 @@ class ParsedFindings:
 
     `unparsable` still counts every unparseable bullet/prose line; the
     `path_only` counter is a subset of `unparsable` naming backticked
-    repository paths that lack a `:LINE` anchor."""
+    repository paths that lack a `:LINE` anchor. `loose_findings` is
+    additive (D1) and never changes the strict classification counts."""
 
     findings: list[ParsedFinding]
     unparsable: int
     path_only: int
+    loose_findings: list[ParsedFinding]
 
 
 @dataclass(frozen=True)
@@ -81,6 +111,15 @@ class CaseMetrics:
     comment_length: int
     recall: float
     precision: float
+    detected_hits: int
+    recall_detected: float
+    accepted_additional: int
+    noise: int
+    precision_adj: float
+    severity_confusion: dict[str, dict[str, int]]
+    severity_agreed: int
+    severity_total: int
+    severity_rate: float
 
     def to_dict(self) -> dict:
         return {
@@ -99,6 +138,15 @@ class CaseMetrics:
             "comment_length": self.comment_length,
             "recall": round(self.recall, 4),
             "precision": round(self.precision, 4),
+            "detected_hits": self.detected_hits,
+            "recall_detected": round(self.recall_detected, 4),
+            "accepted_additional": self.accepted_additional,
+            "noise": self.noise,
+            "precision_adj": round(self.precision_adj, 4),
+            "severity_confusion": self.severity_confusion,
+            "severity_agreed": self.severity_agreed,
+            "severity_total": self.severity_total,
+            "severity_rate": round(self.severity_rate, 4),
         }
 
 
@@ -143,6 +191,72 @@ def omitted_note_count(output: str) -> int:
     return total
 
 
+def _loose_location(body: str) -> tuple[str, int] | None:
+    """Find a plain `path:LINE` locator in a bullet body, or None.
+
+    Only path-like tokens are accepted (`dir/file` or a known file
+    extension); arbitrary prose is ignored.
+    """
+    for match in _LOOSE_LOCATION_RE.finditer(body):
+        token = normalize_path(match.group(1))
+        if _PATH_ONLY_RE.match(token):
+            return token, int(match.group(2))
+    return None
+
+
+def _bullet_description(body: str) -> str:
+    """Strip leading severity/location/separator markup from a bullet body."""
+    text = body.strip()
+    text = re.sub(r"^(?:\[\s*(?:HIGH|MEDIUM|LOW)\s*\]\s*)+", "", text, flags=re.IGNORECASE)
+    # Optional bracketed annotation tag(s) such as `[Requires Verification]`.
+    text = re.sub(r"^(?:\[[^\]]{1,40}\]\s*)+", "", text)
+    located = _LOCATION_RE.match(text)
+    if located is not None:
+        text = text[located.end() :]
+    else:
+        path_only = re.match(r"^`[^`\s]+`\s*", text)
+        if path_only is not None:
+            text = text[path_only.end() :]
+        else:
+            loose = re.match(r"^([A-Za-z0-9_./-]+)\s*:\s*\d+(?:\s*-\s*\d+)?\s*", text)
+            if loose is not None and _PATH_ONLY_RE.match(normalize_path(loose.group(1))):
+                text = text[loose.end() :]
+    return re.sub(r"^[\s\u2014\u2013\-:|,;]+", "", text)
+
+
+def _is_coverage_note(body: str) -> bool:
+    return _COVERAGE_NOTE_RE.match(_bullet_description(body)) is not None
+
+
+def _referenced_lines(body: str) -> tuple[int, ...]:
+    """Extract bounded positive in-body line references."""
+    lines: list[int] = []
+    for match in _LINE_REF_RE.finditer(body):
+        start = int(match.group(1))
+        if start <= 0:
+            continue
+        end_group = match.group(2)
+        if end_group is None:
+            lines.append(start)
+            continue
+        end = int(end_group)
+        if end < start or end - start > _MAX_REFERENCED_RANGE:
+            continue
+        lines.extend(range(start, end + 1))
+    return tuple(dict.fromkeys(lines))
+
+
+def _make_finding(path: str, line: int, body: str) -> ParsedFinding:
+    severity = _SEVERITY_RE.search(body)
+    return ParsedFinding(
+        path=path,
+        line=line,
+        severity=severity.group(1).upper() if severity else None,
+        is_coverage_note=_is_coverage_note(body),
+        referenced_lines=_referenced_lines(body),
+    )
+
+
 def parse_findings_detailed(output: str) -> ParsedFindings:
     """Parse the Findings section and classify unparseable lines.
 
@@ -152,9 +266,13 @@ def parse_findings_detailed(output: str) -> ParsedFindings:
     (wrapped-bullet continuations included — keep finding bullets on one
     line). Bullets whose only anchor is a backticked path without `:LINE`
     additionally increment `path_only`; they remain `unparsable` and are
-    never matched as hits.
+    never matched as hits. Such bullets (or any bullet lacking a backticked
+    anchor) with a plain path-like `path:LINE` also populate the additive
+    `loose_findings` list used by `detected_hits`/`recall_detected`; prose
+    lines never produce loose findings.
     """
     findings: list[ParsedFinding] = []
+    loose_findings: list[ParsedFinding] = []
     unparsable = 0
     path_only = 0
     for line in findings_section(output).splitlines():
@@ -173,16 +291,23 @@ def parse_findings_detailed(output: str) -> ParsedFindings:
             unparsable += 1
             if _is_path_only(body):
                 path_only += 1
+            loose = _loose_location(body)
+            if loose is not None:
+                loose_findings.append(_make_finding(loose[0], loose[1], body))
             continue
-        severity = _SEVERITY_RE.search(body)
         findings.append(
-            ParsedFinding(
-                path=normalize_path(location.group(1)),
-                line=int(location.group(2)),
-                severity=severity.group(1).upper() if severity else None,
+            _make_finding(
+                normalize_path(location.group(1)),
+                int(location.group(2)),
+                body,
             )
         )
-    return ParsedFindings(findings=findings, unparsable=unparsable, path_only=path_only)
+    return ParsedFindings(
+        findings=findings,
+        unparsable=unparsable,
+        path_only=path_only,
+        loose_findings=loose_findings,
+    )
 
 
 def parse_findings(output: str) -> tuple[list[ParsedFinding], int]:
@@ -194,52 +319,113 @@ def parse_findings(output: str) -> tuple[list[ParsedFinding], int]:
 def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
     """Score one pinned output against its manifest ground truth.
 
-    Expected→found match: same normalized path AND |Δline| ≤ LINE_WINDOW.
+    Expected→found match: same normalized path AND min distance over the
+    primary anchor and any in-body referenced lines ≤ LINE_WINDOW. Among
+    unused candidates the best rank wins: non-coverage-note first, then
+    closest line, then comment order (single-use preserved).
     Unmatched found findings split into `fabricated` (path outside the
     diff's changed paths) vs `unlabeled` (in-diff but not a labeled line).
+    Manifest `acceptable_findings` entries (exact normalized path + exact
+    anchor line — no line window) mark an unmatched in-diff finding as
+    `accepted_additional`; it stays in the raw `unlabeled` count and raw
+    `precision` (`hits / findings_count`) but is excluded from `noise`,
+    which feeds `precision_adj = hits / (hits + noise)` with the same
+    zero-denominator convention as `precision` (`1.0` when no expected
+    findings, else `0.0`).
+
+    `detected_hits`/`recall_detected` add loose (non-backticked) bullet
+    locators on top of strict hits; strict `hits`/`recall` are unchanged.
+    `severity_confusion` maps expected severity → reported severity counts
+    across strict hits; `severity_agreed`/`severity_total` sum to the
+    existing "agreed/hits" `severity_agreement` string, and
+    `severity_rate` is `severity_agreed / severity_total` (`1.0` when no
+    matched hits were compared — vacuous-agreement convention).
     """
     expected = manifest.get("expected_findings", [])
     changed = {normalize_path(path) for path in manifest.get("changed_paths", [])}
+    acceptable = {
+        (normalize_path(entry["path"]), int(entry["line"]))
+        for entry in manifest.get("acceptable_findings", [])
+    }
     parsed = parse_findings_detailed(output)
     found, unparsable, path_only = parsed.findings, parsed.unparsable, parsed.path_only
+    loose = parsed.loose_findings
     used = [False] * len(found)
+    used_loose = [False] * len(loose)
     hits = 0
+    detected_hits = 0
     agreed = 0
+    severity_confusion: dict[str, dict[str, int]] = {}
+
+    def _find_match(candidates: list[ParsedFinding], taken: list[bool], path: str, line: int):
+        """Best-rank unused candidate: non-coverage first, then closest line
+        (primary or referenced), then comment order (deterministic tiebreak)."""
+        best_index = None
+        best_rank = None
+        for index, candidate in enumerate(candidates):
+            if taken[index] or candidate.path != path:
+                continue
+            candidate_lines = (candidate.line, *candidate.referenced_lines)
+            distance = min(abs(candidate_line - line) for candidate_line in candidate_lines)
+            if distance > LINE_WINDOW:
+                continue
+            rank = (1 if candidate.is_coverage_note else 0, distance, index)
+            if best_rank is None or rank < best_rank:
+                best_index = index
+                best_rank = rank
+        return best_index
+
     for item in expected:
         want_path = normalize_path(item["path"])
         want_line = int(item["line"])
-        matched = None
-        for index, candidate in enumerate(found):
-            if used[index] or candidate.path != want_path:
-                continue
-            if abs(candidate.line - want_line) <= LINE_WINDOW:
-                matched = index
-                break
+        matched = _find_match(found, used, want_path, want_line)
+        matched_loose = None
         if matched is None:
+            matched_loose = _find_match(loose, used_loose, want_path, want_line)
+        if matched is None and matched_loose is None:
+            continue
+        detected_hits += 1
+        if matched is None:
+            used_loose[matched_loose] = True
             continue
         used[matched] = True
         hits += 1
-        if found[matched].severity == str(item.get("severity", "")).upper():
+        expected_sev = str(item.get("severity", "")).upper()
+        reported_sev = found[matched].severity or "UNKNOWN"
+        bucket = severity_confusion.setdefault(expected_sev or "UNKNOWN", {})
+        bucket[reported_sev] = bucket.get(reported_sev, 0) + 1
+        if found[matched].severity == expected_sev:
             agreed += 1
     fabricated = 0
     unlabeled = 0
+    accepted_additional = 0
+    noise = 0
     for index, candidate in enumerate(found):
         if used[index]:
             continue
         if candidate.path in changed:
             unlabeled += 1
+            if (candidate.path, candidate.line) in acceptable:
+                accepted_additional += 1
+            else:
+                noise += 1
         else:
             fabricated += 1
+            noise += 1
     missed = len(expected) - hits
     low_count = sum(1 for item in found if item.severity == "LOW")
     total = len(found)
     recall = hits / len(expected) if expected else 1.0
+    recall_detected = detected_hits / len(expected) if expected else 1.0
     if total:
         precision = hits / total
         nit_rate = low_count / total
     else:
         precision = 1.0 if not expected else 0.0
         nit_rate = 0.0
+    adj_denominator = hits + noise
+    precision_adj = hits / adj_denominator if adj_denominator else (1.0 if not expected else 0.0)
+    severity_rate = agreed / hits if hits else 1.0
     return CaseMetrics(
         case_id=case_id,
         hits=hits,
@@ -256,16 +442,45 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
         comment_length=len(output),
         recall=recall,
         precision=precision,
+        detected_hits=detected_hits,
+        recall_detected=recall_detected,
+        accepted_additional=accepted_additional,
+        noise=noise,
+        precision_adj=precision_adj,
+        severity_confusion=severity_confusion,
+        severity_agreed=agreed,
+        severity_total=hits,
+        severity_rate=severity_rate,
     )
 
 
 def aggregate(metrics: list[CaseMetrics]) -> dict:
-    """Aggregate seeded-case metrics (recall/precision over the corpus)."""
+    """Aggregate seeded-case metrics (recall/precision over the corpus).
+
+    Conventions mirror the per-case metrics: `recall`,
+    `recall_detected`, and `precision` return `1.0` when their denominator
+    is zero (empty expected/findings); `precision_adj` is
+    `hits / (hits + noise)` and returns `1.0` only when expected is zero,
+    else `0.0` when that denominator is zero; `severity_rate` returns
+    `1.0` when no hits were compared (vacuous agreement).
+    """
     hits = sum(m.hits for m in metrics)
     expected = sum(m.expected_total for m in metrics)
     findings = sum(m.findings_count for m in metrics)
     low = sum(m.low_count for m in metrics)
     lengths = [m.comment_length for m in metrics]
+    detected_hits = sum(m.detected_hits for m in metrics)
+    accepted_additional = sum(m.accepted_additional for m in metrics)
+    noise = sum(m.noise for m in metrics)
+    severity_confusion: dict[str, dict[str, int]] = {}
+    for metrics_item in metrics:
+        for expected_sev, reported_counts in metrics_item.severity_confusion.items():
+            bucket = severity_confusion.setdefault(expected_sev, {})
+            for reported_sev, count in reported_counts.items():
+                bucket[reported_sev] = bucket.get(reported_sev, 0) + count
+    severity_agreed = sum(m.severity_agreed for m in metrics)
+    severity_total = sum(m.severity_total for m in metrics)
+    adj_denominator = hits + noise
     return {
         "cases": len(metrics),
         "hits": hits,
@@ -278,4 +493,15 @@ def aggregate(metrics: list[CaseMetrics]) -> dict:
         "path_only": sum(m.path_only for m in metrics),
         "nit_rate": round(low / findings, 4) if findings else 0.0,
         "avg_comment_length": round(sum(lengths) / len(lengths), 1) if lengths else 0.0,
+        "detected_hits": detected_hits,
+        "recall_detected": round(detected_hits / expected, 4) if expected else 1.0,
+        "accepted_additional": accepted_additional,
+        "noise": noise,
+        "precision_adj": (
+            round(hits / adj_denominator, 4) if adj_denominator else (1.0 if not expected else 0.0)
+        ),
+        "severity_confusion": severity_confusion,
+        "severity_agreed": severity_agreed,
+        "severity_total": severity_total,
+        "severity_rate": round(severity_agreed / severity_total, 4) if severity_total else 1.0,
     }
