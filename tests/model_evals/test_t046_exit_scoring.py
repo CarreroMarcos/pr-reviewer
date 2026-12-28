@@ -170,8 +170,13 @@ def test_build_result_multi_round_and_insufficient_inputs_never_pass():
 
 def test_build_result_refuses_vacuous_or_malformed_inputs():
     pin, base = _fixture_pin()
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match="no cases"):
         t046.build_result({"meta": {"runs_per_case": 3}, "cases": {}}, base)
+    for bad_cases in (None, [], ["c1"], "", "cases", 3):
+        altered = json.loads(json.dumps(pin))
+        altered["cases"] = bad_cases
+        with pytest.raises(SystemExit, match="cases"):
+            t046.build_result(altered, base)
     missing = json.loads(json.dumps(pin))
     del missing["meta"]["runs_per_case"]
     with pytest.raises(SystemExit):

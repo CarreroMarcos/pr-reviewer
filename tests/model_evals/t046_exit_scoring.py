@@ -79,7 +79,12 @@ def build_result(
     """
     if not isinstance(pin, Mapping):
         raise SystemExit("pin root is not a mapping — refusing to emit a vacuous report")
-    cases = pin.get("cases") or {}
+    cases = pin.get("cases")
+    if not isinstance(cases, Mapping):
+        raise SystemExit(
+            f"pin cases is not a mapping (got {type(cases).__name__})"
+            " — refusing to emit a vacuous report"
+        )
     if not cases:
         raise SystemExit("pin has no cases to score — refusing to emit a vacuous report")
     meta = pin.get("meta")
