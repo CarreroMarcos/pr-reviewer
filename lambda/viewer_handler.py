@@ -144,7 +144,8 @@ def _sanitize_json(value):
 
 
 def _sanitize_event(event: dict) -> dict:
-    fields = _MODEL_TEXT_FIELDS.get(event.get("type"))
+    event_type = event.get("type")
+    fields = _MODEL_TEXT_FIELDS.get(event_type) if isinstance(event_type, str) else None
     if not fields:
         return event
     sanitized = dict(event)
@@ -168,27 +169,35 @@ def _sanitize_events_jsonl(body: str) -> str:
             continue
         try:
             parsed = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             out.append(_sanitize_model_text(line))
             continue
-        if isinstance(parsed, dict):
-            sanitized = _sanitize_event(parsed)
-            if sanitized != parsed:
-                out.append(
-                    json.dumps(sanitized, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-                )
-            else:
-                out.append(line)
-        else:
-            sanitized_value = _sanitize_json(parsed)
-            if sanitized_value != parsed:
-                out.append(
-                    json.dumps(
-                        sanitized_value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        try:
+            if isinstance(parsed, dict):
+                sanitized = _sanitize_event(parsed)
+                if sanitized != parsed:
+                    out.append(
+                        json.dumps(
+                            sanitized, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+                        )
                     )
-                )
+                else:
+                    out.append(line)
             else:
-                out.append(line)
+                sanitized_value = _sanitize_json(parsed)
+                if sanitized_value != parsed:
+                    out.append(
+                        json.dumps(
+                            sanitized_value,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=True,
+                        )
+                    )
+                else:
+                    out.append(line)
+        except RecursionError:
+            out.append(_sanitize_model_text(line))
     return "\n".join(out)
 
 

@@ -115,7 +115,8 @@ def sanitize_event(event: dict[str, Any]) -> dict[str, Any]:
     JSON types, event schema, IDs, and coordinates are preserved:
     only the named model-derived fields are transformed.
     """
-    fields = _MODEL_TEXT_FIELDS.get(event.get("type"))
+    event_type = event.get("type")
+    fields = _MODEL_TEXT_FIELDS.get(event_type) if isinstance(event_type, str) else None
     if not fields:
         return event
     sanitized = dict(event)

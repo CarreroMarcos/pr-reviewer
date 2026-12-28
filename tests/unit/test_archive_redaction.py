@@ -9,6 +9,8 @@ JSON types are preserved.
 
 import json
 
+import pytest
+
 import viewer_handler
 from common.archive import render_events_jsonl
 from common.events import (
@@ -263,6 +265,33 @@ def test_viewer_sanitizes_malformed_event_line_without_500(monkeypatch):
     assert resp["statusCode"] == 200
     assert EMAIL not in resp["body"]
     assert "[redacted:email]" in resp["body"]
+
+
+@pytest.mark.parametrize("bad_type", [["x"], {"x": "y"}, 7, None, True])
+def test_viewer_non_string_type_served_without_500(monkeypatch, bad_type):
+    key = f"runs/{PR}/{SHA}/{RUN_ID}/events.jsonl"
+    line = json.dumps({"type": bad_type, "ts": 1})
+    resp = _viewer_get(monkeypatch, key, (line + "\n").encode())
+    assert resp["statusCode"] == 200
+    assert resp["body"] == line + "\n"
+
+
+def test_viewer_deeply_nested_json_line_served_without_500(monkeypatch):
+    key = f"runs/{PR}/{SHA}/{RUN_ID}/events.jsonl"
+    depth = 5000
+    line = "[" * depth + EMAIL + "]" * depth
+    resp = _viewer_get(monkeypatch, key, (line + "\n").encode())
+    assert resp["statusCode"] == 200
+    assert EMAIL not in resp["body"]
+    assert "[redacted:email]" in resp["body"]
+
+
+def test_events_sanitize_event_non_string_type_unchanged():
+    from common.events import sanitize_event
+
+    event = {"v": 1, "run_id": RUN_ID, "ts": 1, "type": ["x"], "findings": [EMAIL]}
+    assert sanitize_event(event) == event
+    assert sanitize_event({"type": {"x": "y"}}) == {"type": {"x": "y"}}
 
 
 def test_viewer_response_headers_on_all_outcomes(monkeypatch):
