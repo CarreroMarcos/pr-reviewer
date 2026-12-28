@@ -68,3 +68,17 @@ def test_empty_findings_sentinel_scores_zero_precision() -> None:
     assert (metrics.hits, metrics.missed, metrics.findings_count) == (0, 1, 0)
     assert metrics.precision == 0.0
     assert aggregate([metrics])["recall"] == 0.0
+
+
+def test_path_only_classification_preserves_unparsable_and_miss() -> None:
+    hit = score_output("c", _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x."), _MANIFEST)
+    assert (hit.hits, hit.path_only, hit.unparsable) == (1, 0, 0)
+    path_only = score_output(
+        "c", _output("- [MEDIUM] `src/app/db.py` — missing line anchor. Fix: x."), _MANIFEST
+    )
+    assert (path_only.hits, path_only.missed) == (0, 1)
+    assert (path_only.path_only, path_only.unparsable) == (1, 1)
+    bare = score_output("c", _output("- [HIGH] src/app/db.py:14 — bare anchor. Fix: x."), _MANIFEST)
+    assert (bare.hits, bare.missed) == (0, 1)
+    assert (bare.path_only, bare.unparsable) == (0, 1)
+    assert aggregate([path_only])["path_only"] == 1

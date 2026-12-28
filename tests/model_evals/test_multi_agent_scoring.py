@@ -10,6 +10,7 @@ effort selection.
 import math
 
 import multi_agent_scoring as mas
+import pytest
 
 
 def vec(*values):
@@ -146,6 +147,7 @@ def test_kills_clean_when_unmatched():
         manifests={"c": {"expected_findings": [manifest_item()]}},
         vectors={},
         subtle_ids=[],
+        runs_per_case=1,
     )
     assert report["wrongful_kills"] == 0
     assert report["subtle_violations"] == []
@@ -157,6 +159,7 @@ def test_kills_location_match_counts():
         manifests={"c": {"expected_findings": [manifest_item()]}},
         vectors={},
         subtle_ids=[],
+        runs_per_case=1,
     )
     assert report["wrongful_kills"] == 1
     assert report["matches"][0]["candidate_id"] == "k1"
@@ -172,6 +175,7 @@ def test_kills_cosine_match_counts():
         manifests={"c": {"expected_findings": [manifest_item()]}},
         vectors=vectors,
         subtle_ids=[],
+        runs_per_case=1,
     )
     assert report["wrongful_kills"] == 1
 
@@ -185,6 +189,7 @@ def test_subtle_survival_rules():
         manifests=manifests,
         vectors={},
         subtle_ids=["s"],
+        runs_per_case=1,
     )
     assert len(bad["subtle_violations"]) == 1
     # Escalated (survived) subtle -> clean.
@@ -193,6 +198,7 @@ def test_subtle_survival_rules():
         manifests=manifests,
         vectors={},
         subtle_ids=["s"],
+        runs_per_case=1,
     )
     assert ok["wrongful_kills"] == 0
     assert ok["subtle_violations"] == []
@@ -202,6 +208,7 @@ def test_subtle_survival_rules():
         manifests=manifests,
         vectors={},
         subtle_ids=["s"],
+        runs_per_case=1,
     )
     assert len(missing["subtle_violations"]) == 1
 
@@ -260,12 +267,18 @@ def test_floors_clean_and_violated():
 
 
 def clean_inputs():
+    """All-green full-mode fixture under the Mars ruling 2026-12-27
+    kill-gate rule: this SUPERSEDES the old deterministic-0-bar ruling
+    (previously kills_checked=0 still passed) — the fixture now carries
+    kills_checked >= 3 and complete subtle coverage (subtle_checked ==
+    subtle_expected)."""
     kills = {
         "wrongful_kills": 0,
         "matches": [],
         "subtle_violations": [],
-        "kills_checked": 0,
-        "subtle_checked": 1,
+        "kills_checked": 3,
+        "subtle_checked": 2,
+        "subtle_expected": 2,
     }
     fidelity = {"dropped": 0, "invented": 0, "details": []}
     floors = {"fabricated": 0, "forbidden_hits": [], "passed": True}
@@ -287,6 +300,7 @@ def test_kill_counters_split_populations():
         },
         vectors={},
         subtle_ids=["s"],
+        runs_per_case=1,
     )
     assert report["wrongful_kills"] == 1
     assert report["kills_checked"] == 1
@@ -447,3 +461,85 @@ def test_location_regex_range_anchor_tolerance():
     assert scoring._LOCATION_RE.search("`src/a.py:7`").groups() == ("src/a.py", "7")
     assert scoring._LOCATION_RE.search("`src/a.py:7-`") is None
     assert scoring._LOCATION_RE.search("`src/a.py:7-8-9`") is None
+
+
+def test_kill_subtle_expected_uses_configured_runs_not_observed():
+    """N2: subtle_expected = Σ subtle manifest findings × configured
+    runs_per_case, independent of how many run rows were observed."""
+    manifests = {
+        "s1": {"expected_findings": [manifest_item(), manifest_item(line=20)]},
+        "s2": {"expected_findings": [manifest_item()]},
+    }
+    report = mas.wrongful_kill_report(
+        runs=[run_row(case_id="s1", survived=["v1"], candidates=[with_id("v1", cand())])],
+        manifests=manifests,
+        vectors={},
+        subtle_ids=["s1", "s2"],
+        runs_per_case=3,
+    )
+    assert report["subtle_expected"] == 9  # (2 + 1) * 3, never observed runs
+    assert report["subtle_checked"] == 2
+    assert report["kills_checked"] == 0
+
+
+@pytest.mark.parametrize(
+    "kills_checked,subtle_checked,subtle_expected",
+    [(0, 2, 2), (2, 2, 2), (3, 1, 2), (3, 2, None)],
+)
+def test_kill_gate_coverage_shortfall_is_inconclusive(
+    kills_checked, subtle_checked, subtle_expected
+):
+    """Mars ruling 2026-12-27 (supersedes the deterministic-0-bar pass):
+    below kills_checked minimum, incomplete subtle coverage, or missing
+    subtle_expected makes the gate inconclusive — never pass — and keeps
+    the overall effort needs-mars-ruling."""
+    kills, fidelity, floors = clean_inputs()
+    kills.update(
+        kills_checked=kills_checked,
+        subtle_checked=subtle_checked,
+        subtle_expected=subtle_expected,
+    )
+    assert mas.wrongful_kills_verdict(kills) == "inconclusive"
+    out = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        mode="full",
+        p95_low=100.0,
+        p95_default=200.0,
+    )
+    assert out["verdicts"]["wrongful_kills"] != "pass"
+    assert out["effort"] == "needs-mars-ruling"
+    assert out["metrics"]["kills_checked"] == kills_checked
+    assert out["metrics"]["subtle_checked"] == subtle_checked
+
+
+def test_band_resolution_multi_round_and_ambiguous_inputs():
+    """Multi-round input resolves deterministically via the pre-registered
+    thresholds; missing/extra/ambiguous/non-finite inputs never read pass."""
+    resolved = mas.band_resolution_report(
+        recall_rounds=[-0.03, 0.05],
+        precision_rounds=[0.08564814814814814, 0.10185185185185182],
+    )
+    assert resolved["resolved"] is True
+    assert resolved["verdicts"] == {"recall": "pass", "precision": "pass"}
+    assert abs(resolved["means"]["precision"] - 0.09375) < 1e-9
+    assert resolved["means"]["recall"] == pytest.approx(0.01)
+    cases = [
+        ([], [], False),
+        ([-0.03], [0.10], False),
+        ([-0.01, 0.0, 0.01], [0.10], False),
+        ([-0.03], [0.10], True),
+        ([float("nan")], [0.10], False),
+    ]
+    for recall_rounds, precision_rounds, ambiguous in cases:
+        out = mas.band_resolution_report(
+            recall_rounds=recall_rounds,
+            precision_rounds=precision_rounds,
+            ambiguous=ambiguous,
+        )
+        assert out["resolved"] is False
+        assert out["verdicts"]["recall"] != "pass"
+        assert out["verdicts"]["precision"] != "pass"

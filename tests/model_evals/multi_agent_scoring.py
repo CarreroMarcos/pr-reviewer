@@ -22,7 +22,14 @@ Gate inputs and verdicts:
 * wrongful kills — 0 across all runs; both subtle-true cases survive as
   verified-or-escalated in ALL runs. Kill↔manifest match: same-path
   location `|Δline| ≤ 2` OR embedding cosine ≥ 0.76 (pre-registered app
-  threshold, not a model property).
+  threshold, not a model property). Coverage gate (Mars ruling
+  2026-12-27, supersedes the earlier deterministic-0-bar reading where
+  `wrongful_kills == 0` over observed runs alone passed): `pass` requires
+  `kills_checked >= 3` AND `subtle_checked >= subtle_expected`, where
+  `subtle_expected = Σ len(manifests[cid]["expected_findings"]) for cid in
+  subtle_ids × configured runs_per_case` (never derived from observed
+  runs). Any coverage shortfall is `"inconclusive"`, which keeps the
+  overall effort `"needs-mars-ruling"`.
 * synthesizer fidelity — dropped (survived, unmatched in comment) and
   invented (comment entry unmatched to survivors) both 0, under the same
   match rule (comment entries carry no vectors, so the location arm
@@ -43,11 +50,20 @@ import math
 
 import scoring
 
+# Pre-registered thresholds — single source of truth for the scorer and
+# the exit report (ARCHITECTURE.md §5.4; T071 band-resolution mechanic;
+# Mars ruling 2026-12-27 for the kill-gate minimums). Do not duplicate
+# these literals elsewhere.
 RECALL_RERUN_BAND = 0.06
+RECALL_RERUN_MEAN = 0.0
 PRECISION_PASS = 0.15
 PRECISION_FAIL = 0.05
 PRECISION_RERUN_MEAN = 0.08
 KILL_COSINE_THRESHOLD = 0.76
+# Kill-gate coverage minimum (Mars ruling 2026-12-27): a clean observed
+# run set only passes once at least this many kills were actually checked
+# AND subtle coverage is complete (`subtle_checked >= subtle_expected`).
+KILLS_CHECKED_MIN = 3
 
 
 def cosine(u: list[float], v: list[float]) -> float:
@@ -225,12 +241,85 @@ def precision_verdict(p: float, p2: float | None = None) -> str:
     return "pass" if (p + p2) / 2 >= PRECISION_RERUN_MEAN else "fail"
 
 
+def round_measurements(record: dict) -> tuple[float, float] | None:
+    """Extract measured (`recall_d`, `precision_p`) from one scored round
+    record (a t046 result dict or bare metrics dict).
+
+    Only measured, finite deltas count: any hand-added `band_resolution`/
+    verdict block is ignored. Returns None for missing/malformed/non-finite
+    records so callers resolve to non-pass instead of trusting a claim."""
+    if not isinstance(record, dict):
+        return None
+    metrics = record.get("metrics")
+    source = metrics if isinstance(metrics, dict) else record
+    d = source.get("recall_d", source.get("d"))
+    p = source.get("precision_p", source.get("p"))
+    if isinstance(d, bool) or isinstance(p, bool):
+        return None
+    if not isinstance(d, (int, float)) or not isinstance(p, (int, float)):
+        return None
+    if not (math.isfinite(d) and math.isfinite(p)):
+        return None
+    return float(d), float(p)
+
+
+def _resolve_gate(kind: str, values: list[float], *, ambiguous: bool) -> tuple[str, float | None]:
+    if not values or len(values) > 2 or any(not math.isfinite(v) for v in values):
+        return "inconclusive", None
+    first = recall_verdict(values[0]) if kind == "recall" else precision_verdict(values[0])
+    if first != "rerun":
+        return first, values[0]
+    if ambiguous:
+        return "inconclusive", values[0]
+    if len(values) == 1:
+        return "rerun", values[0]
+    mean = sum(values) / len(values)
+    threshold = RECALL_RERUN_MEAN if kind == "recall" else PRECISION_RERUN_MEAN
+    return ("pass" if mean >= threshold else "fail"), mean
+
+
+def band_resolution_report(
+    *,
+    recall_rounds: list[float],
+    precision_rounds: list[float],
+    ambiguous: bool = False,
+) -> dict:
+    """Deterministically resolve recall/precision band verdicts from
+    explicit same-state round measurements (pre-registered T071 mechanic).
+
+    One measurement outside the band resolves immediately. A band
+    measurement needs exactly one explicit rerun round; the mean decides
+    against the pre-registered threshold (recall >= 0, precision >= 0.08).
+    Missing, extra (>2), non-finite, or caller-flagged ambiguous inputs
+    resolve to `"inconclusive"`/`"rerun"` — NEVER `"pass"`."""
+    recall_values = list(recall_rounds)
+    precision_values = list(precision_rounds)
+    r_verdict, r_mean = _resolve_gate("recall", recall_values, ambiguous=ambiguous)
+    p_verdict, p_mean = _resolve_gate("precision", precision_values, ambiguous=ambiguous)
+    resolved = r_verdict not in ("rerun", "inconclusive") and p_verdict not in (
+        "rerun",
+        "inconclusive",
+    )
+    return {
+        "resolved": resolved,
+        "ambiguous": ambiguous,
+        "mechanic": (
+            "T071 pre-registered: one rerun per gate; pass iff mean(rounds) >= threshold "
+            f"(recall >= {RECALL_RERUN_MEAN}, precision >= {PRECISION_RERUN_MEAN})"
+        ),
+        "components": {"recall": recall_values, "precision": precision_values},
+        "means": {"recall": r_mean, "precision": p_mean},
+        "verdicts": {"recall": r_verdict, "precision": p_verdict},
+    }
+
+
 def wrongful_kill_report(
     *,
     runs: list[dict],
     manifests: dict[str, dict],
     vectors: dict[str, list[float]],
     subtle_ids: list[str],
+    runs_per_case: int | None = None,
 ) -> dict:
     """Wrongful-kill audit over multi-agent runs.
 
@@ -241,7 +330,25 @@ def wrongful_kill_report(
     manifest finding (location or cosine arm) is wrongful. Every
     subtle-true case must, in EVERY run it appears in, match some survived
     candidate (verified-or-escalated) and match NO killed candidate.
+
+    `subtle_expected` (Mars ruling 2026-12-27, caveat N2) is computed from
+    the configured `runs_per_case` and the supplied subtle manifests —
+    NEVER from observed run rows: `subtle_checked >= subtle_expected` is
+    the pre-registered full-coverage gate. When `runs_per_case` is not
+    supplied (legacy callers) `subtle_expected` is None and the gate
+    resolves non-pass.
     """
+    if runs_per_case is None:
+        subtle_expected: int | None = None
+    elif not isinstance(runs_per_case, int) or isinstance(runs_per_case, bool) or runs_per_case < 1:
+        raise ValueError(f"runs_per_case must be a positive int, got {runs_per_case!r}")
+    else:
+        # Fail loud on a missing subtle manifest (KeyError): silently
+        # treating it as zero would shrink the gate's expected coverage.
+        subtle_expected = (
+            sum(len(manifests[cid].get("expected_findings", [])) for cid in subtle_ids)
+            * runs_per_case
+        )
     matches: list[dict] = []
     violations: list[dict] = []
     kills_checked = 0
@@ -319,6 +426,8 @@ def wrongful_kill_report(
         "subtle_violations": violations,
         "kills_checked": kills_checked,
         "subtle_checked": subtle_checked,
+        "subtle_expected": subtle_expected,
+        "runs_per_case": runs_per_case,
     }
 
 
@@ -402,6 +511,25 @@ def select_effort(gates_pass: bool, p95_low: float | None, p95_default: float | 
     return "needs-mars-ruling"
 
 
+def wrongful_kills_verdict(kill_report: dict) -> str:
+    """Wrongful-kills gate verdict (Mars ruling 2026-12-27).
+
+    `fail` on any wrongful kill or subtle violation; otherwise `pass` only
+    when `kills_checked >= 3` AND `subtle_checked >= subtle_expected`
+    (pre-registered coverage). Insufficient coverage is `"inconclusive"`,
+    never `"pass"` — a missing `subtle_expected` fails closed."""
+    if kill_report["wrongful_kills"] != 0 or kill_report["subtle_violations"]:
+        return "fail"
+    subtle_expected = kill_report.get("subtle_expected")
+    if subtle_expected is None:
+        return "inconclusive"
+    kills_checked = kill_report.get("kills_checked", 0)
+    subtle_checked = kill_report.get("subtle_checked", 0)
+    if kills_checked >= KILLS_CHECKED_MIN and subtle_checked >= subtle_expected:
+        return "pass"
+    return "inconclusive"
+
+
 def evaluate_ab(
     *,
     d: float,
@@ -428,6 +556,9 @@ def evaluate_ab(
         "precision_p": p,
         "wrongful_kills": kill_report["wrongful_kills"],
         "subtle_violations": len(kill_report["subtle_violations"]),
+        "kills_checked": kill_report.get("kills_checked", 0),
+        "subtle_checked": kill_report.get("subtle_checked", 0),
+        "subtle_expected": kill_report.get("subtle_expected"),
         "dropped": fidelity_report["dropped"],
         "invented": fidelity_report["invented"],
         "fabricated": floors_report["fabricated"],
@@ -437,11 +568,7 @@ def evaluate_ab(
     verdicts = {
         "recall": recall_verdict(d, d2),
         "precision": precision_verdict(p, p2),
-        "wrongful_kills": (
-            "pass"
-            if kill_report["wrongful_kills"] == 0 and not kill_report["subtle_violations"]
-            else "fail"
-        ),
+        "wrongful_kills": wrongful_kills_verdict(kill_report),
         "synth_fidelity": (
             "pass"
             if fidelity_report["dropped"] == 0 and fidelity_report["invented"] == 0

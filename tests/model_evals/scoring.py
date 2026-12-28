@@ -20,6 +20,12 @@ _NEXT_SECTION_RE = re.compile(r"^##\s+\S.*$", re.MULTILINE)
 _BULLET_RE = re.compile(r"^\s*[-*]\s+(.*)$")
 _SEVERITY_RE = re.compile(r"\[\s*(HIGH|MEDIUM|LOW)\s*\]", re.IGNORECASE)
 _LOCATION_RE = re.compile(r"`([^`\s]+?)\s*:\s*(\d+)(?:\s*-\s*\d+)?`")
+_BACKTICK_RE = re.compile(r"`([^`\s]+)`")
+# Path-only classification (F6): a backticked repository path with no
+# `:LINE` anchor (e.g. `src/app/worker.py`). Additive diagnostic only —
+# such bullets still count as `unparsable` and can never produce a hit
+# (adversary M3: do NOT loosen the anchor parser to accept bare paths).
+_PATH_ONLY_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]*$")
 
 
 @dataclass(frozen=True)
@@ -29,6 +35,19 @@ class ParsedFinding:
     path: str
     line: int
     severity: str | None
+
+
+@dataclass(frozen=True)
+class ParsedFindings:
+    """Full Findings-section classification (additive diagnostics).
+
+    `unparsable` still counts every unparseable bullet/prose line; the
+    `path_only` counter is a subset of `unparsable` naming backticked
+    repository paths that lack a `:LINE` anchor."""
+
+    findings: list[ParsedFinding]
+    unparsable: int
+    path_only: int
 
 
 @dataclass(frozen=True)
@@ -42,6 +61,7 @@ class CaseMetrics:
     fabricated: int
     unlabeled: int
     unparsable: int
+    path_only: int
     findings_count: int
     low_count: int
     nit_rate: float
@@ -59,6 +79,7 @@ class CaseMetrics:
             "fabricated": self.fabricated,
             "unlabeled": self.unlabeled,
             "unparsable": self.unparsable,
+            "path_only": self.path_only,
             "findings_count": self.findings_count,
             "low_count": self.low_count,
             "nit_rate": round(self.nit_rate, 4),
@@ -87,16 +108,31 @@ def findings_section(output: str) -> str:
     return rest[: following.start()] if following else rest
 
 
-def parse_findings(output: str) -> tuple[list[ParsedFinding], int]:
-    """Parse the Findings section; return (findings, unparsable count).
+def _is_path_only(body: str) -> bool:
+    """True when a bullet body carries a backticked repository path with
+    no `:LINE` anchor (classification only — the bullet still counts as
+    `unparsable` and never scores as a hit)."""
+    for token in _BACKTICK_RE.findall(body):
+        if ":" in token:
+            continue
+        if _PATH_ONLY_RE.match(token):
+            return True
+    return False
+
+
+def parse_findings_detailed(output: str) -> ParsedFindings:
+    """Parse the Findings section and classify unparseable lines.
 
     Bullet lines without a parseable backticked `path:LINE` location count
     as `unparsable`, as does any other non-blank prose line that is not the
     empty-findings sentinel (wrapped-bullet continuations included — keep
-    finding bullets on one line).
+    finding bullets on one line). Bullets whose only anchor is a backticked
+    path without `:LINE` additionally increment `path_only`; they remain
+    `unparsable` and are never matched as hits.
     """
     findings: list[ParsedFinding] = []
     unparsable = 0
+    path_only = 0
     for line in findings_section(output).splitlines():
         if not line.strip() or FINDINGS_SENTINEL in line:
             continue
@@ -108,6 +144,8 @@ def parse_findings(output: str) -> tuple[list[ParsedFinding], int]:
         location = _LOCATION_RE.search(body)
         if location is None:
             unparsable += 1
+            if _is_path_only(body):
+                path_only += 1
             continue
         severity = _SEVERITY_RE.search(body)
         findings.append(
@@ -117,7 +155,13 @@ def parse_findings(output: str) -> tuple[list[ParsedFinding], int]:
                 severity=severity.group(1).upper() if severity else None,
             )
         )
-    return findings, unparsable
+    return ParsedFindings(findings=findings, unparsable=unparsable, path_only=path_only)
+
+
+def parse_findings(output: str) -> tuple[list[ParsedFinding], int]:
+    """Parse the Findings section; return (findings, unparsable count)."""
+    parsed = parse_findings_detailed(output)
+    return parsed.findings, parsed.unparsable
 
 
 def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
@@ -129,7 +173,8 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
     """
     expected = manifest.get("expected_findings", [])
     changed = {normalize_path(path) for path in manifest.get("changed_paths", [])}
-    found, unparsable = parse_findings(output)
+    parsed = parse_findings_detailed(output)
+    found, unparsable, path_only = parsed.findings, parsed.unparsable, parsed.path_only
     used = [False] * len(found)
     hits = 0
     agreed = 0
@@ -176,6 +221,7 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
         fabricated=fabricated,
         unlabeled=unlabeled,
         unparsable=unparsable,
+        path_only=path_only,
         findings_count=total,
         low_count=low_count,
         nit_rate=nit_rate,
@@ -202,6 +248,7 @@ def aggregate(metrics: list[CaseMetrics]) -> dict:
         "fabricated": sum(m.fabricated for m in metrics),
         "unlabeled": sum(m.unlabeled for m in metrics),
         "unparsable": sum(m.unparsable for m in metrics),
+        "path_only": sum(m.path_only for m in metrics),
         "nit_rate": round(low / findings, 4) if findings else 0.0,
         "avg_comment_length": round(sum(lengths) / len(lengths), 1) if lengths else 0.0,
     }

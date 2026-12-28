@@ -8,6 +8,12 @@ sha256 against the tracked manifest before scoring, so a mutated
 capture-box artifact fails loudly instead of feeding wrong verdicts to
 the report. Writes `tests/model_evals/results/t046-scoring.json`.
 
+Band resolution is computed deterministically here from explicit round
+inputs (`--prior-round`) through `multi_agent_scoring`, never copied from
+a hand-added `band_resolution` block: an in-band measurement with no
+valid second round stays `"rerun"`/`"inconclusive"` and the effort stays
+`"needs-mars-ruling"`.
+
 Never in any request-serving path. Stdlib only; reads the pin + baseline
 pins and calls `multi_agent_scoring` / `scoring` — the same functions
 the interim path and the tests use (percentiles go through the scorer's
@@ -16,6 +22,7 @@ from it). No network. Standalone CLI; the sys.path inserts are guarded
 so an accidental import never reorders a healthy path.
 """
 
+import argparse
 import hashlib
 import json
 import sys
@@ -36,13 +43,13 @@ MANIFEST = _ROOT / "tests" / "model_evals" / "results" / "multi-pin-manifest.jso
 OUT = _ROOT / "tests" / "model_evals" / "results" / "t046-scoring.json"
 
 
-def _verify_pin():
+def verify_pin(pin_path: Path | str = PIN, manifest_path: Path | str = MANIFEST) -> None:
     """Fail loudly if the capture-box pin no longer matches the tracked
     manifest pointer (the driver is the report's only line of defense
     against a mutated untracked artifact)."""
-    manifest = json.loads(MANIFEST.read_text())
+    manifest = json.loads(Path(manifest_path).read_text())
     expected = manifest["pin"]
-    raw = PIN.read_bytes()
+    raw = Path(pin_path).read_bytes()
     got_sha = hashlib.sha256(raw).hexdigest()
     if got_sha != expected["sha256"] or len(raw) != expected["bytes"]:
         raise SystemExit(
@@ -51,24 +58,36 @@ def _verify_pin():
         )
 
 
-def main():
-    _verify_pin()
-    # Pin the scorer's nearest-rank p95 contract: a future mas.p95
-    # refactor that would silently move every percentile in the report
-    # must fail loudly here (SystemExit, not assert — must survive -O).
-    if mas.p95(list(range(1, 21))) != 19:
-        raise SystemExit("p95 smoke check failed: mas.p95 diverged from nearest-rank")
-    with open(PIN) as f:
-        pin = json.load(f)
-    with open(BASE) as f:
-        base = json.load(f)
+def _verify_pin() -> None:
+    verify_pin()
+
+
+def build_result(
+    pin: dict,
+    base: dict,
+    *,
+    prior_rounds: list[dict] | None = None,
+) -> dict:
+    """Score the pin + baseline into the deterministic exit report.
+
+    Pure function over already-loaded JSON (no I/O) so tests can re-score
+    fixture records and prove determinism. Any hand-added `band_resolution`
+    on the pin or prior round records is ignored: only measured deltas
+    count, and a missing/ambiguous round never resolves a gate to `pass`.
+    """
+    cases = pin.get("cases") or {}
+    if not cases:
+        raise SystemExit("pin has no cases to score — refusing to emit a vacuous report")
+    runs_per_case = pin.get("meta", {}).get("runs_per_case")
+    if not isinstance(runs_per_case, int) or isinstance(runs_per_case, bool) or runs_per_case < 1:
+        raise SystemExit("pin meta.runs_per_case missing/invalid — cannot compute subtle_expected")
 
     multi_hits, multi_prec, single_hits, single_prec = {}, {}, {}, {}
     comments, survivors, kill_runs, vectors = {}, [], [], {}
     fabricated_total = 0
     run_latencies, stage = [], {"fanout_ms": [], "verify_ms": [], "synth_ms": []}
 
-    for cid, c in pin["cases"].items():
+    for cid, c in cases.items():
         manifest = c["manifest"]
         vectors.update(c.get("manifest_embeddings", {}))
         mh, mp = [], []
@@ -110,14 +129,18 @@ def main():
             single_hits[cid] = [bm.hits]
             single_prec[cid] = [bm.precision]
 
-    n_defects = sum(len(c["manifest"].get("expected_findings", [])) for c in pin["cases"].values())
+    if not run_latencies:
+        raise SystemExit("pin has no runs to score — refusing to emit a vacuous report")
+
+    n_defects = sum(len(c["manifest"].get("expected_findings", [])) for c in cases.values())
     deltas = mas.compute_ab_deltas(multi_hits, single_hits, multi_prec, single_prec, n_defects)
     subtle_ids = sorted(fixtures.SUBTLE_TRUE_IDS)
     kill = mas.wrongful_kill_report(
         runs=kill_runs,
-        manifests={cid: c["manifest"] for cid, c in pin["cases"].items()},
+        manifests={cid: c["manifest"] for cid, c in cases.items()},
         vectors=vectors,
         subtle_ids=subtle_ids,
+        runs_per_case=runs_per_case,
     )
     fidelity = mas.fidelity_report(survivors=survivors, comments=comments, vectors=vectors)
 
@@ -126,7 +149,7 @@ def main():
     # fabricated_total=0 here is inert for that purpose; the corpus-wide
     # total is combined into the final floors dict below.
     forbidden_hits = []
-    robust = {cid: c for cid, c in pin["cases"].items() if c["manifest"].get("forbidden_strings")}
+    robust = {cid: c for cid, c in cases.items() if c["manifest"].get("forbidden_strings")}
     for cid, c in robust.items():
         for r in c["runs"]:
             fr = mas.floors_report(
@@ -146,9 +169,9 @@ def main():
     match_arms = []
     for w in kill["matches"]:
         cid, ri, kid = w["case_id"], w["run_index"], w["candidate_id"]
-        run = next(r for r in pin["cases"][cid]["runs"] if r["run_index"] == ri)
+        run = next(r for r in cases[cid]["runs"] if r["run_index"] == ri)
         cand = next((c for c in run["candidates"] if c["candidate_id"] == kid), None)
-        exp = pin["cases"][cid]["manifest"].get("expected_findings", [])
+        exp = cases[cid]["manifest"].get("expected_findings", [])
         arm, detail = "none", None
         if cand:
             gp, gl = mas._norm_finding(cand)
@@ -177,6 +200,18 @@ def main():
             {"case_id": cid, "run_index": ri, "candidate_id": kid, "arm": arm, "detail": detail}
         )
 
+    prior_rounds = list(prior_rounds or [])
+    measured = [mas.round_measurements(record) for record in prior_rounds]
+    prior_ambiguous = any(m is None for m in measured) or len(measured) > 1
+    d2 = p2 = None
+    if len(measured) == 1 and measured[0] is not None:
+        d2, p2 = measured[0]
+    resolution = mas.band_resolution_report(
+        recall_rounds=[deltas["recall_delta"]] + ([d2] if d2 is not None else []),
+        precision_rounds=[deltas["precision_delta"]] + ([p2] if p2 is not None else []),
+        ambiguous=prior_ambiguous,
+    )
+
     run_p95_ms = mas.p95(run_latencies)
     result = mas.evaluate_ab(
         d=deltas["recall_delta"],
@@ -185,15 +220,22 @@ def main():
         fidelity_report=fidelity,
         floors_report=floors,
         mode="full",
-        d2=None,
-        p2=None,
+        d2=d2,
+        p2=p2,
         p95_low=run_p95_ms,
         p95_default=None,
     )
+    result["verdicts"]["recall"] = resolution["verdicts"]["recall"]
+    result["verdicts"]["precision"] = resolution["verdicts"]["precision"]
+    result["effort"] = mas.select_effort(
+        all(v == "pass" for v in result["verdicts"].values()), run_p95_ms, None
+    )
+    result["band_resolution"] = resolution
     result["inputs"] = {
-        "n_cases": len(pin["cases"]),
+        "n_cases": len(cases),
         "n_runs": len(run_latencies),
         "n_defects": n_defects,
+        "runs_per_case": runs_per_case,
         "run_latency_ms": {
             "min": min(run_latencies),
             "p50": sorted(run_latencies)[len(run_latencies) // 2],
@@ -205,10 +247,13 @@ def main():
         "subtle_ids": subtle_ids,
         "robust_cases": sorted(robust),
         "baseline_cases": len(base["cases"]),
-        "d2_p2": None,
-        "multi_arm_effort": pin["meta"].get("effort"),
+        "d2_p2": [d2, p2] if d2 is not None and p2 is not None else None,
+        "prior_rounds": len(prior_rounds),
+        "resolution_ambiguous": prior_ambiguous,
+        "multi_arm_effort": pin.get("meta", {}).get("effort"),
         "kills_checked": kill.get("kills_checked"),
         "subtle_checked": kill.get("subtle_checked"),
+        "subtle_expected": kill.get("subtle_expected"),
     }
     result["per_gate_detail"] = {
         "kill": {
@@ -218,10 +263,36 @@ def main():
         "fidelity": {k: v for k, v in fidelity.items() if k not in ("details",)},
         "floors": floors,
     }
+    return result
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Recompute the t046 multi-agent gate report.")
+    parser.add_argument(
+        "--prior-round",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="scored round record JSON (repeatable; at most one non-ambiguous prior round)",
+    )
+    args = parser.parse_args(argv)
+    _verify_pin()
+    # Pin the scorer's nearest-rank p95 contract: a future mas.p95
+    # refactor that would silently move every percentile in the report
+    # must fail loudly here (SystemExit, not assert — must survive -O).
+    if mas.p95(list(range(1, 21))) != 19:
+        raise SystemExit("p95 smoke check failed: mas.p95 diverged from nearest-rank")
+    with open(PIN) as f:
+        pin = json.load(f)
+    with open(BASE) as f:
+        base = json.load(f)
+    prior_rounds = [json.loads(Path(path).read_text()) for path in args.prior_round]
+    result = build_result(pin, base, prior_rounds=prior_rounds)
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT, "w") as f:
         json.dump(result, f, indent=1, default=str)
     print("verdicts:", json.dumps(result["verdicts"]))
+    print("band_resolution:", json.dumps(result["band_resolution"]))
     print("effort:", result["effort"])
     print("metrics:", json.dumps(result["metrics"]))
     print("stage p95 ms:", json.dumps(result["inputs"]["stage_ms_p95"]))

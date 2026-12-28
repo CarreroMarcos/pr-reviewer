@@ -1,0 +1,168 @@
+"""Unit tests for the out-of-band t046 exit-report generator (offline).
+
+Covers F3 (deterministic band resolution from explicit round records, no
+trust in hand-added `band_resolution` blocks) and F10 t046-side checks
+(pin integrity rejection, deterministic re-score of fixture records,
+multi-round / ambiguous inputs never reading pass).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+import t046_exit_scoring as t046
+
+
+def _events() -> list[dict]:
+    return [
+        {"type": "agent_started", "ts": 0},
+        {"type": "agent_completed", "ts": 10},
+        {"type": "verification_done", "ts": 20},
+        {"type": "review_synthesized", "ts": 30},
+    ]
+
+
+def _manifest(path: str, lines: list[int]) -> dict:
+    return {
+        "expected_findings": [{"path": path, "line": line, "severity": "HIGH"} for line in lines],
+        "changed_paths": [path],
+    }
+
+
+def _comment_for(manifest: dict, *, extra: int = 0) -> str:
+    lines = ["## Summary", "Fixture.", "", "## Findings"]
+    for item in manifest["expected_findings"]:
+        lines.append(f"- [{item['severity']}] `{item['path']}:{item['line']}` — t. Fix: x.")
+    for i in range(extra):
+        lines.append(f"- [LOW] `a.py:{90 + i}` — extra. Fix: x.")
+    lines.extend(["", "## Risk Notes", "None."])
+    return "\n".join(lines)
+
+
+def _fixture_pin() -> tuple[dict, dict]:
+    """Minimal capture-shaped pin + baseline whose c1 accuracy delta is
+    precision_p = 0.10 (inside the [0.05, 0.15) rerun band) with clean
+    kill coverage (kills_checked=3, subtle_checked=subtle_expected=6)."""
+    c1 = _manifest("a.py", [10 + i for i in range(9)])
+    s1 = _manifest("s.py", [5])
+    s2 = _manifest("d.py", [5])
+    cases: dict[str, dict] = {}
+    killed_cand = {"candidate_id": "k1", "path": "a.py", "line": 500}
+    runs = []
+    for idx in range(3):
+        runs.append(
+            {
+                "run_index": idx,
+                "comment": _comment_for(c1),
+                "verified": [],
+                "escalated": [],
+                "killed": [dict(killed_cand)],
+                "candidates": [dict(killed_cand)],
+                "latency_ms": 100 + idx,
+                "events": _events(),
+            }
+        )
+    cases["c1"] = {"manifest": c1, "runs": runs}
+    for cid, manifest, path in (
+        ("split_lock_race", s1, "s.py"),
+        ("naive_aware_datetime", s2, "d.py"),
+    ):
+        cand = {"candidate_id": "v1", "path": path, "line": 5}
+        runs = []
+        for idx in range(3):
+            runs.append(
+                {
+                    "run_index": idx,
+                    "comment": _comment_for(manifest),
+                    "verified": [dict(cand)],
+                    "escalated": [],
+                    "killed": [],
+                    "candidates": [dict(cand)],
+                    "latency_ms": 100 + idx,
+                    "events": _events(),
+                }
+            )
+        cases[cid] = {"manifest": manifest, "runs": runs}
+    pin = {"meta": {"effort": "low", "runs_per_case": 3}, "cases": cases}
+    base = {"cases": {"c1": {"output": _comment_for(c1, extra=1)}}}
+    return pin, base
+
+
+def test_verify_pin_rejects_mutated_artifact(tmp_path):
+    manifest_path = tmp_path / "manifest.json"
+    pin_path = tmp_path / "pin.json"
+    payload = b'{"cases": {}}'
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "pin": {
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "bytes": len(payload),
+                }
+            }
+        )
+    )
+    pin_path.write_bytes(payload)
+    t046.verify_pin(pin_path, manifest_path)  # matching bytes pass
+    pin_path.write_bytes(payload + b" ")
+    with pytest.raises(SystemExit):
+        t046.verify_pin(pin_path, manifest_path)
+
+
+def test_build_result_rescores_fixture_deterministically_and_ignores_hand_edits():
+    pin, base = _fixture_pin()
+    first = t046.build_result(pin, base)
+    second = t046.build_result(pin, base)
+    assert first == second
+    assert first["metrics"]["recall_d"] == 0.0
+    assert first["metrics"]["precision_p"] == pytest.approx(0.1)
+    assert first["metrics"]["subtle_expected"] == 6
+    assert first["metrics"]["kills_checked"] == 3
+    assert first["verdicts"]["precision"] == "rerun"
+    assert first["verdicts"]["wrongful_kills"] == "pass"
+    assert first["band_resolution"]["resolved"] is False
+    assert first["effort"] == "needs-mars-ruling"
+    # A hand-added resolution block on the pin or prior record cannot
+    # flip any verdict: only measured deltas count.
+    tampered = json.loads(json.dumps(pin))
+    tampered["band_resolution"] = {"resolved": True, "verdict": "pass"}
+    tampered["meta"]["band_resolution"] = {"resolved": True, "verdict": "pass"}
+    out = t046.build_result(tampered, base)
+    assert out["verdicts"]["precision"] == "rerun"
+    assert out["band_resolution"]["resolved"] is False
+    hand_prior = {"band_resolution": {"resolved": True, "verdict": "pass"}}
+    suppressed = t046.build_result(pin, base, prior_rounds=[hand_prior])
+    assert suppressed["verdicts"]["precision"] != "pass"
+    assert suppressed["band_resolution"]["resolved"] is False
+    # Even with a measurable prior, the measured mean (0.05 < 0.08) decides
+    # fail — the hand-added block claiming pass cannot override it.
+    weak_prior = {
+        "metrics": {"recall_d": 0.0, "precision_p": 0.0},
+        "band_resolution": {"resolved": True, "verdict": "pass"},
+    }
+    weak = t046.build_result(pin, base, prior_rounds=[weak_prior])
+    assert weak["verdicts"]["precision"] == "fail"
+    assert weak["verdicts"]["precision"] != "pass"
+
+
+def test_build_result_multi_round_and_insufficient_inputs_never_pass():
+    pin, base = _fixture_pin()
+    prior = {"metrics": {"recall_d": 0.0, "precision_p": 0.10}}
+    out = t046.build_result(pin, base, prior_rounds=[prior])
+    assert out["band_resolution"]["resolved"] is True
+    assert out["band_resolution"]["verdicts"] == {"recall": "pass", "precision": "pass"}
+    assert out["band_resolution"]["means"]["precision"] == pytest.approx(0.1)
+    assert out["verdicts"]["precision"] == "pass"
+    assert out["effort"] == "needs-mars-ruling"  # no p95 default baseline
+    bad_rounds = (
+        [{"metrics": {}}],
+        [prior, prior],
+        [{"metrics": {"recall_d": 0.0, "precision_p": float("nan")}}],
+    )
+    for prior_rounds in bad_rounds:
+        bad = t046.build_result(pin, base, prior_rounds=prior_rounds)
+        assert bad["verdicts"]["precision"] != "pass"
+        assert bad["band_resolution"]["resolved"] is False
+        assert bad["effort"] == "needs-mars-ruling"
