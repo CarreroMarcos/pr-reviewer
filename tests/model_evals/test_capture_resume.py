@@ -561,3 +561,37 @@ def test_resume_unresolvable_prior_invocation_case_id_refuses_cleanly():
     }
     with pytest.raises(SystemExit, match=r"meta\.invocations\[0\]"):
         cma._assert_resume_compatible(_pin(prior_meta), current)
+
+
+@pytest.mark.parametrize(
+    ("invocation", "fragment"),
+    [
+        pytest.param(123, "is not a mapping", id="non-mapping-entry"),
+        pytest.param(
+            {"cases": "representative", "corpus_fingerprint": "fp"},
+            "missing corpus_fingerprint/cases provenance",
+            id="cases-not-list",
+        ),
+        pytest.param(
+            {"cases": ["representative"], "corpus_fingerprint": 123},
+            "missing corpus_fingerprint/cases provenance",
+            id="corpus-not-string",
+        ),
+        pytest.param(
+            {"cases": ["representative"]},
+            "missing corpus_fingerprint/cases provenance",
+            id="corpus-missing",
+        ),
+        pytest.param(
+            {"corpus_fingerprint": "fp"},
+            "missing corpus_fingerprint/cases provenance",
+            id="cases-missing",
+        ),
+    ],
+)
+def test_resume_refuses_malformed_prior_invocation_entries(invocation, fragment):
+    """Review #4 (1): resume guard refuses non-mapping invocation entries
+    and invocation entries with malformed/missing corpus provenance."""
+    prior_meta = _meta(invocations=[invocation])
+    with pytest.raises(SystemExit, match=fragment):
+        cma._assert_resume_compatible(_pin(prior_meta), _CURRENT)

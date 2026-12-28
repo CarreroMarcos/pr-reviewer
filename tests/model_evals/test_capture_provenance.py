@@ -353,6 +353,24 @@ def test_variant_default_all_scores_seeded_vocabulary_only(tmp_path, monkeypatch
         len(fixtures.CORPUS[cid]()[1]["expected_findings"]) for cid in fixtures.SEED_SCORING_IDS
     )
     assert results["aggregate"]["scored"] == len(fixtures.SEED_SCORING_IDS)
+    assert results["meta"]["floors_passed"] is False
+    variant_pin = json.loads((tmp_path / "results" / "allarm-pin.json").read_text(encoding="utf-8"))
+    assert variant_pin["meta"]["floors_passed"] is False
+
+
+def test_variant_floors_passed_true_when_scored_cases_pass(tmp_path, monkeypatch):
+    """A variant run whose captured scored cases pass all quality floors
+    records meta.floors_passed=true in results and pin."""
+    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
+    _patch_ssm(
+        monkeypatch,
+        lambda **kw: _result(_output_for_payload(kw["diff_text"])),
+    )
+    assert capture.main(["--tag", "goodarm", "--cases", "holdout"]) == 0
+    results = json.loads((tmp_path / "results" / "goodarm.json").read_text(encoding="utf-8"))
+    pin = json.loads((tmp_path / "results" / "goodarm-pin.json").read_text(encoding="utf-8"))
+    assert results["meta"]["floors_passed"] is True
+    assert pin["meta"]["floors_passed"] is True
 
 
 def test_variant_and_baseline_holdout_capture_aggregates_match(tmp_path, monkeypatch):
