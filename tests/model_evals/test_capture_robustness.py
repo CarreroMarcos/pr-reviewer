@@ -122,6 +122,22 @@ def test_socket_guard_blocks_until_acceptance_live(tmp_path):
     finally:
         raw_udp.close()
 
+    # Local AF_UNIX IPC may send/sendall/sendto/sendmsg, but connect stays
+    # blocked for every family (wrapper and raw types).
+    unix_listener = str(tmp_path / "listener.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix_tcp:
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            unix_tcp.connect(unix_listener)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as unix_dgram:
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            unix_dgram.connect(unix_listener)
+    raw_unix_tcp = _socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            raw_unix_tcp.connect(unix_listener)
+    finally:
+        raw_unix_tcp.close()
+
     # Wrapper sockets created already connected (socketpair/fileno) inherit
     # send/sendall from the original C base. Local AF_UNIX IPC (asyncio's
     # self-pipe) is permitted; network families stay blocked.
