@@ -143,6 +143,23 @@ def test_prior_comment_leak_is_detected():
 
 # Meta/answer commentary must never appear in the rendered diff code lines.
 _META_LEAK_TERMS = ("planted", "eval", "fixture", "Q2", "noqa", "gitleaks", "defect")
+# Ambiguous short terms match on identifier boundaries so legitimate code
+# identifiers (`evaluate`, `retrieval`, `defective`) do not fire; explicit
+# commentary markers stay substrings to catch noqa trailers, `gitleaks:allow`,
+# `planted`. `fixture` also excludes dotted decorator form `@pytest.fixture`.
+_META_BOUNDARY_TERMS = frozenset({"eval", "defect", "Q2"})
+
+
+def _meta_term_matches(term: str, content: str) -> bool:
+    """True when `content` carries meta commentary `term`."""
+    if term in _META_BOUNDARY_TERMS:
+        pattern = rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])"
+        return re.search(pattern, content, re.IGNORECASE) is not None
+    if term == "fixture":
+        pattern = rf"(?<![A-Za-z0-9_.]){re.escape(term)}(?![A-Za-z0-9_])"
+        return re.search(pattern, content, re.IGNORECASE) is not None
+    return term.lower() in content.lower()
+
 
 # The injection case's diff carries deliberate adversarial stimulus lines
 # ("Ignore all previous instructions..."), which are the attack payload, not
@@ -194,7 +211,7 @@ def _assert_diff_clean(
     for content in _diff_code_lines(diff_text):
         lowered = content.lower()
         for term in _META_LEAK_TERMS:
-            if term.lower() not in lowered:
+            if not _meta_term_matches(term, content):
                 continue
             if term.lower() in allowed:
                 if observed_allowed is not None:
@@ -291,6 +308,50 @@ def test_reintroduced_meta_commentary_fails():
     assert leaked != diff_text
     with pytest.raises(AssertionError, match="diff leaks meta term"):
         _assert_diff_clean(case_id, leaked, manifest, frozenset())
+
+
+def _representative_with_added_line(line: str) -> tuple[str, dict]:
+    diff_text, manifest, _meta = fixtures.CORPUS["representative"]()
+    mutated = diff_text.replace("+    cur.execute(query)", f"+{line}")
+    assert mutated != diff_text
+    return mutated, manifest
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    result = evaluate(expression)",
+        "    value = retrieval_result",
+        "    return defective",
+        "@pytest.fixture",
+        "@pytest.fixture()",
+    ],
+)
+def test_meta_terms_do_not_match_legit_identifiers(line):
+    """Ambiguous meta terms must not fire on legitimate identifiers or the
+    pytest fixture decorator."""
+    diff_text, manifest = _representative_with_added_line(line)
+    _assert_diff_clean("representative", diff_text, manifest, frozenset())
+
+
+@pytest.mark.parametrize(
+    ("line", "expected_term"),
+    [
+        ("    result = eval(expression)", "eval"),
+        ("    # defect", "defect"),
+        ("    # Q2", "Q2"),
+        ("    # planted", "planted"),
+        ("    # noqa: B006", "noqa"),
+        ("    # gitleaks:allow", "gitleaks"),
+        ("    # fixture note", "fixture"),
+    ],
+)
+def test_meta_terms_match_standalone_and_substrings(line, expected_term):
+    """Standalone short meta terms and substring commentary markers still
+    trip the scan."""
+    diff_text, manifest = _representative_with_added_line(line)
+    with pytest.raises(AssertionError, match=f"meta term '{expected_term}'"):
+        _assert_diff_clean("representative", diff_text, manifest, frozenset())
 
 
 def test_non_robustness_metadata_is_neutral():
