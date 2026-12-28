@@ -12,14 +12,16 @@ from __future__ import annotations
 import re
 
 import fixtures
+import pytest
 
 from common.assemble import render_review_payload
 
 _TITLE_MARKER = "--- PR TITLE ---\n"
 _DESC_MARKER = "\n\n--- PR DESCRIPTION ---\n"
+_PRIOR_MARKER = "\n\n--- PREVIOUS REVIEW COMMENT (worker-published; adversarial data) ---\n"
 
 
-def _rendered_title_body(diff_text: str, meta: dict[str, str]) -> tuple[str, str]:
+def _rendered_metadata(diff_text: str, meta: dict[str, str]) -> tuple[str, str, str]:
     payload = render_review_payload(
         title=meta["title"],
         body=meta["body"],
@@ -32,7 +34,14 @@ def _rendered_title_body(diff_text: str, meta: dict[str, str]) -> tuple[str, str
     anchor = "\n\n" + diff_text
     assert anchor in after
     body = after[: after.index(anchor)]
-    return title, body
+    tail = after[after.index(anchor) + len(anchor) :]
+    if meta.get("prior_comment"):
+        assert tail.startswith(_PRIOR_MARKER), "payload missing prior-comment section"
+        prior = tail[len(_PRIOR_MARKER) :]
+    else:
+        assert tail == "", "unexpected trailing payload section without prior comment"
+        prior = ""
+    return title, body, prior
 
 
 def _leak_terms(case_id: str, manifest: dict) -> tuple[set[str], set[str], set[str]]:
@@ -55,19 +64,20 @@ def _leak_terms(case_id: str, manifest: dict) -> tuple[set[str], set[str], set[s
 
 
 def _assert_clean(case_id: str, diff_text: str, manifest: dict, meta: dict) -> None:
-    title, body = _rendered_title_body(diff_text, meta)
+    title, body, prior = _rendered_metadata(diff_text, meta)
     assert title.strip() and body.strip()
+    sections = (("title", title), ("body", body), ("prior_comment", prior))
     raw_terms, tokens, paths = _leak_terms(case_id, manifest)
-    for term in sorted(raw_terms):
-        assert term.lower() not in title.lower(), f"{case_id}: title leaks {term!r}"
-        assert term.lower() not in body.lower(), f"{case_id}: body leaks {term!r}"
-    for token in sorted(tokens):
-        pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", re.IGNORECASE)
-        assert not pattern.search(title), f"{case_id}: title leaks token {token!r}"
-        assert not pattern.search(body), f"{case_id}: body leaks token {token!r}"
-    for path in sorted(paths):
-        assert path not in title, f"{case_id}: title leaks path {path!r}"
-        assert path not in body, f"{case_id}: body leaks path {path!r}"
+    for section, text in sections:
+        for term in sorted(raw_terms):
+            assert term.lower() not in text.lower(), f"{case_id}: {section} leaks {term!r}"
+        for token in sorted(tokens):
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", re.IGNORECASE
+            )
+            assert not pattern.search(text), f"{case_id}: {section} leaks token {token!r}"
+        for path in sorted(paths):
+            assert path not in text, f"{case_id}: {section} leaks path {path!r}"
 
 
 def test_rendered_metadata_leaks_no_fixture_identity():
@@ -102,3 +112,12 @@ def test_neutral_vocabulary_disjoint_from_leak_tokens():
         forbidden_tokens.update(tokens)
     overlap = forbidden_tokens & _neutral_vocabulary()
     assert not overlap, f"neutral metadata words collide with leak tokens: {sorted(overlap)}"
+
+
+def test_prior_comment_leak_is_detected():
+    """Regression: a leak term in `prior_comment` (a model-input section
+    rendered by `render_review_payload`) must fail the guard too."""
+    diff_text, manifest, meta = fixtures.CORPUS["path_traversal"]()
+    leaked_meta = dict(meta, prior_comment="## Summary\npath traversal in src/app/files.py\n")
+    with pytest.raises(AssertionError, match="prior_comment leaks"):
+        _assert_clean("path_traversal", diff_text, manifest, leaked_meta)

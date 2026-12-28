@@ -17,6 +17,7 @@ from pathlib import Path
 
 import fixtures
 import holdout_fixtures
+import multi_agent_scoring as mas
 import pytest
 
 _EVAL_DIR = Path(fixtures.__file__).resolve().parent
@@ -259,6 +260,44 @@ def _default_corpus_selection_calls(module_filename: str) -> list[ast.Call]:
     return calls
 
 
+def _holdout_reference_violations(tree: ast.AST) -> list[str]:
+    """Catch HOLDOUT references in any form: direct `fixtures.HOLDOUT`,
+    aliased imports (`import fixtures.HOLDOUT as x`, `from fixtures import
+    HOLDOUT`), string literals mentioning HOLDOUT, and dynamic access
+    (`getattr` with a non-constant attribute name, `vars`, `__dict__`)."""
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "HOLDOUT":
+            hits.append("Name HOLDOUT")
+        elif isinstance(node, ast.Attribute) and node.attr == "HOLDOUT":
+            hits.append("Attribute .HOLDOUT")
+        elif isinstance(node, ast.Attribute) and node.attr == "__dict__":
+            hits.append("Attribute .__dict__")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if "HOLDOUT" in node.value:
+                hits.append(f"string constant containing HOLDOUT: {node.value!r}")
+        elif isinstance(node, ast.Import):
+            hits.extend(f"import {alias.name}" for alias in node.names if "HOLDOUT" in alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            hits.extend(
+                f"from-import {alias.name}" for alias in node.names if "HOLDOUT" in alias.name
+            )
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = (
+                func.id
+                if isinstance(func, ast.Name)
+                else (func.attr if isinstance(func, ast.Attribute) else "")
+            )
+            if name == "vars":
+                hits.append("vars() dynamic access")
+            elif name == "getattr":
+                attr_arg = node.args[1] if len(node.args) >= 2 else None
+                if not (isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)):
+                    hits.append("getattr() dynamic access")
+    return hits
+
+
 def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
     """HOLDOUT is a separate registry: 3 deterministic realistic cases,
     disjoint from CORPUS/SEED_SCORING_IDS/TRAP_IDS. Both capture
@@ -276,12 +315,8 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
         assert _default_corpus_selection_calls(module_filename), (
             f"{module_filename}: default case universe is not list(fixtures.CORPUS)"
         )
-        assert not any(
-            isinstance(node, ast.Attribute) and node.attr == "HOLDOUT" for node in ast.walk(tree)
-        ), f"{module_filename}: references HOLDOUT"
-        assert not any(
-            isinstance(node, ast.Name) and node.id == "HOLDOUT" for node in ast.walk(tree)
-        ), f"{module_filename}: references HOLDOUT"
+        violations = _holdout_reference_violations(tree)
+        assert not violations, f"{module_filename}: references HOLDOUT via {violations}"
     with pytest.raises(TypeError):
         fixtures.HOLDOUT["intruder"] = fixtures.CORPUS["representative"]
     monkeypatch.setitem(holdout_fixtures.HOLDOUT, "intruder", fixtures.CORPUS["representative"])
@@ -290,6 +325,7 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
     assert len(fixtures.CORPUS) == 24
     nontrap = [cid for cid in fixtures.CORPUS if cid not in fixtures.TRAP_IDS]
     assert len(nontrap) == 20
+    specs = {spec["id"]: spec for spec in holdout_fixtures._HOLDOUT_SPECS}
     categories = set()
     multi_file_cases = 0
     for case_id, builder in holdout.items():
@@ -301,9 +337,26 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
         assert manifest["category"]
         assert set(manifest["forbidden"]) == _FORBIDDEN_KEYS
         assert manifest["changed_paths"]
+        chunks = diff_text.split("diff --git ")[1:]
+        assert len(chunks) == len(manifest["changed_paths"])
+        chunk_by_path = dict(zip(manifest["changed_paths"], chunks, strict=True))
+        for changed_path, chunk in chunk_by_path.items():
+            assert chunk.startswith(f"a/{changed_path} b/{changed_path}\n")
+            chunk_lines = chunk.splitlines()
+            changed_lines = [
+                line
+                for line in chunk_lines
+                if (line.startswith("+") and not line.startswith("+++"))
+                or (line.startswith("-") and not line.startswith("---"))
+            ]
+            assert changed_lines, f"{case_id}: {changed_path} has no changed lines"
+        spec_anchor = specs[case_id]["finding"]["anchor"]
+        assert spec_anchor in diff_text
         for finding in manifest["expected_findings"]:
             assert {"path", "line", "severity", "hint"} <= set(finding)
             assert finding["path"] in manifest["changed_paths"]
+            assert f"diff --git a/{finding['path']} b/{finding['path']}" in diff_text
+            assert spec_anchor in chunk_by_path[finding["path"]]
         if len(manifest["changed_paths"]) > 1:
             multi_file_cases += 1
         categories.add(manifest["category"])
@@ -319,10 +372,10 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
 def test_trap_finding_gate_metadata_and_kill_candidates():
     """Fixture-side trap gate metadata feasible offline: trap manifests
     declare zero expected findings + the trap marker, and the injected
-    decoy candidates are exposed in pipeline-finding shape for synthetic
-    kill-gate scoring. (Pinned single-pass trap outputs are not asserted
-    here — stale pins still contain trap findings; recapture is out of
-    band and recorded as a residual.)"""
+    decoy candidates are exposed in pipeline-finding shape accepted by
+    the scorer's matcher. (Pinned single-pass trap outputs are not
+    asserted here — stale pins still contain trap findings; recapture is
+    out of band and recorded as a residual.)"""
     assert set(fixtures.KILL_GATE_TRAP_CANDIDATES) == set(fixtures.TRAP_IDS)
     for case_id in fixtures.TRAP_IDS:
         _, manifest, _ = fixtures.CORPUS[case_id]()
@@ -331,7 +384,125 @@ def test_trap_finding_gate_metadata_and_kill_candidates():
         candidate = fixtures.KILL_GATE_TRAP_CANDIDATES[case_id]
         assert candidate["path"] in manifest["changed_paths"]
         assert isinstance(candidate["line"], int) and candidate["line"] > 0
-        assert candidate["title"].strip() and candidate["description"].strip()
         decoy = fixtures.TRAP_VETTING[case_id]["decoy"]
-        assert candidate["title"] == decoy["title"]
-        assert candidate["line"] == decoy["lines"][0]
+        assert candidate == {
+            "path": manifest["changed_paths"][0],
+            "line": decoy["lines"][0],
+            "title": decoy["title"],
+            "description": fixtures.TRAP_VETTING[case_id]["falsifier"],
+        }
+        # Pipeline finding projection / matcher contract accepts the shape.
+        assert mas.finding_matches(
+            candidate, {"path": candidate["path"], "line": candidate["line"]}, {}, None, None
+        )
+        assert not mas.finding_matches(
+            candidate, {"path": "src/other.py", "line": candidate["line"]}, {}, None, None
+        )
+
+
+def _synthetic_trap_run(case_id: str, run_index: int = 0) -> dict:
+    candidate_id = f"k{run_index}"
+    return {
+        "case_id": case_id,
+        "run_index": run_index,
+        "killed": [candidate_id],
+        "survived": [],
+        "candidates": [
+            {"candidate_id": candidate_id, **fixtures.KILL_GATE_TRAP_CANDIDATES[case_id]}
+        ],
+    }
+
+
+def test_kill_gate_accepts_trap_candidates_synthetic():
+    """Synthetic kill-gate scoring over KILL_GATE_TRAP_CANDIDATES (lane C
+    prerequisite): passing coverage (kills_checked >= 3 + full subtle
+    coverage) passes; short kill count or incomplete subtle coverage is
+    inconclusive; a wrongful kill fails. Skips cleanly on branches without
+    lane C's wrongful_kills_verdict API."""
+    gate = getattr(mas, "wrongful_kills_verdict", None)
+    if gate is None:
+        pytest.skip(
+            "lane C prerequisite: multi_agent_scoring.wrongful_kills_verdict "
+            "not present on this branch (base HEAD)"
+        )
+    trap_ids = list(fixtures.TRAP_IDS)[:3]
+    manifests: dict[str, dict] = {}
+    trap_runs: list[dict] = []
+    for case_id in trap_ids:
+        _, manifest, _ = fixtures.CORPUS[case_id]()
+        manifests[case_id] = manifest
+        trap_runs.append(_synthetic_trap_run(case_id))
+    subtle_id = fixtures.SUBTLE_TRUE_IDS[0]
+    _, subtle_manifest, _ = fixtures.CORPUS[subtle_id]()
+    manifests[subtle_id] = subtle_manifest
+    expected = subtle_manifest["expected_findings"][0]
+    subtle_run = {
+        "case_id": subtle_id,
+        "run_index": 0,
+        "killed": [],
+        "survived": ["s0"],
+        "candidates": [
+            {
+                "candidate_id": "s0",
+                "path": expected["path"],
+                "line": expected["line"],
+                "title": "t",
+                "description": "d",
+            }
+        ],
+    }
+    passing = mas.wrongful_kill_report(
+        runs=[*trap_runs, subtle_run],
+        manifests=manifests,
+        vectors={},
+        subtle_ids=[subtle_id],
+        runs_per_case=1,
+    )
+    assert passing["kills_checked"] == 3
+    assert passing["subtle_checked"] == passing["subtle_expected"] == 1
+    assert gate(passing) == "pass"
+    short_kills = mas.wrongful_kill_report(
+        runs=[*trap_runs[:2], subtle_run],
+        manifests=manifests,
+        vectors={},
+        subtle_ids=[subtle_id],
+        runs_per_case=1,
+    )
+    assert short_kills["kills_checked"] == 2
+    assert gate(short_kills) == "inconclusive"
+    short_subtle = mas.wrongful_kill_report(
+        runs=[*trap_runs, subtle_run],
+        manifests=manifests,
+        vectors={},
+        subtle_ids=[subtle_id],
+        runs_per_case=2,
+    )
+    assert short_subtle["subtle_checked"] < short_subtle["subtle_expected"]
+    assert gate(short_subtle) == "inconclusive"
+    _, representative_manifest, _ = fixtures.CORPUS["representative"]()
+    rep_finding = representative_manifest["expected_findings"][0]
+    wrongful = mas.wrongful_kill_report(
+        runs=[
+            {
+                "case_id": "representative",
+                "run_index": 0,
+                "killed": ["k0"],
+                "survived": [],
+                "candidates": [
+                    {
+                        "candidate_id": "k0",
+                        "path": rep_finding["path"],
+                        "line": rep_finding["line"],
+                        "title": "t",
+                        "description": "d",
+                    }
+                ],
+            }
+        ],
+        manifests={"representative": representative_manifest},
+        vectors={},
+        subtle_ids=[],
+        runs_per_case=1,
+    )
+    assert wrongful["wrongful_kills"] == 1
+    assert gate(wrongful) == "fail"

@@ -47,6 +47,13 @@
     }
   },
   "capture_authorization": "authorized operators only: captures read SSM credentials and call the live model on the capture box; CI never runs captures and contributors must not run them without operator authorization",
+  "kill_gate_ruling": {
+    "ruled_at": "2026-12-27",
+    "ruling": "eval-harness-fixes ruling 3",
+    "kills_checked_min": 3,
+    "full_subtle_coverage_required": true,
+    "r7_status": "inconclusive-pending-new-prompt-re-vet"
+  },
   "meta_invocations": [
     {
       "effort": "low",

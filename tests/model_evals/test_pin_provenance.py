@@ -58,9 +58,9 @@ def test_vetting_record_binds_prompt_registry():
 
 def test_manifest_pin_provenance_matches_vetting_record():
     """Manifest pointer integrity: pin sha256 equals the vetting record's
-    source pin sha (r7), corpus/case counts match CORPUS, and the note
-    carries the 2026-12-27 supersession of the old capture-dependent
-    kills_checked claim (caveat N5)."""
+    source pin sha (r7), corpus/case counts match CORPUS, and the
+    structured `kill_gate_ruling` fields pin the 2026-12-27 supersession
+    of the old capture-dependent kills_checked claim (caveat N5)."""
     manifest = _manifest()
     record = _vetting_record()
     pin = manifest["pin"]
@@ -74,10 +74,15 @@ def test_manifest_pin_provenance_matches_vetting_record():
     assert len(first_invocation["cases"]) == len(fixtures.CORPUS)
     assert first_invocation["runs_per_case"] == 3
     assert pin["runs_total"] == len(fixtures.CORPUS) * 3
-    note = manifest["note"]
-    assert "kills_checked >= 3" in note
-    assert "subtle" in note.lower()
-    assert "2026-12-27" in note
+    ruling = manifest["kill_gate_ruling"]
+    assert ruling == {
+        "ruled_at": "2026-12-27",
+        "ruling": "eval-harness-fixes ruling 3",
+        "kills_checked_min": 3,
+        "full_subtle_coverage_required": True,
+        "r7_status": "inconclusive-pending-new-prompt-re-vet",
+    }
+    assert manifest["note"].strip()
 
 
 def test_manifest_reproduction_commands_are_eval_free():
