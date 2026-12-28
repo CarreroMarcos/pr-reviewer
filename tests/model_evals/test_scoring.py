@@ -1,6 +1,12 @@
 """Q2 scorer unit tests (offline — tiny fake outputs, never the LLM)."""
 
-from scoring import aggregate, parse_findings, score_output
+from scoring import (
+    _is_coverage_note,
+    aggregate,
+    parse_findings,
+    parse_findings_detailed,
+    score_output,
+)
 
 _MANIFEST = {
     "expected_findings": [{"path": "src/app/db.py", "line": 14, "severity": "HIGH"}],
@@ -157,3 +163,362 @@ def test_omission_note_skipped_not_unparsable() -> None:
     )
     findings_ordinary, unparsable_ordinary = parse_findings(ordinary)
     assert (len(findings_ordinary), unparsable_ordinary) == (1, 1)
+
+
+def test_loose_locator_detected_but_strict_hit_unchanged() -> None:
+    """Pinned naive_aware_datetime shape: plain `path:line` bullet is
+    strict-missed but loosely detected."""
+    output = _output(
+        "- [MEDIUM] src/app/expiry.py:6 — naive/aware comparison raises TypeError. Fix: x."
+    )
+    manifest = {
+        "expected_findings": [{"path": "src/app/expiry.py", "line": 6, "severity": "MEDIUM"}],
+        "changed_paths": ["src/app/expiry.py"],
+    }
+    detailed = parse_findings_detailed(output)
+    assert (len(detailed.findings), detailed.unparsable) == (0, 1)
+    assert [(f.path, f.line) for f in detailed.loose_findings] == [("src/app/expiry.py", 6)]
+    metrics = score_output("naive_aware_datetime", output, manifest)
+    assert (metrics.hits, metrics.detected_hits) == (0, 1)
+    assert (metrics.recall, metrics.recall_detected) == (0.0, 1.0)
+    assert aggregate([metrics])["detected_hits"] == 1
+    assert aggregate([metrics])["recall_detected"] == 1.0
+
+
+def test_loose_locator_outside_window_not_detected() -> None:
+    output = _output("- [MEDIUM] src/app/db.py:40 — far from the anchor. Fix: x.")
+    metrics = score_output("c", output, _MANIFEST)
+    assert (metrics.hits, metrics.detected_hits) == (0, 0)
+    assert (metrics.recall, metrics.recall_detected) == (0.0, 0.0)
+
+
+def test_loose_locator_ignores_prose_and_non_path_tokens() -> None:
+    output = _output(
+        "src/app/db.py:14 — prose mention without a bullet must be ignored",
+        "- [LOW] Use os.path.join and see dict.get:1 — no path-like locator. Fix: x.",
+    )
+    detailed = parse_findings_detailed(output)
+    assert detailed.loose_findings == []
+    metrics = score_output("c", output, _MANIFEST)
+    assert (metrics.hits, metrics.detected_hits) == (0, 0)
+
+
+def test_loose_locator_does_not_alter_strict_hit() -> None:
+    output = _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.")
+    metrics = score_output("c", output, _MANIFEST)
+    assert (metrics.hits, metrics.detected_hits) == (1, 1)
+    assert (metrics.recall, metrics.recall_detected) == (1.0, 1.0)
+    assert metrics.unparsable == 0
+
+
+def test_acceptable_findings_excluded_from_noise_not_raw_counts() -> None:
+    manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [
+            {"path": "src/app/db.py", "line": 40, "note": "accepted follow-up"}
+        ],
+    }
+    output = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "- [LOW] `src/app/db.py:40` — Accepted follow-up. Fix: x.",
+    )
+    metrics = score_output("c", output, manifest)
+    assert (metrics.hits, metrics.unlabeled) == (1, 1)
+    assert (metrics.accepted_additional, metrics.noise) == (1, 0)
+    assert metrics.precision == 0.5  # raw precision still penalizes every finding
+    assert metrics.precision_adj == 1.0
+    agg = aggregate([metrics])
+    assert (agg["accepted_additional"], agg["noise"]) == (1, 0)
+    assert agg["precision_adj"] == 1.0
+
+
+def test_acceptable_findings_same_path_other_line_is_noise() -> None:
+    manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [{"path": "src/app/db.py", "line": 40, "note": "accepted"}],
+    }
+    output = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "- [LOW] `src/app/db.py:41` — Same path, different line. Fix: x.",
+    )
+    metrics = score_output("c", output, manifest)
+    assert (metrics.accepted_additional, metrics.noise) == (0, 1)
+    assert (metrics.unlabeled, metrics.fabricated) == (1, 0)
+    assert metrics.precision == 0.5
+    assert metrics.precision_adj == 0.5
+
+
+def test_fabricated_still_counts_noise_and_precision_adj_math() -> None:
+    output = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "- [HIGH] `src/other/evil.py:1` — Fabricated. Fix: x.",
+    )
+    metrics = score_output("c", output, _MANIFEST)
+    assert (metrics.hits, metrics.fabricated, metrics.unlabeled) == (1, 1, 0)
+    assert metrics.noise == 1
+    assert metrics.precision == 0.5
+    assert metrics.precision_adj == 0.5
+
+
+def test_precision_adj_denominator_zero_matches_precision_convention() -> None:
+    empty_manifest = {"expected_findings": [], "changed_paths": []}
+    no_findings = score_output("c", _output("No significant issues found."), empty_manifest)
+    assert (no_findings.precision, no_findings.precision_adj) == (1.0, 1.0)
+    missed = score_output("c", _output("No significant issues found."), _MANIFEST)
+    assert (missed.precision, missed.precision_adj) == (0.0, 0.0)
+    # All unmatched findings accepted: zero hits and zero noise.
+    accepted_manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [{"path": "src/app/db.py", "line": 40, "note": "ok"}],
+    }
+    accepted_only = score_output(
+        "c", _output("- [LOW] `src/app/db.py:40` — Accepted. Fix: x."), accepted_manifest
+    )
+    assert (accepted_only.hits, accepted_only.noise) == (0, 0)
+    assert accepted_only.precision_adj == 0.0  # expected finding exists
+
+
+def test_coverage_note_broadened_lead_phrasings() -> None:
+    coverage_descriptions = (
+        "No unit tests cover this.",
+        "No integration test covers this.",
+        "Missing regression tests for this.",
+        "Lack tests for this path.",
+        "Lacks tests around this.",
+        "Need tests here.",
+        "Needs tests for this branch.",
+        "Add integration tests for this.",
+        "Adding a unit test would catch this.",
+    )
+    for description in coverage_descriptions:
+        assert _is_coverage_note(f"[LOW] `src/app/x.py:6` — {description}") is True, description
+    defect_descriptions = (
+        "SQL injection in query builder.",
+        "Missing authorization check on delete.",
+        "Needs input validation before use.",
+        "Add bounds check before indexing.",
+    )
+    for description in defect_descriptions:
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+
+
+def test_coverage_note_detection_for_loose_path_only_and_annotated_bullets() -> None:
+    output = _output(
+        "- [HIGH] src/app/x.py:6 — No tests cover this.",
+        "- [HIGH] `src/app/x.py` — Missing tests for this.",
+        "- [HIGH] [Requires Verification] `src/app/x.py:6` — Without tests this is risky.",
+        "- [HIGH] [Requires Verification] `src/app/x.py:6` — SQL injection.",
+    )
+    detailed = parse_findings_detailed(output)
+    # Loose bullet is strict-unparsable, so it only appears in loose_findings.
+    assert [f.is_coverage_note for f in detailed.loose_findings] == [True]
+    # Path-only bullet stays outside findings (unparsable/path_only contract),
+    # but its description stripping branch classifies it as a coverage note.
+    assert (detailed.unparsable, detailed.path_only) == (2, 1)
+    assert _is_coverage_note("[HIGH] `src/app/x.py` — Missing tests for this.") is True
+    # Annotated strict bullets: annotation tag stripped, defect preserved.
+    assert [f.is_coverage_note for f in detailed.findings] == [True, False]
+
+
+def test_severity_confusion_and_agreement_counts() -> None:
+    wrong_manifest = {
+        "expected_findings": [{"path": "src/app/db.py", "line": 14, "severity": "MEDIUM"}],
+        "changed_paths": ["src/app/db.py"],
+    }
+    flipped = score_output(
+        "c", _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x."), wrong_manifest
+    )
+    assert flipped.severity_confusion == {"MEDIUM": {"HIGH": 1}}
+    assert (flipped.severity_agreed, flipped.severity_total, flipped.severity_rate) == (0, 1, 0.0)
+    assert flipped.severity_agreement == "0/1"
+
+    agreed = score_output("c", _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x."), _MANIFEST)
+    assert agreed.severity_confusion == {"HIGH": {"HIGH": 1}}
+    assert (agreed.severity_agreed, agreed.severity_total, agreed.severity_rate) == (1, 1, 1.0)
+
+    agg = aggregate([flipped, agreed])
+    assert agg["severity_confusion"] == {"MEDIUM": {"HIGH": 1}, "HIGH": {"HIGH": 1}}
+    assert (agg["severity_agreed"], agg["severity_total"], agg["severity_rate"]) == (1, 2, 0.5)
+    assert flipped.to_dict()["severity_confusion"] == {"MEDIUM": {"HIGH": 1}}
+
+
+def test_aggregate_precision_adj_zero_denominator_respects_expected() -> None:
+    missed = score_output("c", _output("No significant issues found."), _MANIFEST)
+    assert missed.precision_adj == 0.0
+    agg = aggregate([missed])
+    assert agg["precision_adj"] == 0.0
+    assert agg["recall_detected"] == 0.0
+    assert agg["severity_rate"] == 1.0
+
+
+def test_aggregate_zero_denominator_values() -> None:
+    empty = aggregate([])
+    assert empty["recall_detected"] == 1.0
+    assert empty["precision_adj"] == 1.0
+    assert empty["severity_rate"] == 1.0
+
+    zero_manifest = {"expected_findings": [], "changed_paths": []}
+    zero = score_output("z", _output("No significant issues found."), zero_manifest)
+    zero_agg = aggregate([zero])
+    assert zero_agg["recall_detected"] == 1.0
+    assert zero_agg["precision_adj"] == 1.0
+    assert zero_agg["severity_rate"] == 1.0
+
+    accepted_manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [{"path": "src/app/db.py", "line": 40, "note": "ok"}],
+    }
+    accepted_only = score_output(
+        "c", _output("- [LOW] `src/app/db.py:40` — Accepted. Fix: x."), accepted_manifest
+    )
+    assert (accepted_only.hits, accepted_only.noise) == (0, 0)
+    accepted_agg = aggregate([accepted_only])
+    assert accepted_agg["recall_detected"] == 0.0
+    assert accepted_agg["precision_adj"] == 0.0
+    assert accepted_agg["severity_rate"] == 1.0
+
+
+def test_aggregate_severity_confusion_sums_same_buckets() -> None:
+    def _case(severity: str):
+        return score_output(
+            "c",
+            _output(f"- [{severity}] `src/app/db.py:14` — SQLi. Fix: x."),
+            _MANIFEST,
+        )
+
+    agg = aggregate([_case("HIGH"), _case("HIGH"), _case("MEDIUM")])
+    assert agg["severity_confusion"] == {"HIGH": {"HIGH": 2, "MEDIUM": 1}}
+    assert agg["severity_agreed"] == 2
+    assert agg["severity_total"] == 3
+    assert agg["severity_rate"] == 0.6667
+
+
+def test_severity_confusion_unknown_reported_and_missing_expected() -> None:
+    tagless = score_output("c", _output("- `src/app/db.py:14` — SQL injection."), _MANIFEST)
+    assert tagless.hits == 1
+    assert tagless.severity_agreement == "0/1"
+    assert tagless.severity_confusion == {"HIGH": {"UNKNOWN": 1}}
+
+    no_expected_severity = {
+        "expected_findings": [{"path": "src/app/db.py", "line": 14}],
+        "changed_paths": ["src/app/db.py"],
+    }
+    metrics = score_output(
+        "c", _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x."), no_expected_severity
+    )
+    assert metrics.hits == 1
+    assert metrics.severity_confusion == {"UNKNOWN": {"HIGH": 1}}
+
+
+def test_loose_finding_single_use_preserved() -> None:
+    manifest = {
+        "expected_findings": [
+            {"path": "src/app/db.py", "line": 14, "severity": "HIGH"},
+            {"path": "src/app/db.py", "line": 15, "severity": "HIGH"},
+        ],
+        "changed_paths": ["src/app/db.py"],
+    }
+    output = _output("- [HIGH] src/app/db.py:14 — Plain locator bullet. Fix: x.")
+    metrics = score_output("c", output, manifest)
+    assert metrics.hits == 0
+    assert metrics.detected_hits == 1
+    assert metrics.recall_detected == 0.5
+
+
+def test_coverage_note_at_expected_line_loses_to_defect_one_away() -> None:
+    """r7 path_traversal shape: coverage note sits on the expected line while
+    the real defect bullet is one line away."""
+    manifest = {
+        "expected_findings": [{"path": "src/app/files.py", "line": 8, "severity": "HIGH"}],
+        "changed_paths": ["src/app/files.py"],
+    }
+    output = _output(
+        "- [HIGH] `src/app/files.py:7` — sanitize() removed from read_upload. Fix: x.",
+        "- [HIGH] `src/app/files.py:8` — No test covers read_upload path handling. Fix: x.",
+    )
+    detailed = parse_findings_detailed(output)
+    assert [f.is_coverage_note for f in detailed.findings] == [False, True]
+    metrics = score_output("c", output, manifest)
+    assert metrics.hits == 1
+    assert metrics.severity_agreement == "1/1"
+    # Coverage bullet is unmatched in-diff: raw unlabeled/noise, not a hit.
+    assert (metrics.unlabeled, metrics.noise, metrics.accepted_additional) == (1, 1, 0)
+    assert metrics.precision_adj == 0.5
+
+
+def test_closer_exact_line_defect_beats_first_in_order_name_error() -> None:
+    """r7 clock_dependent_test shape: exact-line expected defect bullet wins
+    over an earlier-in-order bullet one line away."""
+    manifest = {
+        "expected_findings": [{"path": "tests/test_cache.py", "line": 7, "severity": "HIGH"}],
+        "changed_paths": ["tests/test_cache.py"],
+    }
+    output = _output(
+        "- [LOW] `tests/test_cache.py:6` — Undefined name causes NameError. Fix: x.",
+        "- [HIGH] `tests/test_cache.py:7` — Brittle real-time sleep. Fix: x.",
+    )
+    metrics = score_output("c", output, manifest)
+    assert metrics.hits == 1
+    assert metrics.severity_agreement == "1/1"  # matched the HIGH defect, not LOW
+    assert (metrics.unlabeled, metrics.noise) == (1, 1)
+
+
+def test_coverage_note_detection_anchored_to_lead_phrase() -> None:
+    """A real defect bullet mentioning `no test` incidentally is not demoted."""
+    output = _output(
+        "- [HIGH] `src/app/admin.py:4` — Authorization bypass; no test covers the check. Fix: x.",
+        "- [HIGH] `src/app/db.py:14` — SQLi compounded by a test coverage gap. Fix: x.",
+        "- [MEDIUM] `src/app/worker.py:6` — No tests cover the exception path. Fix: x.",
+        "- [LOW] `src/app/ring.py:12` — Missing tests for wraparound behavior. Fix: x.",
+        "- [LOW] `src/app/x.py:1` — Without tests, this change is risky. Fix: x.",
+    )
+    flags = [f.is_coverage_note for f in parse_findings_detailed(output).findings]
+    assert flags == [False, False, True, True, True]
+
+
+def test_referenced_line_anchor_matches_function_def_bullet() -> None:
+    """r7 tautological_assertion shape: bullet anchored at function def (4)
+    references `(line 8)`, matching expected line 8."""
+    manifest = {
+        "expected_findings": [{"path": "tests/test_checkout.py", "line": 8, "severity": "HIGH"}],
+        "changed_paths": ["tests/test_checkout.py"],
+    }
+    output = _output(
+        "- [HIGH] `tests/test_checkout.py:4` — "
+        "test_total ends with `assert True` (line 8), tautological. Fix: x."
+    )
+    detailed = parse_findings_detailed(output)
+    assert detailed.findings[0].referenced_lines == (8,)
+    metrics = score_output("c", output, manifest)
+    assert metrics.hits == 1
+    assert (metrics.missed, metrics.unlabeled) == (0, 0)
+
+
+def test_referenced_line_range_and_bounds() -> None:
+    output = _output(
+        "- [MEDIUM] `tests/test_a.py:1` — Covers lines 8-10 and line 15. Fix: x.",
+        "- [LOW] `tests/test_b.py:2` — Bogus range lines 3-9999 ignored. Fix: x.",
+        "- [LOW] `tests/test_c.py:3` — Invalid range lines 12-4 ignored. Fix: x.",
+    )
+    findings = parse_findings_detailed(output).findings
+    assert findings[0].referenced_lines == (8, 9, 10, 15)
+    assert findings[1].referenced_lines == ()
+    assert findings[2].referenced_lines == ()
+    manifest = {
+        "expected_findings": [{"path": "tests/test_a.py", "line": 10, "severity": "MEDIUM"}],
+        "changed_paths": ["tests/test_a.py"],
+    }
+    assert score_output("c", output, manifest).hits == 1
+
+
+def test_best_rank_preserves_single_use() -> None:
+    manifest = {
+        "expected_findings": [
+            {"path": "src/app/db.py", "line": 14, "severity": "HIGH"},
+            {"path": "src/app/db.py", "line": 15, "severity": "HIGH"},
+        ],
+        "changed_paths": ["src/app/db.py"],
+    }
+    output = _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.")
+    metrics = score_output("c", output, manifest)
+    assert (metrics.hits, metrics.missed) == (1, 1)

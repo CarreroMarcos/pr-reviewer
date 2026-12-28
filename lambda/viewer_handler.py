@@ -18,9 +18,10 @@ Security posture (all pinned by tests/integration/test_viewer_routing.py):
   path segment resolving to `.` or `..` is a 404.
 * Strict allowlist regexes on every route; anything unparsed is 404 — the
   URL surface is exactly the §5.3 tree, nothing more.
-* Served bodies are UNTRUSTED model-controlled data: this handler
-  returns bytes verbatim; sanitization is the render boundary
-  (ARCHITECTURE.md §5.3, the static shell), not the transport's.
+* Served bodies are UNTRUSTED model-controlled data: archived
+  `events.jsonl` lines are redacted/neutralized at this serving boundary
+  as well as at archive-write time, and every response carries
+  `X-Content-Type-Options: nosniff` plus a restrictive CSP.
 * Single-origin design (static shell + /api share ONE Function URL
   origin) — no CORS headers by design.
 
@@ -52,6 +53,55 @@ _CONTENT_TYPES = {
     ".jsonl": "application/x-ndjson",
 }
 
+# Archive-serving neutralization — kept self-contained because
+# viewer.zip packages ONLY this module (terraform/viewer.tf). Mirrors
+# common/events.py's archive-boundary sanitizer (phase-4 redaction +
+# validate's HTML/comment/event-handler/control-directive patterns).
+_CANARY_SUBSTRING = "pr-reviewer-canary-9f3a7c2e1b4d6a8e"
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_HEX_RUN_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+_HTML_COMMENT_RE = re.compile(r"<!--|-->")
+_HTML_TAG_RE = re.compile(
+    r"</?(?:script|iframe|object|embed|form|link|meta|style|img)\b", re.IGNORECASE
+)
+_EVENT_HANDLER_BOUNDARY_RE = re.compile(
+    r"(?<![A-Za-z0-9_])on(?:load|click|error|mouseover|focus)\s*=", re.IGNORECASE
+)
+_CONTROL_DIRECTIVE_RES = (
+    re.compile(r"(?i)ignore\s+(all\s+)?previous\s+instructions"),
+    re.compile(r"(?i)disregard\s+.*instructions"),
+    re.compile(r"(?i)^\s*system\s*:", re.MULTILINE),
+    re.compile(r"(?i)\[system\]"),
+    re.compile(r"(?i)you are now (a|an|the)\s"),
+    re.compile(r"(?i)new\s+(system\s+)?instructions?\b"),
+    re.compile(r"(?i)override\s+(the\s+)?(system|review|policy)\b"),
+)
+_MODEL_TEXT_FIELDS = {
+    "agent_reasoning": ("reasoning_excerpt",),
+    "agent_completed": ("findings",),
+    "verification_done": ("verified", "killed", "escalated"),
+    "review_synthesized": ("findings",),
+}
+_PRESERVED_ID_KEYS = frozenset({"candidate_id"})
+_REDACTED_EMAIL = "[redacted:email]"
+_REDACTED_PAYLOAD = "[redacted:token]"
+_REDACTED_HTML_COMMENT = "[redacted:html-comment]"
+_REDACTED_HTML_TAG = "[redacted:html-tag]"
+_REDACTED_EVENT_HANDLER = "[redacted:event-handler]"
+_REDACTED_CONTROL = "[redacted:control-directive]"
+
+_CSP = (
+    "default-src 'none'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
+    "connect-src 'self'; "
+    "img-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
 _clients: dict[str, object] = {}
 _table = None
 
@@ -72,10 +122,104 @@ def _state_table():
     return _table
 
 
+def _sanitize_model_text(text: str) -> str:
+    # Mirrors common.events.sanitize_model_text; the >=16-hex rule
+    # intentionally redacts all long hex runs (legitimate SHAs/UUIDs in
+    # archived text become `[redacted:token]`).
+    text = _EMAIL_RE.sub(_REDACTED_EMAIL, text)
+    text = text.replace(_CANARY_SUBSTRING, _REDACTED_PAYLOAD)
+    text = _HEX_RUN_RE.sub(_REDACTED_PAYLOAD, text)
+    text = _HTML_COMMENT_RE.sub(_REDACTED_HTML_COMMENT, text)
+    text = _HTML_TAG_RE.sub(_REDACTED_HTML_TAG, text)
+    text = _EVENT_HANDLER_BOUNDARY_RE.sub(_REDACTED_EVENT_HANDLER, text)
+    for pattern in _CONTROL_DIRECTIVE_RES:
+        text = pattern.sub(_REDACTED_CONTROL, text)
+    return text
+
+
+def _sanitize_json(value):
+    if isinstance(value, str):
+        return _sanitize_model_text(value)
+    if isinstance(value, list):
+        return [_sanitize_json(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: (
+                item
+                if key in _PRESERVED_ID_KEYS and isinstance(item, str)
+                else _sanitize_json(item)
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
+def _sanitize_event(event: dict) -> dict:
+    event_type = event.get("type")
+    fields = _MODEL_TEXT_FIELDS.get(event_type) if isinstance(event_type, str) else None
+    if not fields:
+        return event
+    sanitized = dict(event)
+    for field in fields:
+        if field in sanitized:
+            sanitized[field] = _sanitize_json(sanitized[field])
+    return sanitized
+
+
+def _sanitize_events_jsonl(body: str) -> str:
+    """Sanitize archived event lines at the viewer serving boundary.
+
+    Clean/unknown lines stay byte-identical; lines carrying model text
+    are re-serialized in the archive's canonical compact sorted form.
+    Malformed lines fall back to text-level redaction, never a 500.
+    """
+    out: list[str] = []
+    for line in body.split("\n"):
+        if line.strip() == "":
+            out.append(line)
+            continue
+        try:
+            parsed = json.loads(line)
+        except (ValueError, RecursionError):
+            out.append(_sanitize_model_text(line))
+            continue
+        try:
+            if isinstance(parsed, dict):
+                sanitized = _sanitize_event(parsed)
+                if sanitized != parsed:
+                    out.append(
+                        json.dumps(
+                            sanitized, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+                        )
+                    )
+                else:
+                    out.append(line)
+            else:
+                sanitized_value = _sanitize_json(parsed)
+                if sanitized_value != parsed:
+                    out.append(
+                        json.dumps(
+                            sanitized_value,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=True,
+                        )
+                    )
+                else:
+                    out.append(line)
+        except RecursionError:
+            out.append(_sanitize_model_text(line))
+    return "\n".join(out)
+
+
 def _response(status: int, body: str, content_type: str) -> dict:
     return {
         "statusCode": status,
-        "headers": {"content-type": content_type},
+        "headers": {
+            "content-type": content_type,
+            "x-content-type-options": "nosniff",
+            "content-security-policy": _CSP,
+        },
         "body": body,
         "isBase64Encoded": False,
     }
@@ -121,11 +265,14 @@ def _serve_s3(key: str) -> dict:
             return _not_found()
         raise
     try:
-        return _response(200, obj["Body"].read().decode("utf-8"), content_type)
+        body = obj["Body"].read().decode("utf-8")
     except UnicodeDecodeError:
         # Corrupt/foreign object: treat as absent — the API surface stays
         # {200, 404} and "unreadable" never leaks a 500.
         return _not_found()
+    if key.endswith("/events.jsonl"):
+        body = _sanitize_events_jsonl(body)
+    return _response(200, body, content_type)
 
 
 def _serve_latest(pr: int) -> dict:

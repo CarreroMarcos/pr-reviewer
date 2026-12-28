@@ -11,9 +11,10 @@ Sections, kept separable:
    on the loop thread, ≥2-survivor rule with `FanoutDegraded` fallback.
 3. Verifier stage: one falsification leg over the same pool/loop
    machinery, closed-schema validation of the model verdict, policy
-   routing (evidence gate on verified notes; HIGH killed only with a
-   cited diff quote; MEDIUM/LOW kills need cited reasons), post-image
-   re-anchor counting onto `verification_done`.
+   routing (evidence gate on verified notes; NO HIGH-severity kill ever
+   stands — every HIGH kill reroutes to escalated; MEDIUM/LOW kills need
+   cited reasons), post-image re-anchor counting onto
+   `verification_done`.
 4. Synthesizer stage: deterministic four-condition
    duplicate merge over verifier survivors (STOPWORDS title similarity,
    highest severity wins, adjacent ordering), deterministic finding cap,
@@ -48,7 +49,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from common import llm
-from common.assemble import _backtick_prose_at_tokens, render_diff_text
+from common.assemble import render_diff_text
 from common.config import MultiAgentConfig
 from common.diff import DiffResult
 from common.events import (
@@ -62,18 +63,17 @@ from common.events import (
     verification_failed,
 )
 from common.findings import (
+    CATEGORIES,
+    SEVERITIES,
+    TITLE_MAX_CHARS,
     FindingsError,
     clamp_to_post_image,
     make_candidate_id,
     parse_candidate_findings,
 )
 from common.llm import LlmError, ReviewResult
-from common.sanitize import sanitize
-from common.validate import (
-    _CONTROL_DIRECTIVE_RES,
-    _EVENT_HANDLER_RE,
-    DEFAULT_MAX_FINDINGS,
-)
+from common.neutralize import neutralize_section as _neutralize_section
+from common.validate import DEFAULT_MAX_FINDINGS
 
 _MS_PER_S = 1000
 
@@ -619,32 +619,66 @@ def _require_str(item: dict[str, Any], key: str) -> str:
     return value
 
 
-def _require_line(item: dict[str, Any], key: str) -> int:
-    # Integer coordinates, bools excluded. NO minimum: the verifier
-    # item schema shows no minimum (unlike the candidate schema) —
-    # re-anchoring and the downstream clamp own ranges, not this gate.
+def _require_enum(item: dict[str, Any], key: str, allowed: frozenset[str]) -> str:
     value = item.get(key)
-    if not isinstance(value, int) or isinstance(value, bool):
+    if not isinstance(value, str) or value not in allowed:
         raise _InvalidOutput(f"bad {key}")
     return value
+
+
+def _require_line(item: dict[str, Any], key: str) -> int:
+    # Integer 1-based coordinates, bools excluded (same bound as the
+    # specialist candidate schema: line_start/line_end < 1 is malformed
+    # model output, never forwarded).
+    value = item.get(key)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise _InvalidOutput(f"bad {key}")
+    return value
+
+
+def _require_title(item: dict[str, Any], key: str = "title") -> str:
+    # Non-empty string, at most TITLE_MAX_CHARS (same strict bound as the
+    # specialist candidate schema).
+    value = item.get(key)
+    if not isinstance(value, str) or not value.strip() or len(value) > TITLE_MAX_CHARS:
+        raise _InvalidOutput(f"bad {key}")
+    return value
+
+
+# Verifier-controlled file paths are interpolated into code-owned bullet
+# markup (`path:line`): reject newlines/control chars/backticks so a
+# malicious path cannot break the single-line backticked location span.
+_UNSAFE_PATH_RE = re.compile(r"[\x00-\x1f\x7f-\x9f`]")
+
+
+def _require_file_path(item: dict[str, Any], key: str = "file_path") -> str:
+    value = item.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise _InvalidOutput(f"bad {key}")
+    if _UNSAFE_PATH_RE.search(value):
+        raise _InvalidOutput(f"bad {key}")
+    return value
+
+
+def _verified_or_escalated_fields(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "file_path": _require_file_path(item),
+        "line_start": _require_line(item, "line_start"),
+        "line_end": _require_line(item, "line_end"),
+        "title": _require_title(item),
+        "description": _require_str(item, "description"),
+        "suggested_fix": _require_str(item, "suggested_fix"),
+        "severity": _require_enum(item, "severity", SEVERITIES),
+        "category": _require_enum(item, "category", CATEGORIES),
+    }
 
 
 def _check_verified_item(item: Any) -> dict[str, Any]:
     if not isinstance(item, dict) or set(item) != _VERIFIED_FIELDS:
         raise _InvalidOutput("bad verified item")
-    # Severity/category ride through as strings (no
-    # category-vs-specialty runtime check) — enums stay prompt
-    # contract, exactly as the verifier schema (plain strings).
     return {
         "candidate_id": _require_str(item, "candidate_id"),
-        "file_path": _require_str(item, "file_path"),
-        "line_start": _require_line(item, "line_start"),
-        "line_end": _require_line(item, "line_end"),
-        "title": _require_str(item, "title"),
-        "description": _require_str(item, "description"),
-        "suggested_fix": _require_str(item, "suggested_fix"),
-        "severity": _require_str(item, "severity"),
-        "category": _require_str(item, "category"),
+        **_verified_or_escalated_fields(item),
         "verification_note": _require_str(item, "verification_note"),
     }
 
@@ -663,14 +697,7 @@ def _check_escalated_item(item: Any) -> dict[str, Any]:
         raise _InvalidOutput("bad escalated item")
     return {
         "candidate_id": _require_str(item, "candidate_id"),
-        "file_path": _require_str(item, "file_path"),
-        "line_start": _require_line(item, "line_start"),
-        "line_end": _require_line(item, "line_end"),
-        "title": _require_str(item, "title"),
-        "description": _require_str(item, "description"),
-        "suggested_fix": _require_str(item, "suggested_fix"),
-        "severity": _require_str(item, "severity"),
-        "category": _require_str(item, "category"),
+        **_verified_or_escalated_fields(item),
         "escalation_reason": _require_str(item, "escalation_reason"),
     }
 
@@ -1358,11 +1385,25 @@ def cap_findings(
     return kept, len(merged) - len(kept)
 
 
+# ASCII/C1 control characters never belong in one-line bullet fields:
+# they are stripped before whitespace collapse so no field can smuggle
+# line breaks or terminal controls into code-owned markup.
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
 def _one_line(text: Any) -> str:
     # Single-line bullets: the scorer counts wrapped continuations as
     # unparsable, so collapse all whitespace runs (titles, descriptions
     # and fixes are model-controlled free text).
-    return re.sub(r"\s+", " ", str(text)).strip()
+    return re.sub(r"\s+", " ", _CONTROL_CHARS_RE.sub(" ", str(text))).strip()
+
+
+def _safe_field(text: Any) -> str:
+    """Single-line field safe inside code-owned bullet markup: control
+    chars collapsed/stripped and backticks removed so `severity` cannot
+    break the `[SEVERITY]` token and `file_path:line` cannot close its
+    inline code span or start a new line/bullet/heading."""
+    return _one_line(text).replace("`", "")
 
 
 def render_findings_section(merged: list[dict[str, Any]], *, omitted_n: int = 0) -> str:
@@ -1401,8 +1442,10 @@ def render_findings_section(merged: list[dict[str, Any]], *, omitted_n: int = 0)
     lines = ["## Findings", ""]
     for item in ordered:
         marker = "[Requires Verification] " if item.get("escalated") else ""
+        severity = _safe_field(item["severity"])
+        location = f"{_safe_field(item['file_path'])}:{_safe_field(item['line_start'])}"
         lines.append(
-            f"- [{item['severity']}] `{item['file_path']}:{item['line_start']}`"
+            f"- [{severity}] `{location}`"
             f" — {marker}{_one_line(item['title'])}. {_one_line(item['description'])}"
             f" Fix: {_one_line(item['suggested_fix'])}."
         )
@@ -1568,33 +1611,6 @@ def _parse_synth_sections(content: str) -> tuple[str, str] | None:
     if not summary or not risk_notes:
         return None
     return summary, risk_notes
-
-
-_SANITIZE_HTML_TAG_RE = re.compile(
-    r"</?(?:script|iframe|object|embed|form|link|meta|style|img)\b", re.IGNORECASE
-)
-_SANITIZE_HTML_COMMENT_RE = re.compile(r"<!--|-->")
-
-
-def _neutralize_section(section: str) -> str:
-    """Deterministically sanitize one composed comment section.
-
-    Section text (model Summary/Risk Notes and code-rendered Findings
-    fields) can carry untrusted model/verifier payloads, so run the
-    shared span-preserving sanitizer (images/links/autolinks neutralized;
-    emails, canary, >=16-hex runs redacted) and then neutralize the
-    code-enforced forbidden shapes with typed placeholders: HTML tags,
-    HTML comments, event-handler attributes, and control directives
-    matching `validate_comment`'s patterns."""
-    text = sanitize(section)
-    text = _SANITIZE_HTML_COMMENT_RE.sub("[redacted:html-comment]", text)
-    text = _SANITIZE_HTML_TAG_RE.sub("[redacted:html-tag]", text)
-    text = _EVENT_HANDLER_RE.sub("[redacted:event-handler]", text)
-    for pattern in _CONTROL_DIRECTIVE_RES:
-        text = pattern.sub("[redacted:control-directive]", text)
-    # Bare prose @tokens would trip validate_comment's mention gate: wrap
-    # them in inline code spans (same rule as build_comment).
-    return _backtick_prose_at_tokens(text)
 
 
 def _compose_canonical_comment(summary: str, findings_section: str, risk_notes: str) -> str:
