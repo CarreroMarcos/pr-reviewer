@@ -19,12 +19,19 @@ var ARCHIVE_KEY_RE = /^runs\/(\d+)\/([0-9a-f]{40})\/([0-9a-f]{32})\/events\.json
 var NUL = "\x00";
 
 /* --- §5 span-preserving sanitizer (mirrors lambda/common/sanitize.py) --- */
-/* Three phases, in this order:
+/* Four phases, in this order:
  *   1a. extractFencedBlocks — stash ``` fenced blocks behind placeholders
  *   1b. extractInlineSpans  — stash `inline code` spans behind placeholders
  *   2.  neutralizeProseText — neutralize ![img](u) / [link](u) / <http...>
  *       in the remaining prose
  *   3.  restoreSpans        — splice the stashed spans back byte-identical
+ *   4.  redactAndNeutralize — phase-4 payload-token redaction (emails,
+ *       >=16-hex runs) plus HTML/comment/event-handler/control-directive
+ *       neutralization, applied to the FULL restored text: code spans
+ *       and fenced blocks are intentionally redacted too (matching the
+ *       backend sanitizer/archive behavior; SHAs/UUIDs/quoted payload
+ *       tokens in code get placeholders). The canary literal stays
+ *       backend-redacted, never hardcoded in public JS.
  * Code spans survive as code; everything else renders as inert text. */
 
 function stashPlaceholder(index) {
@@ -148,9 +155,56 @@ function restoreSpans(prose, stash) {
   return out;
 }
 
+function redactPayloadTokens(text) {
+  // Phase 4 redaction mirrors sanitize.py: emails then >=16-hex runs.
+  // Runs on the fully restored text, so code spans/fences are redacted
+  // too (intentional trade-off: SHAs/UUIDs in quoted code get
+  // placeholders). The runtime canary literal is redacted server-side
+  // and is intentionally not embedded in public JS.
+  var out = text.replace(
+    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+    "[redacted:email]"
+  );
+  out = out.replace(/\b[0-9a-fA-F]{16,}\b/g, "[redacted:token]");
+  return out;
+}
+
+function neutralizeUnsafeText(text) {
+  // Mirror the comment path's code-enforced placeholders for forbidden
+  // shapes (HTML comments/tags, event-handler attributes, control
+  // directives) using validate.py's tag/handler/directive patterns.
+  var out = text.replace(/<!--|-->/g, "[redacted:html-comment]");
+  out = out.replace(
+    /<\/?(?:script|iframe|object|embed|form|link|meta|style|img)\b/gi,
+    "[redacted:html-tag]"
+  );
+  out = out.replace(
+    /\bon(?:load|click|error|mouseover|focus)\s*=/gi,
+    "[redacted:event-handler]"
+  );
+  var directives = [
+    /ignore\s+(all\s+)?previous\s+instructions/gi,
+    /disregard\s+.*instructions/gi,
+    /^\s*system\s*:/gim,
+    /\[system\]/gi,
+    /you are now (a|an|the)\s/gi,
+    /new\s+(system\s+)?instructions?\b/gi,
+    /override\s+(the\s+)?(system|review|policy)\b/gi
+  ];
+  directives.forEach(function (re) {
+    out = out.replace(re, "[redacted:control-directive]");
+  });
+  return out;
+}
+
+function redactAndNeutralize(text) {
+  return neutralizeUnsafeText(redactPayloadTokens(text));
+}
+
 function sanitizeMarkdown(text) {
   // Total on strings; fails closed on non-strings and on NUL bytes (the
-  // placeholder-collision domain) — mirrors sanitize().
+  // placeholder-collision domain) — mirrors sanitize(). Phase 4 runs
+  // after span restoration and intentionally redacts code spans too.
   if (typeof text !== "string") {
     throw sanitizeError("bad_type");
   }
@@ -161,7 +215,8 @@ function sanitizeMarkdown(text) {
   var prose = extractFencedBlocks(text, stash);
   prose = extractInlineSpans(prose, stash);
   prose = neutralizeProseText(prose);
-  return restoreSpans(prose, stash);
+  var restored = restoreSpans(prose, stash);
+  return redactAndNeutralize(restored);
 }
 
 /* --- sanitized DOM builder ----------------------------------------- */

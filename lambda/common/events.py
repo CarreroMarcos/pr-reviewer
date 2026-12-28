@@ -29,6 +29,9 @@ import time
 import uuid
 from typing import Any
 
+from common.sanitize import _EMAIL_RE, _HEX_RUN_RE
+from common.validate import _CONTROL_DIRECTIVE_RES, CANARY_SUBSTRING
+
 EVENT_VERSION = 1
 
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
@@ -40,6 +43,97 @@ FAILED_STAGES = frozenset({"wave", "verifier", "synthesizer"})
 CONCURRENCY_SINGLE_PASS_REASONS = frozenset({"mutex_held", "mutex_held_no_budget", "docs_only"})
 
 _ENVELOPE_KEYS = frozenset({"v", "run_id", "ts", "type"})
+
+# Archive-boundary neutralization (mirrors the comment path's
+# `_neutralize_section` in common/fanout.py): HTML tags/comments,
+# event-handler attributes, and control-directive phrasing use the same
+# validate patterns, with the same typed placeholders.
+_HTML_COMMENT_RE = re.compile(r"<!--|-->")
+_HTML_TAG_RE = re.compile(
+    r"</?(?:script|iframe|object|embed|form|link|meta|style|img)\b", re.IGNORECASE
+)
+# Superset of validate's handler pattern: the same handler names and
+# placeholder, but also catches a handler at field start or after
+# punctuation (validate's pattern requires leading whitespace).
+_EVENT_HANDLER_BOUNDARY_RE = re.compile(
+    r"(?<![A-Za-z0-9_])on(?:load|click|error|mouseover|focus)\s*=", re.IGNORECASE
+)
+_REDACTED_EMAIL = "[redacted:email]"
+_REDACTED_PAYLOAD = "[redacted:token]"
+_REDACTED_HTML_COMMENT = "[redacted:html-comment]"
+_REDACTED_HTML_TAG = "[redacted:html-tag]"
+_REDACTED_EVENT_HANDLER = "[redacted:event-handler]"
+_REDACTED_CONTROL = "[redacted:control-directive]"
+
+
+def sanitize_model_text(text: str) -> str:
+    """Deterministic redaction + neutralization for archived model text.
+
+    Mirrors the comment path's phase-4 redaction (emails, canary literal,
+    >=16-char hex runs) followed by the same HTML/comment/event-handler/
+    control-directive neutralization used by `common.fanout`.
+
+    Intentional trade-off: the >=16-hex rule runs over all archived
+    model text, so legitimate SHAs, UUIDs, and long hex identifiers (or
+    quoted code containing them) are replaced with `[redacted:token]`.
+    This matches the comment path's disclosed limit and prevents a
+    payload token from hiding in a hash-shaped value.
+    """
+    text = _EMAIL_RE.sub(_REDACTED_EMAIL, text)
+    text = text.replace(CANARY_SUBSTRING, _REDACTED_PAYLOAD)
+    text = _HEX_RUN_RE.sub(_REDACTED_PAYLOAD, text)
+    text = _HTML_COMMENT_RE.sub(_REDACTED_HTML_COMMENT, text)
+    text = _HTML_TAG_RE.sub(_REDACTED_HTML_TAG, text)
+    text = _EVENT_HANDLER_BOUNDARY_RE.sub(_REDACTED_EVENT_HANDLER, text)
+    for pattern in _CONTROL_DIRECTIVE_RES:
+        text = pattern.sub(_REDACTED_CONTROL, text)
+    return text
+
+
+# Only model-derived free-text subtrees are sanitized; envelope scalars
+# (run_id, ts), coordinates (ints), booleans, and IDs are preserved.
+_MODEL_TEXT_FIELDS: dict[str, tuple[str, ...]] = {
+    "agent_reasoning": ("reasoning_excerpt",),
+    "agent_completed": ("findings",),
+    "verification_done": ("verified", "killed", "escalated"),
+    "review_synthesized": ("findings",),
+}
+_PRESERVED_ID_KEYS = frozenset({"candidate_id"})
+
+
+def _sanitize_json(value: Any) -> Any:
+    if isinstance(value, str):
+        return sanitize_model_text(value)
+    if isinstance(value, list):
+        return [_sanitize_json(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: (
+                item
+                if key in _PRESERVED_ID_KEYS and isinstance(item, str)
+                else _sanitize_json(item)
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
+def sanitize_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of `event` with model-derived text sanitized.
+
+    JSON types, event schema, IDs, and coordinates are preserved:
+    only the named model-derived fields are transformed.
+    """
+    event_type = event.get("type")
+    fields = _MODEL_TEXT_FIELDS.get(event_type) if isinstance(event_type, str) else None
+    if not fields:
+        return event
+    sanitized = dict(event)
+    for field in fields:
+        if field in sanitized:
+            sanitized[field] = _sanitize_json(sanitized[field])
+    return sanitized
+
 
 # Single source of truth for the fixed field sets (extra keys beyond
 # the envelope, per event type). Constructors build through `_build` and
@@ -599,4 +693,5 @@ def to_jsonl(event: Any) -> str:
     if ts is None:
         raise EventsError("ts", "bad_ts")
     _clean_ts(ts)
-    return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    safe_event = sanitize_event(event)
+    return json.dumps(safe_event, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
