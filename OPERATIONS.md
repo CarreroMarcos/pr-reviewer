@@ -290,7 +290,7 @@ AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.p
 AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.py --rescore [--force]
 ```
 
-`capture.py` calls production `common.llm.review_diff` (explicit `read_timeout_s` via `--timeout-s`, default 60; `allowed_hosts=None`; bounded transport retries; `finish_reason == "length"` is an error), records an informational `request_shape_fingerprint`, records per-case errors as empty output and continues, and refuses pins that violate the quality floors (all-failed runs write nothing). `--temperature` accepts only production 0.2. `--rescore` rebuilds `results/baseline.json` offline and refuses pins with errored cases, vacuous seed coverage, or floor violations. `--force` overwrites.
+`capture.py` calls production `common.llm.review_diff` once per case (explicit `read_timeout_s` via `--timeout-s`, default 60; `allowed_hosts=None`; single-attempt transport with no capture-side retry loop — typed `LlmError`s including `finish_reason == "length"` surface and are recorded per case; the SQS queue owns production retries), records an informational `request_shape_fingerprint`, records per-case errors as empty output and continues, and refuses pins that violate the quality floors (all-failed runs write nothing). `--temperature` accepts only production 0.2. `--rescore` rebuilds `results/baseline.json` offline and refuses pins with errored cases, vacuous seed coverage, or floor violations. `--force` overwrites.
 
 ### Multi-agent capture
 
@@ -330,4 +330,4 @@ uv run --frozen pytest -q --tb=short
 ```
 
 - Pin integrity: `sha256sum tests/model_evals/pinned_multi_agent.json` must equal `results/multi-pin-manifest.json` `pin.sha256`; a mismatch fails loudly before scoring. Do not commit the raw pin (size cap); keep backup copies of superseded pins locally (e.g. `/tmp/opencode`) and record their sha/bytes in the manifest.
-- Failure/rollback: a capture that exits non-zero still writes per-case diagnostics; do not promote it — re-capture (`--resume` only for compatible provenance) or start a new pin. Revert a bad manifest/t046 promotion by restoring the previous tracked files and prior pin sha/bytes; never hand-edit pin bytes to match a manifest.
+- Failure/rollback: an errored-but-floor-passing single-pass run writes a pin with per-case errors and exits non-zero (do not promote it); floor-refused and all-failed runs write nothing (stderr diagnostics only). Re-capture (`--resume` only for compatible provenance) or start a new pin. Revert a bad manifest/t046 promotion by restoring the previous tracked files and prior pin sha/bytes; never hand-edit pin bytes to match a manifest.
