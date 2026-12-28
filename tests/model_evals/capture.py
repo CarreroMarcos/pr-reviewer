@@ -32,11 +32,13 @@ fail the quality floors mechanically (no silent partial pin); total
 failures (SSM/creds) still raise before the loop with nothing written —
 and a run where EVERY case fails writes nothing at all (vacuous-pin
 guard). A capture that finishes with any errored case still writes the
-pin for diagnostics and exits non-zero. `--timeout-s` defaults to the
-production `llm._read_timeout_s()` resolution (explicit override kept).
-Quality-floor failures refuse the pin by default; `--eval-arm` still
-writes the pin with `meta.floors_passed=false` (baseline skipped) and
-exits non-zero so an eval arm that misses a defect leaves raw evidence.
+pin for diagnostics with `meta.floors_passed=false` and no baseline
+(even when quality floors also failed) and exits non-zero.
+`--timeout-s` defaults to the production `llm._read_timeout_s()`
+resolution (explicit override kept). Quality-only floor failures refuse
+the pin by default; `--eval-arm` still writes the pin with
+`meta.floors_passed=false` (baseline skipped) and exits non-zero so an
+eval arm that misses a defect leaves raw evidence.
 Variant (`--tag`) runs write raw per-case evidence (`output`/`error`,
 `payload_sha256`) to `results/NAME-pin.json` and share the same
 `_scorable_case_ids` selection as baseline captures (default `all`/
@@ -519,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     lat_values = [latencies[name] for name in wanted]
     quality_violations = floor_violations(aggregate)
-    if not variant and selector not in ("all", "seeded") and not scored:
+    if selector not in ("all", "seeded") and not scored:
         quality_violations.append("no scorable captured cases")
     errored_names = sorted(name for name in wanted if "error" in cases.get(name, {}))
     completeness_violations = [f"errored cases: {errored_names}"] if errored_names else []
@@ -566,7 +568,35 @@ def main(argv: list[str] | None = None) -> int:
             f"pinned {done}/{len(wanted)} cases, {n_err} errored"
             f" -> {results_path} + {variant_pin_path}"
         )
-        return 1 if n_err else 0
+        if violations:
+            print(
+                "WARNING: variant floors failed ("
+                + "; ".join(violations)
+                + "); wrote evidence with floors_passed=false",
+                file=sys.stderr,
+            )
+        # Variant arms mirror --eval-arm exit semantics: evidence is always
+        # written, but any quality/completeness violation exits non-zero.
+        return 1 if violations else 0
+    if completeness_violations:
+        # Incomplete capture (with or without additional quality failure):
+        # keep record-and-continue diagnostics pin (no baseline promotion),
+        # mark floors_passed false, and exit non-zero even without --eval-arm.
+        pinned = {"meta": meta, "cases": cases}
+        output_path.write_text(json.dumps(pinned, indent=2) + "\n", encoding="utf-8")
+        print(
+            "WARNING: capture incomplete ("
+            + "; ".join(violations)
+            + "); wrote pin with floors_passed=false -> "
+            + f"{output_path} (baseline not written)",
+            file=sys.stderr,
+        )
+        total = len(cases)
+        print(
+            f"pinned {total}/{total} cases, {len(errored_names)} errored"
+            f" (floors_passed=false; baseline not written) -> {output_path}"
+        )
+        return 1
     if quality_violations:
         if not args.eval_arm:
             print(
@@ -584,25 +614,6 @@ def main(argv: list[str] | None = None) -> int:
             + "); wrote pin with floors_passed=false -> "
             + f"{output_path} (baseline not written)",
             file=sys.stderr,
-        )
-        return 1
-    if completeness_violations:
-        # Incomplete capture: keep the existing record-and-continue
-        # diagnostics pin (no baseline promotion), but mark floors_passed
-        # false so the flag reflects completeness alongside the non-zero exit.
-        pinned = {"meta": meta, "cases": cases}
-        output_path.write_text(json.dumps(pinned, indent=2) + "\n", encoding="utf-8")
-        print(
-            "WARNING: capture incomplete ("
-            + "; ".join(violations)
-            + "); wrote pin with floors_passed=false -> "
-            + f"{output_path} (baseline not written)",
-            file=sys.stderr,
-        )
-        total = len(cases)
-        print(
-            f"pinned {total}/{total} cases, {len(errored_names)} errored"
-            f" (floors_passed=false; baseline not written) -> {output_path}"
         )
         return 1
     pinned = {"meta": meta, "cases": cases}

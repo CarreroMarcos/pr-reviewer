@@ -345,7 +345,7 @@ def test_variant_default_all_scores_seeded_vocabulary_only(tmp_path, monkeypatch
     monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
     _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
     rc = capture.main(["--tag", "allarm"])
-    assert rc == 0
+    assert rc == 1  # recall 0 quality violation still exits non-zero (eval-arm semantics)
     results = json.loads((tmp_path / "results" / "allarm.json").read_text(encoding="utf-8"))
     assert set(results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
     assert results["aggregate"]["cases"] == len(fixtures.SEED_SCORING_IDS)
@@ -651,3 +651,107 @@ def test_variant_capture_refuses_overwrite_when_only_pin_exists(tmp_path, monkey
     assert not (results_dir / "onlypin.json").exists()
     assert ssm_calls == []
     assert "refusing to overwrite" in capsys.readouterr().err
+
+
+def test_variant_explicit_non_default_vacuous_selection_fails_nonzero(
+    tmp_path, monkeypatch, capsys
+):
+    """Review #5 (1): variant --cases with an explicit non-default selector
+    that yields zero scorable cases marks floors_passed=false, writes
+    results/pin, and exits non-zero (eval-arm semantics)."""
+    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    rc = capture.main(["--tag", "vac", "--cases", "injection"])
+    assert rc == 1
+    results = json.loads((tmp_path / "results" / "vac.json").read_text(encoding="utf-8"))
+    pin = json.loads((tmp_path / "results" / "vac-pin.json").read_text(encoding="utf-8"))
+    assert results["meta"]["floors_passed"] is False
+    assert pin["meta"]["floors_passed"] is False
+    assert results["aggregate"]["scored"] == 0
+    assert "no scorable captured cases" in capsys.readouterr().err
+
+
+def test_combined_errored_and_quality_failure_writes_flagged_diagnostics_pin(
+    tmp_path, monkeypatch, capsys
+):
+    """Review #5 (2): an errored case plus a scored recall miss writes the
+    diagnostics pin with floors_passed=false and no baseline under both
+    default and --eval-arm runs, reporting both violation classes."""
+
+    def _bad_case():
+        return (
+            "diff --git a/bad.py b/bad.py\n+++ b/bad.py\n@@ -1 +1 @@\n-a\n+b\n",
+            {"expected_findings": [], "changed_paths": ["bad.py"]},
+            {"title": "t", "body": "b", "prior_comment": ""},
+        )
+
+    corpus = {
+        "representative": fixtures.CORPUS["representative"],
+        "bad-case": _bad_case,
+    }
+    monkeypatch.setattr(fixtures, "CORPUS", corpus)
+    monkeypatch.setattr(fixtures, "REGISTRIES", {"corpus": corpus, "holdout": fixtures.HOLDOUT})
+
+    def review_diff(**kwargs):
+        if "bad.py" in kwargs["diff_text"]:
+            raise TimeoutError("GLM read timed out")
+        return _result(_NO_FINDINGS)
+
+    _patch_ssm(monkeypatch, review_diff)
+    out = tmp_path / "pinned.json"
+    results = tmp_path / "baseline.json"
+    rc = capture.main(["--cases", "corpus", "--output", str(out), "--results", str(results)])
+    assert rc == 1
+    assert out.exists()
+    assert not results.exists()
+    pinned = json.loads(out.read_text(encoding="utf-8"))
+    assert pinned["meta"]["floors_passed"] is False
+    err = capsys.readouterr().err
+    assert "recall" in err
+    assert "errored cases" in err
+
+    out2 = tmp_path / "pinned_arm.json"
+    results2 = tmp_path / "baseline_arm.json"
+    rc2 = capture.main(
+        [
+            "--cases",
+            "corpus",
+            "--eval-arm",
+            "--output",
+            str(out2),
+            "--results",
+            str(results2),
+        ]
+    )
+    assert rc2 == 1
+    assert out2.exists()
+    assert not results2.exists()
+    assert json.loads(out2.read_text(encoding="utf-8"))["meta"]["floors_passed"] is False
+    err2 = capsys.readouterr().err
+    assert "recall" in err2
+    assert "errored cases" in err2
+
+
+def test_capture_corpus_registry_selector_resolves_full_corpus(tmp_path, monkeypatch):
+    """Review #5 (3): single-pass `--cases corpus` resolves the full live
+    corpus registry and records the `corpus` selector/fingerprint."""
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    out = tmp_path / "pinned_corpus.json"
+    results = tmp_path / "baseline_corpus.json"
+    rc = capture.main(
+        [
+            "--cases",
+            "corpus",
+            "--eval-arm",
+            "--output",
+            str(out),
+            "--results",
+            str(results),
+        ]
+    )
+    assert rc == 1  # seeded misses fail floors; eval-arm keeps the pin evidence
+    pinned = json.loads(out.read_text(encoding="utf-8"))
+    assert set(pinned["cases"]) == set(fixtures.REGISTRIES["corpus"]) == set(fixtures.CORPUS)
+    assert pinned["meta"]["payload"]["cases"] == "corpus"
+    assert pinned["meta"]["corpus_fingerprint"] == fixtures.corpus_fingerprint(fixtures.CORPUS)
+    assert not results.exists()

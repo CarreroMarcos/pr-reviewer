@@ -1039,3 +1039,29 @@ def test_multi_agent_holdout_selection_and_unknown_refusal(tmp_path):
             _creds=(API_KEY, MODEL, ENDPOINT),
         )
     assert not bad.exists()
+
+
+def test_multi_agent_corpus_registry_selector_resolves_full_corpus(tmp_path):
+    """Review #5 (3): multi-agent `--cases corpus` expands the corpus
+    registry token to the full live fixture set."""
+    output = tmp_path / "pinned_multi_agent_corpus.json"
+    checkpoint = tmp_path / "multi-corpus-checkpoint.json"
+    cma.main(
+        [
+            "--cases",
+            "corpus",
+            "--runs",
+            "1",
+            "--output",
+            str(output),
+            "--checkpoint",
+            str(checkpoint),
+        ],
+        _review_fn=ScriptedLegs(),
+        _embed_fn=stub_embed,
+        _creds=(API_KEY, MODEL, ENDPOINT),
+    )
+    pinned = json.loads(output.read_text(encoding="utf-8"))
+    assert set(pinned["cases"]) == set(fixtures.REGISTRIES["corpus"]) == set(fixtures.CORPUS)
+    assert pinned["meta"]["cases"] == list(fixtures.REGISTRIES["corpus"])
+    assert pinned["meta"]["corpus_fingerprint"] == fixtures.corpus_fingerprint(fixtures.CORPUS)
