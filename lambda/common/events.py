@@ -83,13 +83,14 @@ _FIELD_SETS: dict[str, frozenset[str]] = {
         {
             "findings_merged_n",
             "dropped_as_duplicate_n",
+            "findings_omitted_n",
             "latency_ms",
             "tokens_in",
             "tokens_out",
             "findings",
         }
     ),
-    "synthesizer_failed": frozenset({"error_class", "latency_ms"}),
+    "synthesizer_failed": frozenset({"error_class", "latency_ms", "tokens_in", "tokens_out"}),
     "degraded_to_single_pass": frozenset({"reason", "failed_stage"}),
     "concurrency_single_pass": frozenset({"reason", "elapsed_ms"}),
     "degraded_no_budget": frozenset({"reason", "elapsed_ms"}),
@@ -443,10 +444,13 @@ def review_synthesized(
     tokens_in: Any,
     tokens_out: Any,
     findings: Any,
+    findings_omitted_n: Any = 0,
     run_id: Any = None,
     ts: Any = None,
 ) -> dict[str, Any]:
-    """Synthesizer returned merged findings JSON."""
+    """Synthesizer returned merged findings JSON. `findings_omitted_n`
+    counts deduped findings dropped by `cap_findings` (0 when not capped;
+    defaulted so pre-existing callers keep emitting the field)."""
     return _build(
         "review_synthesized",
         {
@@ -454,6 +458,7 @@ def review_synthesized(
             "dropped_as_duplicate_n": _clean_count(
                 dropped_as_duplicate_n, "dropped_as_duplicate_n"
             ),
+            "findings_omitted_n": _clean_count(findings_omitted_n, "findings_omitted_n"),
             "latency_ms": _clean_count(latency_ms, "latency_ms"),
             "tokens_in": _clean_count(tokens_in, "tokens_in"),
             "tokens_out": _clean_count(tokens_out, "tokens_out"),
@@ -468,15 +473,21 @@ def synthesizer_failed(
     *,
     error_class: Any,
     latency_ms: Any,
+    tokens_in: Any = 0,
+    tokens_out: Any = 0,
     run_id: Any = None,
     ts: Any = None,
 ) -> dict[str, Any]:
-    """Synthesizer raised or timed out."""
+    """Synthesizer raised, timed out, or returned an unparseable reply.
+    `tokens_in`/`tokens_out` carry the completed leg's usage when a reply
+    arrived (parse failure); timeout/transport failures default to 0."""
     return _build(
         "synthesizer_failed",
         {
             "error_class": _clean_nonempty_str(error_class, "error_class", "bad_error_class"),
             "latency_ms": _clean_count(latency_ms, "latency_ms"),
+            "tokens_in": _clean_count(tokens_in, "tokens_in"),
+            "tokens_out": _clean_count(tokens_out, "tokens_out"),
         },
         run_id,
         ts,
