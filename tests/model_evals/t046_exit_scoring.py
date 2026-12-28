@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -67,6 +68,7 @@ def build_result(
     base: dict,
     *,
     prior_rounds: list[dict] | None = None,
+    prior_round_inputs: list[dict] | None = None,
 ) -> dict:
     """Score the pin + baseline into the deterministic exit report.
 
@@ -75,10 +77,14 @@ def build_result(
     on the pin or prior round records is ignored: only measured deltas
     count, and a missing/ambiguous round never resolves a gate to `pass`.
     """
-    cases = pin.get("cases") or {}
+    cases = pin.get("cases") if isinstance(pin, Mapping) else None
+    cases = cases or {}
     if not cases:
         raise SystemExit("pin has no cases to score — refusing to emit a vacuous report")
-    runs_per_case = pin.get("meta", {}).get("runs_per_case")
+    meta = pin.get("meta") if isinstance(pin, Mapping) else None
+    if not isinstance(meta, Mapping):
+        raise SystemExit("pin meta missing or not a mapping — cannot compute subtle_expected")
+    runs_per_case = meta.get("runs_per_case")
     if not isinstance(runs_per_case, int) or isinstance(runs_per_case, bool) or runs_per_case < 1:
         raise SystemExit("pin meta.runs_per_case missing/invalid — cannot compute subtle_expected")
 
@@ -201,6 +207,7 @@ def build_result(
         )
 
     prior_rounds = list(prior_rounds or [])
+    prior_round_inputs = list(prior_round_inputs or [])
     measured = [mas.round_measurements(record) for record in prior_rounds]
     prior_ambiguous = any(m is None for m in measured) or len(measured) > 1
     d2 = p2 = None
@@ -248,9 +255,10 @@ def build_result(
         "robust_cases": sorted(robust),
         "baseline_cases": len(base["cases"]),
         "d2_p2": [d2, p2] if d2 is not None and p2 is not None else None,
-        "prior_rounds": len(prior_rounds),
+        "prior_rounds": prior_round_inputs,
+        "n_prior_rounds": len(prior_rounds),
         "resolution_ambiguous": prior_ambiguous,
-        "multi_arm_effort": pin.get("meta", {}).get("effort"),
+        "multi_arm_effort": meta.get("effort"),
         "kills_checked": kill.get("kills_checked"),
         "subtle_checked": kill.get("subtle_checked"),
         "subtle_expected": kill.get("subtle_expected"),
@@ -286,8 +294,27 @@ def main(argv: list[str] | None = None) -> None:
         pin = json.load(f)
     with open(BASE) as f:
         base = json.load(f)
-    prior_rounds = [json.loads(Path(path).read_text()) for path in args.prior_round]
-    result = build_result(pin, base, prior_rounds=prior_rounds)
+    prior_rounds = []
+    prior_round_inputs = []
+    for path in args.prior_round:
+        try:
+            raw = Path(path).read_bytes()
+        except OSError as exc:
+            raise SystemExit(f"--prior-round {path}: cannot read input ({exc})") from exc
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"--prior-round {path}: malformed JSON ({exc})") from exc
+        if not isinstance(record, Mapping):
+            raise SystemExit(
+                f"--prior-round {path}: JSON root must be a mapping/object, "
+                f"got {type(record).__name__}"
+            )
+        prior_rounds.append(record)
+        prior_round_inputs.append({"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()})
+    result = build_result(
+        pin, base, prior_rounds=prior_rounds, prior_round_inputs=prior_round_inputs
+    )
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT, "w") as f:
         json.dump(result, f, indent=1, default=str)
