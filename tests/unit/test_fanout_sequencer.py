@@ -50,7 +50,7 @@ import pytest
 from common import fanout as fanout_mod
 from common.config import MultiAgentConfig
 from common.diff import DiffFile, DiffResult, post_image_lengths
-from common.fanout import FanoutDegraded, _remaining_ms, run_fanout
+from common.fanout import DEFAULT_MAX_FINDINGS, FanoutDegraded, _remaining_ms, run_fanout
 from common.llm import LlmError, ReviewResult
 
 NONCE_RE = re.compile(r'nonce="([0-9a-f]{16})"')
@@ -332,6 +332,35 @@ def test_happy_path_returns_synth_comment_with_five_calls():
     assert len(double.prompts_with("SPEC-")) == 3
     assert len(double.prompts_with("VERIFIER")) == 1
     assert len(double.prompts_with("SYNTH")) == 1
+
+
+def test_fanout_caps_survivors_and_notes_omission_end_to_end():
+    omitted_n = 2
+    distinct = [
+        finding(
+            path="a.py",
+            line=10 + 3 * i,
+            title=f"Distinct flaw {i}",
+            category="correctness",
+        )
+        for i in range(DEFAULT_MAX_FINDINGS + omitted_n)
+    ]
+    double = ScriptedFanoutCall(wave={"correctness": distinct, "security": [], "tests": []})
+    comment, _, double, _ = invoke(double)
+    assert comment.count("\n- [") == DEFAULT_MAX_FINDINGS
+    assert comment.count("\n- [") <= DEFAULT_MAX_FINDINGS
+    note = f"Note: {omitted_n} additional findings omitted from this comment."
+    assert f"\n{note}\n" in comment
+    synth_prompts = double.prompts_with("SYNTH")
+    assert len(synth_prompts) == 1
+    synth_prompt = synth_prompts[0]
+    assert synth_prompt.count("\n- [") == DEFAULT_MAX_FINDINGS
+    assert f"\n{note}\n" in synth_prompt
+    comment_section = comment.split("## Findings\n", 1)[1].split("\n## Risk Notes\n", 1)[0].strip()
+    prompt_section = (
+        synth_prompt.split("## Findings\n", 1)[1].split("\n<<<SPECIALIST_REASONING", 1)[0].strip()
+    )
+    assert prompt_section == comment_section
 
 
 def test_happy_path_events_are_stage_owned_only():

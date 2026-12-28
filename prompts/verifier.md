@@ -30,12 +30,13 @@ route it to `escalated`.
   `escalated` when you cannot resolve it from the diff alone. Never
   kill such a candidate merely because you lack the extra evidence to
   be certain — that is exactly what `escalated` exists for.
+- HIGH is NEVER killed: worker code reroutes every HIGH-severity kill
+  (cited or not) to `escalated` for human review. Emit a HIGH candidate
+  in `escalated` with your refutation or uncertainty reasoning in
+  `escalation_reason`, never in `killed` — even when the diff appears to
+  refute it outright.
 - Unverifiable HIGH: `escalated`. Uncertainty about a high-impact
   defect goes to human review, never to the bin.
-- Refuted HIGH: `killed` ONLY when `kill_reason` opens with a
-  backticked verbatim quote of a diff line that establishes the
-  refutation (worker code checks the quote is present in the diff);
-  without that quote, `escalated`.
 - MEDIUM/LOW: `killed` only when `kill_reason` shows from the diff that
   the claimed failure mechanism is impossible, that the pinned location
   is wrong (the described code is not there), or that the code
@@ -133,9 +134,9 @@ Emit exactly one JSON object with exactly the keys `verified`,
   least one added/context diff line that proves the mechanism, then the
   mechanism explaining why it follows). No more, no fewer.
 - `killed`: one item per refuted finding, exactly `candidate_id` +
-  `kill_reason` (the diff-grounded refutation: for a HIGH finding it
-  must open with a backticked verbatim diff-line quote that establishes
-  the refutation, or the finding is `escalated` instead).
+  `kill_reason` (the diff-grounded refutation; NEVER a HIGH finding —
+  every HIGH kill reroutes to `escalated` in worker code, so route HIGH
+  candidates to `escalated` yourself).
 - `escalated`: one item per finding needing human review, exactly the
   10 verified-style fields with `escalation_reason` in place of
   `verification_note` (why it could be neither confirmed nor killed).

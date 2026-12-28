@@ -3,11 +3,11 @@ closed-schema pin).
 
 Policy (code-enforced — severity rides trusted candidate data, so both
 rules are mechanically checkable): a `verified` item stands ONLY when
-its `verification_note` cites a backticked verbatim diff quote, else it
-reroutes to `escalated`; a HIGH kill stands ONLY with a cited backticked
-diff quote, else reroutes to `escalated`; MEDIUM/LOW kills stand ONLY
-with a non-blank `kill_reason`, else reroute to `escalated` — never a
-stage failure. Closed §6 Verifier Output schema: any field outside the
+its `verification_note` opens with a backticked quote of an added/context
+diff line, else it reroutes to `escalated`; NO HIGH-severity kill ever
+stands — every HIGH kill reroutes to `escalated` regardless of quotes;
+MEDIUM/LOW kills stand ONLY with a non-blank `kill_reason`, else reroute
+to `escalated` — never a stage failure. Closed §6 Verifier Output schema: any field outside the
 pinned properties, any unknown/duplicated/omitted `candidate_id` → the
 stage fails (`verification_failed` event + `FanoutDegraded`, never
 forwarded). The verifier re-anchors coordinates; the code counts moves
@@ -257,7 +257,7 @@ def test_high_kill_without_reason_escalates_with_marker():
     assert outcome["escalated"][0]["escalation_reason"] == REROUTE_MARKER
 
 
-def test_high_kill_with_cited_diff_quote_stands():
+def test_high_kill_with_cited_diff_quote_still_reroutes_to_escalated():
     payload = {
         "verified": [],
         "killed": [
@@ -269,14 +269,13 @@ def test_high_kill_with_cited_diff_quote_stands():
         "escalated": [],
     }
     outcome, events = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
-    assert outcome["killed"] == [
-        {
-            "candidate_id": "correctness:0",
-            "kill_reason": "`new_value = 2` is a no-op",
-        }
-    ]
-    assert outcome["escalated"] == []
-    assert failed_events(events, "verification_done")[0]["killed_n"] == 1
+    assert outcome["killed"] == []
+    assert len(outcome["escalated"]) == 1
+    escalated = outcome["escalated"][0]
+    assert escalated["severity"] == "HIGH"
+    assert escalated["escalation_reason"] == "`new_value = 2` is a no-op"
+    done = failed_events(events, "verification_done")[0]
+    assert (done["survived_n"], done["killed_n"], done["escalated_n"]) == (0, 0, 1)
 
 
 def test_high_kill_with_non_diff_backtick_reroutes():
@@ -398,6 +397,41 @@ def test_cites_diff_quote_accepts_added_line_starting_with_double_plus():
     assert fanout_mod._cites_diff_quote("`+++ foo` is added", diff) is True
     # The `+++ b/foo.py` file header stays metadata outside the hunk.
     assert fanout_mod._cites_diff_quote("`+++ b/foo.py` is a header", diff) is False
+
+
+def test_cites_diff_quote_multifile_diff_metadata_and_second_hunk():
+    diff = (
+        "diff --git a/one.py b/one.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/one.py\n"
+        "+++ b/one.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-old_one = 1\n"
+        "+new_one = 2\n"
+        "diff --git a/two.py b/two.py\n"
+        "similarity index 90%\n"
+        "rename from old_two.py\n"
+        "rename to two.py\n"
+        "Binary files a/two.png and b/two.png differ\n"
+        "--- a/two.py\n"
+        "+++ b/two.py\n"
+        "@@ -3,2 +3,3 @@\n"
+        " context_two = 3\n"
+        "+added_two = 4\n"
+    )
+    # Second-file metadata/headers are rejected after the hunk transition.
+    assert fanout_mod._cites_diff_quote("`+++ b/two.py` is a header", diff) is False
+    assert fanout_mod._cites_diff_quote("`--- a/two.py` is a header", diff) is False
+    assert fanout_mod._cites_diff_quote("`similarity index 90%` is metadata", diff) is False
+    assert fanout_mod._cites_diff_quote("`rename from old_two.py` is metadata", diff) is False
+    assert fanout_mod._cites_diff_quote("`rename to two.py` is metadata", diff) is False
+    assert (
+        fanout_mod._cites_diff_quote("`Binary files a/two.png and b/two.png differ`", diff) is False
+    )
+    # Second-file hunk content lines are accepted.
+    assert fanout_mod._cites_diff_quote("`added_two = 4` is added", diff) is True
+    assert fanout_mod._cites_diff_quote("`context_two = 3` is context", diff) is True
+    assert fanout_mod._cites_diff_quote("`new_one = 2` is from file one", diff) is True
 
 
 def test_mixed_source_escalated_order_model_then_rerouted_verified_then_kill():

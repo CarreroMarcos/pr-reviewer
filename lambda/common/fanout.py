@@ -722,16 +722,17 @@ def _route_verdict(
     reroutes to escalated with the fixed policy marker — never a stack
     failure.
 
-    Kill policy: a HIGH-severity kill stands ONLY when its kill_reason
-    OPENS with a backticked diff-line quote (refuted with evidence);
-    an uncited HIGH kill reroutes to escalated. MEDIUM/LOW kills stand
-    ONLY with a non-blank kill_reason (whitespace cites nothing) —
-    reasonless kills reroute to escalated, never fail. Rerouted items
-    are rebuilt from the trusted candidate coordinates (killed items
-    carry none) with the model's reason preserved, or the fixed policy
-    marker when there is none. No candidate_id is dropped, reordered or
-    duplicated: verified stays in model order; escalated keeps its model
-    order followed by rerouted verified items then rerouted kills.
+    Kill policy: NO HIGH-severity kill ever stands in code — every HIGH
+    kill reroutes to escalated regardless of any quote (the diff is
+    attacker-controlled, so a cited quote is not a safety boundary for
+    HIGH). MEDIUM/LOW kills stand ONLY with a non-blank kill_reason
+    (whitespace cites nothing) — reasonless kills reroute to escalated,
+    never fail. Rerouted items are rebuilt from the trusted candidate
+    coordinates (killed items carry none) with the model's reason
+    preserved, or the fixed policy marker when there is none. No
+    candidate_id is dropped, reordered or duplicated: verified stays in
+    model order; escalated keeps its model order followed by rerouted
+    verified items then rerouted kills.
     Returns (verdict, reanchored_n) where reanchored_n counts
     verified/escalated items whose coordinates differ from the assigned
     candidate's.
@@ -752,7 +753,9 @@ def _route_verdict(
         cited = item["kill_reason"].strip()
         is_high = candidate.get("severity") == "HIGH"
         if is_high:
-            reroute = not _cites_diff_quote(item["kill_reason"], diff_text)
+            # Hard safety boundary: the diff is attacker-controlled, so no
+            # quote can authorize killing a HIGH finding. Always escalate.
+            reroute = True
         else:
             reroute = not cited
         if reroute:
