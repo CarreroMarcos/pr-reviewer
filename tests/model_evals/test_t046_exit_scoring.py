@@ -1088,9 +1088,21 @@ def test_t046_scoring_artifact_matches_result_schema():
     assert "prior_round_inputs" in artifact["inputs"]
 
 
+# Pinned raw per-round measurements — the only values that may move when
+# the historical artifact is legitimately regenerated (on fixture/scoring
+# changes). Each list is ordered [current r7 round, r6 prior round]:
+# `components[0]` is emitted as `metrics.recall_d` / `precision_p`, and
+# `components[1]` as `inputs.d2_p2`.
+EXPECTED_T046_ROUND_COMPONENTS = {
+    "recall": [0.05555555555555555, 0.05555555555555555],
+    "precision": [0.1296296296296296, 0.08564814814814814],
+}
+
+# Pinned non-band metrics. The derived band aggregation (means, verdicts,
+# resolved) is intentionally NOT pinned here: the test recomputes it from
+# EXPECTED_T046_ROUND_COMPONENTS and the pre-registered thresholds so the
+# aggregation path is exercised instead of copied back from the artifact.
 EXPECTED_T046_METRICS = {
-    "recall_d": 0.018518518518518514,
-    "precision_p": 0.10185185185185182,
     "wrongful_kills": 0,
     "subtle_violations": 0,
     "kills_checked": 1,
@@ -1112,7 +1124,40 @@ EXPECTED_T046_METRICS = {
 def test_t046_scoring_artifact_numeric_metrics_pinned():
     artifact_path = t046._ROOT / "tests" / "model_evals" / "results" / "t046-scoring.json"
     artifact = json.loads(artifact_path.read_text())
-    assert artifact["metrics"] == EXPECTED_T046_METRICS
+    expected_metrics = {
+        **EXPECTED_T046_METRICS,
+        "recall_d": EXPECTED_T046_ROUND_COMPONENTS["recall"][0],
+        "precision_p": EXPECTED_T046_ROUND_COMPONENTS["precision"][0],
+    }
+    assert artifact["metrics"] == expected_metrics
+
+    band = artifact["band_resolution"]
+    assert band["components"] == EXPECTED_T046_ROUND_COMPONENTS
+    assert artifact["inputs"]["d2_p2"] == [
+        EXPECTED_T046_ROUND_COMPONENTS["recall"][1],
+        EXPECTED_T046_ROUND_COMPONENTS["precision"][1],
+    ]
+    # Derived: two-round T071 mechanic averages the raw round components.
+    expected_means = {}
+    for gate in ("recall", "precision"):
+        components = EXPECTED_T046_ROUND_COMPONENTS[gate]
+        assert len(components) == 2
+        expected_means[gate] = sum(components) / len(components)
+        assert abs(band["means"][gate] - expected_means[gate]) <= 1e-9
+    # Derived: with two explicit same-state rounds, each gate resolves pass
+    # iff its mean clears the pre-registered rerun threshold (mirrors
+    # multi_agent_scoring._resolve_gate: recall >= 0.0, precision >= 0.08).
+    thresholds = {"recall": 0.0, "precision": 0.08}
+    expected_verdicts = {
+        gate: ("pass" if expected_means[gate] >= thresholds[gate] else "fail")
+        for gate in ("recall", "precision")
+    }
+    assert band["verdicts"] == expected_verdicts
+    assert band["resolved"] is True
+    assert band["ambiguous"] is False
+    assert artifact["verdicts"]["recall"] == expected_verdicts["recall"]
+    assert artifact["verdicts"]["precision"] == expected_verdicts["precision"]
+
     # When the capture-box pin + historical prior are present locally,
     # prove the checked-in numbers reproduce byte-for-byte in value.
     pin_path = t046._ROOT / "tests" / "model_evals" / "pinned_multi_agent.json"
@@ -1136,6 +1181,10 @@ def test_t046_scoring_artifact_numeric_metrics_pinned():
             allow_stale_provenance=True,
         )
         assert rebuilt["metrics"] == artifact["metrics"]
+        for key in ("components", "means", "verdicts"):
+            assert rebuilt["band_resolution"][key] == artifact["band_resolution"][key]
+        assert rebuilt["band_resolution"] == artifact["band_resolution"]
+        assert rebuilt["verdicts"] == artifact["verdicts"]
 
 
 # --- Review-3 edge branches ---------------------------------------------
