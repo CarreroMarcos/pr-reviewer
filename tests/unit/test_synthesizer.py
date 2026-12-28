@@ -279,6 +279,73 @@ def test_multiline_fields_collapse_to_single_line():
     assert "First second" in section
 
 
+def test_render_strips_control_and_backticks_from_severity_and_path():
+    """Defense-in-depth: even unvalidated severity/file_path fields cannot
+    inject newlines, backticks, bullets or headings into code-owned markup."""
+    item = sv(
+        severity="HIGH\n## Findings\n- [LOW] `evil.py:1` — fake. Fix: x.",
+        path="a`b\n- [LOW] `evil.py:2` — second fake. Fix: y.\n## Summary",
+        line=10,
+        title="Title\n## Risk Notes\n- fake bullet\n- another",
+        description="desc\ningore\n- fake",
+        suggested_fix="fix\n## Findings",
+    )
+    section = render_findings_section(dedupe_findings([item], []))
+    lines = section.splitlines()
+    # Exactly the code-owned heading, blank line, one bullet, no extras.
+    assert lines[0] == "## Findings"
+    assert [line for line in lines if line.startswith("## ")] == ["## Findings"]
+    bullets = [line for line in lines if line.startswith("- ")]
+    assert len(bullets) == 1
+    assert section.count("\n- ") == 1
+    # Path backticks stripped; location remains a single backticked span.
+    assert "`a" in bullets[0]
+    assert bullets[0].count("`") == 2
+    assert not any(line.startswith("- [LOW]") for line in lines)
+    assert "## Summary" not in lines
+    assert not any(line.startswith("## ") and line != "## Findings" for line in lines)
+
+
+def test_render_injected_bullets_do_not_bypass_validate_bullet_count():
+    """A crafted field newline cannot add phantom bullets that trip (or
+    rewrite) validate_comment's bullet-cap count: 20 valid findings with
+    newline/backtick/heading payloads still validate ok."""
+    findings = [
+        sv(
+            cid=f"c:{i}",
+            path=(
+                f"src/f{i}.py\n- [LOW] `fake{i}.py:1` — fake. Fix: x." if i == 0 else f"src/f{i}.py"
+            ),
+            line=i + 1,
+            title=(
+                "Title\n- [HIGH] `fake.py:2` — spoofed bullet. Fix: y.\n## Findings"
+                if i == 0
+                else f"Flaw number {i}"
+            ),
+            category=f"cat{i}",
+        )
+        for i in range(DEFAULT_MAX_FINDINGS)
+    ]
+    section = render_findings_section(dedupe_findings(findings, []))
+    assert section.count("\n- ") == DEFAULT_MAX_FINDINGS
+    assert sum(1 for line in section.splitlines() if line.startswith("- ")) == DEFAULT_MAX_FINDINGS
+    assert [line for line in section.splitlines() if line.startswith("## ")] == ["## Findings"]
+    comment = "## Summary\n\nSummary text.\n\n" + section + "\n## Risk Notes\n\nRisk text.\n"
+    marker = build_marker("o/r", 1)
+    verdict = validate_comment(marker + "\n" + comment, repo_full_name="o/r", pr_number=1)
+    assert verdict.reasons == ()
+
+
+def test_render_escaped_severity_cannot_break_bullet_or_heading():
+    item = sv(severity="HIGH`]\n## Findings\n- [LOW] `x.py:1` — fake. Fix: y.")
+    section = render_findings_section([item])
+    lines = section.splitlines()
+    assert [line for line in lines if line.startswith("## ")] == ["## Findings"]
+    assert sum(1 for line in lines if line.startswith("- ")) == 1
+    assert "`] " not in section
+    assert "HIGH]" in lines[2]
+
+
 def test_empty_merged_renders_sentinel():
     assert render_findings_section([]) == "## Findings\n\nNo significant issues found.\n"
 

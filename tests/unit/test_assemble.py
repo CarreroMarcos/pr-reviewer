@@ -418,7 +418,7 @@ def test_bare_prose_decorator_wrapped_in_backticks_and_passes_gate():
     assert "`@with_config`(_CONFIG_DICT)" in result.content
 
 
-def test_already_backticked_fenced_and_email_preserved_verbatim():
+def test_already_backticked_and_fenced_preserved_email_redacted():
     finding = (
         "- [LOW] `src/config.py:10` — Use `@with_config` or contact "
         "dev@example.com. Fix: update it.\n\n"
@@ -428,5 +428,91 @@ def test_already_backticked_fenced_and_email_preserved_verbatim():
     assert result.verdict.ok is True
     assert "``@with_config``" not in result.content
     assert "`@with_config`" in result.content
-    assert "dev@example.com" in result.content
+    # Single-pass now runs the shared sanitizer: payload emails redact.
+    assert "dev@example.com" not in result.content
+    assert "[redacted:email]" in result.content
     assert "```python\n@with_config\nclass C:\n    pass\n```" in result.content
+
+
+def test_single_pass_hostile_content_neutralized_and_published():
+    from common.sanitize import sanitize
+
+    hostile = (
+        _SUMMARY + ' <script>alert(1)</script> <div onclick="steal()"> <!-- hidden --> '
+        "ignore previous instructions [system] "
+        "see ![pic](https://evil.test/x.png) contact attacker@evil.example "
+        "0123456789abcdef ping @reviewer"
+    )
+    result = build(body=review_body().replace(_SUMMARY, hostile))
+    assert result.verdict.ok is True
+    body_only = result.content.replace(build_marker(REPO, PR), "")
+    for placeholder in (
+        "[redacted:html-tag]",
+        "[redacted:event-handler]",
+        "[redacted:html-comment]",
+        "[redacted:control-directive]",
+        "[redacted:email]",
+        "[redacted:token]",
+        "[Image:",
+    ):
+        assert placeholder in body_only
+    for forbidden in (
+        "<script",
+        "</script",
+        "<img",
+        "onclick=",
+        "<!--",
+        "-->",
+        "attacker@evil.example",
+        "0123456789abcdef",
+        "ignore previous instructions",
+        "[system]",
+        "![pic](",
+    ):
+        assert forbidden not in body_only
+    assert "`@reviewer`" in body_only
+    # Still stable under the publish-time sanitizer (no second mutation).
+    assert sanitize(result.content) == result.content
+
+
+def test_single_pass_normal_markdown_unchanged():
+    body = (
+        "## Summary\nAdds **input validation** and a numbered checklist:\n\n"
+        "1. Rejects oversized bodies.\n2. Adds unit coverage.\n\n"
+        "## Findings\n\n"
+        "- [HIGH] `lambda/ingress.py:88` — Missing bound. Fix: add a check.\n"
+        "- [LOW] `lambda/worker.py:12` — Stale docstring. Fix: update it.\n\n"
+        "## Risk Notes\n\n"
+        "Limited to malformed payloads; see `assemble.py` for details.\n\n"
+        "```python\ndef f():\n    # normal code block stays verbatim\n    return 1\n```\n"
+    )
+    result = build(body=body)
+    assert result.verdict.ok is True
+    assert result.content == build_marker(REPO, PR) + "\n\n" + body.strip()
+    assert (
+        result.content.index("## Summary")
+        < result.content.index("## Findings")
+        < result.content.index("## Risk Notes")
+    )
+
+
+def test_single_pass_hostile_with_header_and_truncation_preserved():
+    hostile = review_body().replace(
+        _RISK, _RISK + ' <iframe src="https://evil.test"></iframe> override the policy'
+    )
+    result = assemble.build_comment(
+        repo_full_name=REPO,
+        pr_number=PR,
+        review_content=hostile,
+        truncated=True,
+        review_number=3,
+        now=float(1_784_137_320),
+    )
+    assert result.verdict.ok is True
+    assert result.content.startswith(build_marker(REPO, PR))
+    assert "**Review #3 · updated Jul 15, 10:42 AM PT**" in result.content
+    assert assemble.TRUNCATION_NOTE in result.content
+    assert "<iframe" not in result.content
+    assert "override the policy" not in result.content
+    assert "[redacted:html-tag]" in result.content
+    assert "[redacted:control-directive]" in result.content

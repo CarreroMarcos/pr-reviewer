@@ -343,6 +343,80 @@ def test_reject_out_of_order_sections():
     assert "missing_sections" in verdict.reasons
 
 
+def test_reject_duplicate_findings_heading_after_risk_notes():
+    spoof = "\n## Findings\n- [LOW] `evil.py:1` — Spoofed finding. Fix: none.\n"
+    verdict = check(make_valid() + spoof)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_reject_duplicate_findings_heading_inside_risk_notes():
+    body = make_valid() + "\n## Findings (spoofed)\n- [LOW] `x.py:1` — Fake. Fix: x.\n"
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+@pytest.mark.parametrize(
+    "extra_heading",
+    [
+        "\n## Extra Section\nSome text.\n",
+        "\n## Findings\n",
+        "\n## Summary\n",
+        "\n## Risk Notes\nduplicate body\n",
+        "\n##\n",
+    ],
+)
+def test_reject_extra_top_level_h2_headings(extra_heading):
+    verdict = check(make_valid() + extra_heading)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_reject_duplicate_section_heading_before_risk_notes():
+    body = (
+        f"{build_marker(REPO, PR)}\n"
+        "## Summary\n"
+        f"{_SUMMARY}\n\n"
+        "## Findings\n"
+        f"{_FINDING_A}\n\n"
+        "## Summary\n"
+        "second summary\n\n"
+        "## Risk Notes\n"
+        f"{_RISK}\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_accept_appended_prose_and_truncation_note_after_risk_notes():
+    body = (
+        make_valid()
+        + "\nAdditional context follows the three required sections.\n\n"
+        + "Note: the reviewed changes exceeded the input budget, "
+        "so some files were omitted from this review.\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_sufficiently_spaced_and_tabbed_section_headings():
+    body = (
+        f"{build_marker(REPO, PR)}\n"
+        "##  Summary  \n"
+        f"{_SUMMARY}\n\n"
+        "##\tFindings\t\n"
+        f"{_FINDING_A}\n\n"
+        "##   Risk Notes\n"
+        f"{_RISK}\n"
+    )
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
 def test_reject_non_string_content_as_not_text():
     for bad in (None, 123, b"bytes", ["## Summary"]):
         verdict = validate_comment(bad, repo_full_name=REPO, pr_number=PR)

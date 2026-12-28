@@ -48,11 +48,7 @@ DEFAULT_MAX_FINDINGS = 20
 # defense-in-depth publish-side backstop for the assembled comment.
 MAX_COMMENT_CHARS = 65536
 
-_SECTION_PATTERNS = (
-    re.compile(r"^##\s+Summary\s*$", re.MULTILINE),
-    re.compile(r"^##\s+Findings\s*$", re.MULTILINE),
-    re.compile(r"^##\s+Risk Notes\s*$", re.MULTILINE),
-)
+_EXPECTED_SECTIONS = ("Summary", "Findings", "Risk Notes")
 
 _FINDING_BULLET_RE = re.compile(r"^\s*[-*]\s+\S", re.MULTILINE)
 
@@ -140,16 +136,35 @@ class ValidationVerdict:
     reasons: tuple[str, ...] = ()
 
 
+def _top_level_h2_headings(content: str) -> list[tuple[int, int, str]]:
+    """Every top-level `##` ATX heading line as (start, end, name).
+
+    Only `##` headings starting at column 0 with whitespace/end after the
+    hashes count (`###` and `##name` are not top-level `##` headings).
+    Offsets are content offsets; `end` excludes the line terminator.
+    """
+    headings: list[tuple[int, int, str]] = []
+    offset = 0
+    for raw in content.splitlines(keepends=True):
+        line = raw.rstrip("\r\n")
+        if line.startswith("##") and not line.startswith("###"):
+            rest = line[2:]
+            if rest == "" or rest[0] in " \t":
+                headings.append((offset, offset + len(line), rest.strip()))
+        offset += len(raw)
+    return headings
+
+
 def _sections_in_order(content: str) -> tuple[int, int] | None:
-    """Return the (findings_start, risk_start) offsets when all three section
-    headings are present in order, else None."""
-    positions = [pattern.search(content) for pattern in _SECTION_PATTERNS]
-    if any(match is None for match in positions):
+    """Return the (findings_start, risk_start) offsets when the comment
+    carries EXACTLY the three expected top-level `##` headings in order,
+    else None. Any extra or duplicate `##` heading (e.g. a second spoofed
+    `## Findings` after `## Risk Notes`) rejects; trailing prose or the
+    truncation note (non-heading lines) remain allowed."""
+    headings = _top_level_h2_headings(content)
+    if [name for _, _, name in headings] != list(_EXPECTED_SECTIONS):
         return None
-    spans = [match.span() for match in positions if match is not None]
-    if not (spans[0][0] < spans[1][0] < spans[2][0]):
-        return None
-    return (spans[1][1], spans[2][0])
+    return (headings[1][1], headings[2][0])
 
 
 def validate_comment(

@@ -647,16 +647,15 @@ def test_non_integer_line_values_fail(field, value):
 
 @pytest.mark.parametrize("field", ["line_start", "line_end"])
 @pytest.mark.parametrize("value", [0, -1])
-def test_no_minimum_on_verifier_lines(field, value):
-    """Schema-literal boundary (deliberate, not missed): the §6 verifier
-    item schema shows plain integers with NO minimum — unlike the
-    candidate schema's explicit minimum: 1. Re-anchoring is approximate
-    by nature and the downstream clamp owns ranges; enforcing a minimum
-    here would be invented validation. Ints (excluding bools) pass."""
+def test_non_positive_verifier_lines_fail(field, value):
+    """Same 1-based lower bound as the specialist candidate schema:
+    line coordinates < 1 are malformed verifier output (`invalid_response`
+    failure, never forwarded)."""
     item = verified_item("correctness:0", **{field: value})
     payload = {"verified": [item], "killed": [], "escalated": []}
-    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
-    assert outcome["verified"][0][field] == value
+    with pytest.raises(FanoutDegraded) as excinfo:
+        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert excinfo.value.reason == "invalid_response"
 
 
 def test_non_string_field_fails():
@@ -666,14 +665,96 @@ def test_non_string_field_fails():
         result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
 
 
-def test_unusual_string_enums_pass_through():
-    """No category-vs-specialty runtime check — unusual but
-    well-typed strings ride through untouched."""
-    item = verified_item("correctness:0", severity="CRITICAL", category="style")
+@pytest.mark.parametrize("severity", ["CRITICAL", "high", "HIGH\n## Findings", "HIGH`", ""])
+def test_verifier_severity_strict_enum(severity):
+    item = verified_item("correctness:0", severity=severity)
     payload = {"verified": [item], "killed": [], "escalated": []}
-    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
-    assert outcome["verified"][0]["severity"] == "CRITICAL"
-    assert outcome["verified"][0]["category"] == "style"
+    with pytest.raises(FanoutDegraded) as excinfo:
+        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert excinfo.value.reason == "invalid_response"
+
+
+@pytest.mark.parametrize("category", ["style", "Correctness", "correctness\n- fake", ""])
+def test_verifier_category_strict_enum(category):
+    item = verified_item("correctness:0", category=category)
+    payload = {"verified": [item], "killed": [], "escalated": []}
+    with pytest.raises(FanoutDegraded) as excinfo:
+        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert excinfo.value.reason == "invalid_response"
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["", "   ", "t" * 121, "Missing\nbound"],
+)
+def test_verifier_title_bound_and_nonempty(title):
+    """`title` must be a non-empty string <= 120 chars. Newlines inside a
+    valid-length title are not rejected at the schema gate (same as the
+    specialist schema) — the code-owned renderer collapses them."""
+    item = verified_item("correctness:0", title=title)
+    payload = {"verified": [item], "killed": [], "escalated": []}
+    if title == "Missing\nbound":
+        outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+        assert outcome["verified"][0]["title"] == title
+        return
+    with pytest.raises(FanoutDegraded) as excinfo:
+        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert excinfo.value.reason == "invalid_response"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "   ",
+        "a.py\n- [LOW] `evil.py:1` — spoof. Fix: x.",
+        "a.py\r\nb.py",
+        "a`b.py",
+        "a.py\x00b",
+        "a.py\tb",
+        "a.py\x1b[31m",
+    ],
+)
+def test_verifier_file_path_safe_single_line(path):
+    item = verified_item("correctness:0", file_path=path)
+    payload = {"verified": [item], "killed": [], "escalated": []}
+    with pytest.raises(FanoutDegraded) as excinfo:
+        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert excinfo.value.reason == "invalid_response"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("severity", "CRITICAL"),
+        ("severity", "HIGH\n## Findings"),
+        ("category", "style"),
+        ("title", ""),
+        ("title", "t" * 121),
+        ("file_path", "a.py\n## Findings"),
+        ("file_path", "a`b.py"),
+        ("line_start", 0),
+        ("line_end", -1),
+    ],
+)
+def test_escalated_item_enforces_same_strict_schema(field, value):
+    item = verified_item("tests:0", **{field: value})
+    del item["verification_note"]
+    item["escalation_reason"] = "needs a human"
+    payload = {"verified": [], "killed": [], "escalated": [item]}
+    with pytest.raises(FanoutDegraded) as excinfo:
+        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[2]])
+    assert excinfo.value.reason == "invalid_response"
+
+
+def test_escalated_item_valid_passes_through():
+    item = verified_item("tests:0", severity="LOW", category="tests")
+    del item["verification_note"]
+    item["escalation_reason"] = "needs a human"
+    payload = {"verified": [], "killed": [], "escalated": [item]}
+    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[2]])
+    assert outcome["escalated"][0]["severity"] == "LOW"
+    assert outcome["escalated"][0]["category"] == "tests"
 
 
 # --- candidate_id echo discipline --------------------------------------------------
