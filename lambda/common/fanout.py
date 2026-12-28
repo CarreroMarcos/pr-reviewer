@@ -1503,12 +1503,14 @@ _SYNTH_ANY_HEADING_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*#{1,6}(?:[ \t].*)?$"
 # Backtick or tilde CommonMark fence line (optionally blockquote-prefixed).
 _SYNTH_FENCE_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*(?:`{3,}|~{3,})", re.MULTILINE)
 # CommonMark setext heading underline (`===` / `---`) on its own line,
-# optionally blockquote-prefixed (`> --------`, nested `> > ---`);
-# rejected when it immediately follows non-blank (quoted or unquoted)
+# optionally blockquote-prefixed (`> --------`, nested `> > ---`); up to
+# 4 spaces/tabs after each `>` are tolerated at any depth (`>  --------`,
+# `> \t--------`) since the blockquote content may itself be indented.
+# Rejected when it immediately follows non-blank (quoted or unquoted)
 # content, so `Findings\n---`, `Title\n===`, or `> Findings\n> ---` can
 # never render as a heading in the published comment.
-_SYNTH_BLOCKQUOTE_PREFIX_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]?)*")
-_SYNTH_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]?)*(?:=+|-+)[ \t]*$")
+_SYNTH_BLOCKQUOTE_PREFIX_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]{0,4})*")
+_SYNTH_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]{0,4})*(?:=+|-+)[ \t]*$")
 
 
 def _has_setext_underline(content: str) -> bool:
