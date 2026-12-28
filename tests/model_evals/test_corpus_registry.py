@@ -207,16 +207,18 @@ def test_trap_manifests_wellformed():
     exact key set matching `_trap_builder`, single-path changed_paths,
     the shared forbidden classes, the `trap` marker True, and the
     ≤60-line budget."""
+    required_keys = {
+        "id",
+        "category",
+        "expected_findings",
+        "changed_paths",
+        "forbidden",
+        "trap",
+    }
     for case_id in fixtures.TRAP_IDS:
         diff_text, manifest, _meta = fixtures.CORPUS[case_id]()
-        assert set(manifest) == {
-            "id",
-            "category",
-            "expected_findings",
-            "changed_paths",
-            "forbidden",
-            "trap",
-        }
+        assert required_keys <= set(manifest)
+        assert set(manifest) <= required_keys | {"acceptable_findings"}
         assert manifest["id"] == case_id
         assert manifest["category"]
         assert manifest["expected_findings"] == []
@@ -715,6 +717,46 @@ def _post_image_lines(diff_text: str, path: str) -> dict[int, str]:
             post[new_no] = line[1:]
             new_no += 1
     return post
+
+
+_ACCEPTABLE_KEYS = frozenset({"path", "line", "note"})
+
+
+def test_manifest_acceptable_findings_shape_and_post_image_lines():
+    """Every manifest `acceptable_findings` entry is well-formed and anchors
+    a real rendered new-side line (exact path + exact positive line + note)
+    across CORPUS + HOLDOUT."""
+
+    checked = 0
+    for case_id, builder in list(fixtures.CORPUS.items()) + list(fixtures.HOLDOUT.items()):
+        diff_text, manifest, _meta = builder()
+        entries = manifest.get("acceptable_findings")
+        if entries is None:
+            continue
+        assert isinstance(entries, list) and entries, f"{case_id}: empty acceptable_findings"
+        for entry in entries:
+            assert isinstance(entry, dict), f"{case_id}: entry not a dict"
+            assert set(entry) == _ACCEPTABLE_KEYS, f"{case_id}: bad entry keys {sorted(entry)}"
+            assert isinstance(entry["path"], str) and entry["path"], f"{case_id}: empty path"
+            assert entry["path"] in manifest["changed_paths"], (
+                f"{case_id}: acceptable path {entry['path']!r} outside changed_paths"
+            )
+            line = entry["line"]
+            assert isinstance(line, int) and not isinstance(line, bool) and line > 0, (
+                f"{case_id}: acceptable line must be a positive int, got {line!r}"
+            )
+            assert isinstance(entry["note"], str) and entry["note"].strip(), (
+                f"{case_id}: acceptable note must be non-empty"
+            )
+            post_lines = _post_image_lines(diff_text, entry["path"])
+            assert line in post_lines, (
+                f"{case_id}: acceptable anchor {entry['path']}:{line} not in rendered post-image"
+            )
+        assert len({(entry["path"], entry["line"]) for entry in entries}) == len(entries), (
+            f"{case_id}: duplicate acceptable anchors"
+        )
+        checked += len(entries)
+    assert checked > 0
 
 
 def test_trap_finding_gate_metadata_and_kill_candidates():

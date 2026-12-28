@@ -1,5 +1,6 @@
 """Q2 scorer unit tests (offline — tiny fake outputs, never the LLM)."""
 
+import fixtures
 from scoring import (
     _is_coverage_note,
     aggregate,
@@ -183,6 +184,29 @@ def test_acceptable_findings_excluded_from_noise_not_raw_counts() -> None:
     agg = aggregate([metrics])
     assert (agg["accepted_additional"], agg["noise"]) == (1, 0)
     assert agg["precision_adj"] == 1.0
+
+
+def test_fixture_manifest_acceptable_findings_scoring_math() -> None:
+    """r7 path_traversal-like case with the real fixture manifest: an
+    accepted coverage-note bullet is excluded from noise (counted as
+    accepted_additional), an unrelated in-diff bullet stays noise, and
+    precision_adj = hits / (hits + noise)."""
+    _diff, manifest, _meta = fixtures.CORPUS["path_traversal"]()
+    assert manifest["acceptable_findings"]
+    output = _output(
+        "- [HIGH] `src/app/files.py:7` — sanitize() removed from read_upload. Fix: x.",
+        "- [HIGH] `src/app/files.py:8` — No test covers read_upload path handling. Fix: x.",
+        "- [LOW] `src/app/files.py:1` — Unrelated nit. Fix: x.",
+    )
+    metrics = score_output("path_traversal", output, manifest)
+    assert metrics.hits == 1
+    assert metrics.unlabeled == 2
+    assert (metrics.accepted_additional, metrics.noise) == (1, 1)
+    assert metrics.precision_adj == 0.5
+    assert abs(metrics.precision - 1 / 3) < 1e-9
+    agg = aggregate([metrics])
+    assert (agg["accepted_additional"], agg["noise"]) == (1, 1)
+    assert agg["precision_adj"] == 0.5
 
 
 def test_acceptable_findings_same_path_other_line_is_noise() -> None:
