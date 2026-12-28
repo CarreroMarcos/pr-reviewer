@@ -25,6 +25,7 @@ so an accidental import never reorders a healthy path.
 import argparse
 import hashlib
 import json
+import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -190,40 +191,77 @@ def _clean_case_ids(cases: Mapping) -> list[str]:
     return sorted(clean)
 
 
+def _normalize_severity(raw: object) -> str | None:
+    return raw.strip().upper() if isinstance(raw, str) and raw.strip() else None
+
+
+def _unique_fixture_severity(matches: list[Mapping]) -> str | None:
+    if not matches:
+        return None
+    values = {_normalize_severity(item.get("severity")) for item in matches}
+    values.discard(None)
+    if len(values) == 1:
+        return next(iter(values))
+    return None
+
+
 def _expected_severities(case_id: str, manifest: Mapping) -> list[str | None]:
     """Expected severity per manifest finding; falls back to the fixture
-    manifest (matched by path/line/hint) when the scored manifest omits it.
-    Unknown expected severity stays None and is never counted as inflation."""
+    manifest when the scored manifest omits it.
+
+    The fallback is keyed by location (path+line, narrowed by hint) and
+    only used when the match is unique or all matching fixture findings
+    agree on severity — a positional `fixture_expected[index]` fallback
+    could silently pair a different defect's severity. Unknown expected
+    severity stays None and is never counted as inflation."""
     expected = manifest.get("expected_findings", [])
     severities: list[str | None] = []
-    fixture_expected: list[dict] | None = None
-    for index, item in enumerate(expected):
-        raw = item.get("severity")
-        if isinstance(raw, str) and raw.strip():
-            severities.append(raw.strip().upper())
+    fixture_expected: list[Mapping] | None = None
+    for item in expected:
+        raw = _normalize_severity(item.get("severity"))
+        if raw is not None:
+            severities.append(raw)
             continue
         if fixture_expected is None:
             fixture_expected = []
             builder = fixtures.CORPUS.get(case_id) or fixtures.HOLDOUT.get(case_id)
             if builder is not None:
                 fixture_expected = builder()[1].get("expected_findings", [])
-        match = next(
-            (
-                candidate
-                for candidate in fixture_expected
-                if candidate.get("path") == item.get("path")
-                and candidate.get("line") == item.get("line")
-                and candidate.get("hint") == item.get("hint")
-            ),
-            None,
-        )
-        if match is None and index < len(fixture_expected):
-            match = fixture_expected[index]
-        if match is not None and isinstance(match.get("severity"), str):
-            severities.append(match["severity"].strip().upper())
-        else:
-            severities.append(None)
+        by_location = [
+            candidate
+            for candidate in fixture_expected
+            if candidate.get("path") == item.get("path")
+            and candidate.get("line") == item.get("line")
+        ]
+        hinted = [
+            candidate
+            for candidate in by_location
+            if item.get("hint") is not None and candidate.get("hint") == item.get("hint")
+        ]
+        matches = hinted or by_location
+        severities.append(_unique_fixture_severity(matches))
     return severities
+
+
+_COVERAGE_NOTE_RE = re.compile(
+    r"^\s*(?:no\s+tests?\b|missing\s+tests?\b|insufficient\s+tests?\b"
+    r"|tests?\s+(?:are\s+)?missing\b|no\s+test\s+coverage\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_coverage_note(candidate: Mapping) -> bool:
+    """Candidate whose claim is merely missing test coverage (not a defect
+    severity claim). Ignored when a non-coverage candidate matches the
+    same expected defect so coverage-note severity noise cannot drive D2."""
+    title = candidate.get("title")
+    description = candidate.get("description")
+    return bool(
+        isinstance(title, str)
+        and _COVERAGE_NOTE_RE.search(title)
+        or isinstance(description, str)
+        and _COVERAGE_NOTE_RE.search(description)
+    )
 
 
 def _severity_metrics(cases: Mapping) -> tuple[int, float]:
@@ -237,6 +275,13 @@ def _severity_metrics(cases: Mapping) -> tuple[int, float]:
     location rule (same path, |Δline| <= LINE_WINDOW) so it is independent
     of the scoring.py severity fields. Candidate severities are uppercased;
     missing severity is treated as unknown (not HIGH / not a flip by itself).
+
+    Pairing is order-insensitive: per expected defect the closest-line
+    candidate wins (ties broken by expected-severity agreement, then by
+    stable candidate content fields — never input-list order). Coverage-
+    note-like candidates are skipped when a non-coverage candidate matches
+    the same defect, so test-gap severity noise cannot mask the defect's
+    reported severity.
     """
     inflation = 0
     eligible = 0
@@ -256,21 +301,44 @@ def _severity_metrics(cases: Mapping) -> tuple[int, float]:
                 want_line = item.get("line")
                 if not isinstance(want_line, int) or isinstance(want_line, bool):
                     continue
+                eligible_candidates: list[tuple[int, Mapping, int, str | None]] = []
                 for cand_index, candidate in enumerate(candidates):
                     if cand_index in used:
                         continue
                     got_path, got_line = mas._norm_finding(candidate)
                     if got_path != want_path or got_line is None:
                         continue
-                    if abs(got_line - want_line) > scoring.LINE_WINDOW:
+                    distance = abs(got_line - want_line)
+                    if distance > scoring.LINE_WINDOW:
                         continue
-                    used.add(cand_index)
-                    raw = candidate.get("severity")
-                    reported = raw.strip().upper() if isinstance(raw, str) else None
-                    per_defect[index].append(reported)
-                    if expected_sev[index] == "MEDIUM" and reported == "HIGH":
-                        inflation += 1
-                    break
+                    reported = _normalize_severity(candidate.get("severity"))
+                    eligible_candidates.append((cand_index, candidate, distance, reported))
+                if not eligible_candidates:
+                    continue
+                non_coverage = [
+                    entry for entry in eligible_candidates if not _is_coverage_note(entry[1])
+                ]
+                pool = non_coverage or eligible_candidates
+                want_sev = expected_sev[index]
+
+                def sort_key(entry, want_sev=want_sev):
+                    cand_index, candidate, distance, reported = entry
+                    severity_rank = 0 if want_sev is not None and reported == want_sev else 1
+                    return (
+                        distance,
+                        severity_rank,
+                        reported or "",
+                        str(candidate.get("candidate_id") or ""),
+                        str(candidate.get("title") or ""),
+                        str(candidate.get("description") or ""),
+                        cand_index,
+                    )
+
+                cand_index, _candidate, _distance, reported = min(pool, key=sort_key)
+                used.add(cand_index)
+                per_defect[index].append(reported)
+                if want_sev == "MEDIUM" and reported == "HIGH":
+                    inflation += 1
         for observations in per_defect:
             known = [sev for sev in observations if sev is not None]
             if len(known) >= 2:
@@ -493,6 +561,7 @@ def build_result(
         runs=kill_runs,
         trap_vetting=fixtures.TRAP_VETTING,
         manifests=manifests,
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
     )
     severity_inflation, severity_flip_rate = _severity_metrics(cases)
 

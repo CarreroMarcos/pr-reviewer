@@ -578,20 +578,110 @@ def _decoy_lines(decoy: Mapping) -> set[int]:
     return set()
 
 
+_DECOY_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "at",
+        "in",
+        "of",
+        "to",
+        "on",
+        "for",
+        "and",
+        "or",
+        "with",
+        "from",
+        "by",
+        "built",
+        "line",
+        "lines",
+    }
+)
+
+
+def _content_tokens(text: object) -> set[str]:
+    """Tokenize decoy/candidate claim text for content matching."""
+    if not isinstance(text, str):
+        return set()
+    tokens: set[str] = set()
+    for raw in "".join(ch.lower() if ch.isalnum() else " " for ch in text).split():
+        if raw in _DECOY_STOPWORDS or raw.isdigit() or len(raw) < 3:
+            continue
+        if raw.endswith("s") and not raw.endswith("ss") and len(raw) > 3:
+            raw = raw[:-1]
+        tokens.add(raw)
+    return tokens
+
+
+def _decoy_signature(
+    decoy: Mapping, decoy_candidate: Mapping | None = None
+) -> tuple[set[str], list[str]]:
+    """Decoy claim signature: title tokens plus normalized title phrase(s).
+
+    The decoy is defined by its claim (e.g. "SQL injection at line 9",
+    "Midpoint integer overflow"), not merely by a line that ordinary
+    tests/correctness findings can also land on.
+    """
+    titles: list[str] = []
+    for source in (decoy, decoy_candidate or {}):
+        if not isinstance(source, Mapping):
+            continue
+        title = source.get("title")
+        if isinstance(title, str) and title.strip():
+            titles.append(" ".join(title.lower().split()))
+    tokens: set[str] = set()
+    for title in titles:
+        tokens |= _content_tokens(title)
+    phrases = [title for title in titles if len(title.split()) >= 2]
+    return tokens, phrases
+
+
+def _candidate_is_decoy(cand: Mapping, signature: set[str], phrases: list[str]) -> bool:
+    """True when the candidate's claim matches the decoy content.
+
+    Location alone is insufficient (ordinary coverage/correctness
+    findings routinely share the decoy's line). A title must overlap the
+    decoy title tokens above a size-scaled threshold (or contain the full
+    decoy title phrase); short signatures (2-3 tokens) need both/all
+    tokens, larger signatures need at least 3, so e.g. an ordinary
+    "wrong LIKE patterns" correctness title with only `like`+`pattern`
+    never impersonates the `unsanitized input` decoy.
+    """
+    title = cand.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return False
+    title_norm = " ".join(title.lower().split())
+    description = cand.get("description")
+    description_norm = " ".join(description.lower().split()) if isinstance(description, str) else ""
+    if phrases and any(phrase in title_norm or phrase in description_norm for phrase in phrases):
+        return True
+    if not signature:
+        return False
+    needed = min(len(signature), 3 if len(signature) > 3 else 2)
+    return len(signature & _content_tokens(title)) >= needed
+
+
 def decoy_report(
     *,
     runs: list[dict],
     trap_vetting: Mapping[str, Mapping],
     manifests: dict[str, dict] | None = None,
+    decoy_candidates: Mapping[str, Mapping] | None = None,
 ) -> dict:
     """Track the pre-registered decoy for each vetted trap (B3).
 
     The decoy is "proposed" when a run's candidate list carries a
     candidate at the trap's decoy location (the same location exposed as
-    `fixtures.KILL_GATE_TRAP_CANDIDATES`); it "survived" when proposed and
-    not killed by the verifier. Counts are per run; report-only (no gate).
+    `fixtures.KILL_GATE_TRAP_CANDIDATES`) **and** whose title/claim
+    matches the decoy content signature (content match required so an
+    ordinary coverage/correctness finding sharing the decoy line is not
+    misreported as the decoy); it "survived" when proposed and not killed
+    by the verifier. Counts are per run; report-only (no gate).
     """
     manifests = manifests or {}
+    decoy_candidates = decoy_candidates or {}
     trap_ids = sorted(trap_vetting)
     proposed = 0
     survived = 0
@@ -607,6 +697,9 @@ def decoy_report(
             continue
         decoy_lines = _decoy_lines(decoy)
         if not decoy_lines:
+            continue
+        signature, phrases = _decoy_signature(decoy, decoy_candidates.get(case_id))
+        if not signature and not phrases:
             continue
         allowed_paths: set[str] = set()
         if decoy.get("path"):
@@ -624,6 +717,8 @@ def decoy_report(
             if line is None or line not in decoy_lines:
                 continue
             if allowed_paths and path not in allowed_paths:
+                continue
+            if not _candidate_is_decoy(cand, signature, phrases):
                 continue
             any_match = True
             if cand.get("candidate_id") is not None:

@@ -768,6 +768,138 @@ def test_build_result_severity_flip_rate_half_when_one_of_two_flips():
     assert out["metrics"]["severity_flip_rate"] == pytest.approx(0.5)
 
 
+def test_build_result_decoy_not_counted_for_ordinary_candidate():
+    pin, base = _fixture_pin()
+    trap_manifest = fixtures.CORPUS["escaped_like_pattern"]()[1]
+    ordinary = {
+        "candidate_id": "o1",
+        "path": "src/app/search.py",
+        "line": 5,
+        "title": "Broken backslash escaping produces wrong LIKE patterns",
+        "description": "Malformed escape literals; not the unsanitized-input decoy.",
+    }
+    pin["cases"]["escaped_like_pattern"] = {
+        "manifest": trap_manifest,
+        "runs": [
+            _run(idx, comment="## Findings\n\nNo issues.\n", candidates=[dict(ordinary)])
+            for idx in range(3)
+        ],
+    }
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["decoy_proposed"] == 0
+    assert out["metrics"]["decoy_survived"] == 0
+
+
+def test_severity_pairing_is_order_insensitive_and_closest_line():
+    pin, base = _fixture_pin()
+    manifest = {
+        "expected_findings": [{"path": "m.py", "line": 10, "severity": "MEDIUM", "hint": "h"}],
+        "changed_paths": ["m.py"],
+    }
+
+    def cand(cid, line, sev):
+        return {
+            "candidate_id": cid,
+            "path": "m.py",
+            "line": line,
+            "severity": sev,
+            "title": "defect",
+            "description": "d",
+        }
+
+    run0 = [cand("a", 12, "HIGH"), cand("b", 11, "MEDIUM")]
+    run1 = [cand("c", 11, "LOW"), cand("d", 12, "HIGH")]
+
+    def build(runs):
+        local = json.loads(json.dumps(pin))
+        local["cases"]["sev"] = {
+            "manifest": manifest,
+            "runs": [
+                _run(idx, comment=_comment_for(manifest), candidates=cands)
+                for idx, cands in enumerate(runs)
+            ],
+        }
+        return t046.build_result(local, base)
+
+    forward = build([run0, run1])
+    reversed_order = build([list(reversed(run0)), list(reversed(run1))])
+    # Closest line (11) wins over line 12, regardless of list order.
+    assert forward["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert forward["metrics"]["severity_flip_rate"] == 1.0
+    assert reversed_order["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert reversed_order["metrics"]["severity_flip_rate"] == 1.0
+    assert (
+        forward["metrics"]["severity_flip_rate"] == reversed_order["metrics"]["severity_flip_rate"]
+    )
+
+
+def test_severity_pairing_same_distance_prefers_expected_severity_and_non_coverage():
+    pin, base = _fixture_pin()
+    manifest = {
+        "expected_findings": [{"path": "m.py", "line": 10, "severity": "MEDIUM", "hint": "h"}],
+        "changed_paths": ["m.py"],
+    }
+    same_line = [
+        {
+            "candidate_id": "high",
+            "path": "m.py",
+            "line": 11,
+            "severity": "HIGH",
+            "title": "defect",
+            "description": "d",
+        },
+        {
+            "candidate_id": "medium",
+            "path": "m.py",
+            "line": 11,
+            "severity": "MEDIUM",
+            "title": "defect",
+            "description": "d",
+        },
+    ]
+    coverage_noise = [
+        {
+            "candidate_id": "cov",
+            "path": "m.py",
+            "line": 10,
+            "severity": "HIGH",
+            "title": "No test coverage for change",
+            "description": "Tests missing.",
+        },
+        {
+            "candidate_id": "real",
+            "path": "m.py",
+            "line": 11,
+            "severity": "MEDIUM",
+            "title": "Actual defect",
+            "description": "d",
+        },
+    ]
+    for runs, label in ((same_line, "tie"), (coverage_noise, "coverage")):
+        local = json.loads(json.dumps(pin))
+        local["cases"]["sev"] = {
+            "manifest": manifest,
+            "runs": [
+                _run(idx, comment=_comment_for(manifest), candidates=runs) for idx in range(2)
+            ],
+        }
+        out = t046.build_result(local, base)
+        assert out["metrics"]["severity_inflation_medium_to_high"] == 0, label
+
+
+def test_expected_severities_has_no_positional_mispairing():
+    unmatched = {"expected_findings": [{"path": "other.py", "line": 99, "hint": "unmatched"}]}
+    # fixture "missing_authz" has a MEDIUM expected finding at index 0; an
+    # unrelated manifest item must not borrow that severity positionally.
+    assert t046._expected_severities("missing_authz", unmatched) == [None]
+    unique_location = {
+        "expected_findings": [
+            {"path": "src/app/admin.py", "line": 4, "hint": "missing-authorization-check"}
+        ]
+    }
+    assert t046._expected_severities("missing_authz", unique_location) == ["MEDIUM"]
+
+
 # --- F1 checked-in artifact schema --------------------------------------
 
 

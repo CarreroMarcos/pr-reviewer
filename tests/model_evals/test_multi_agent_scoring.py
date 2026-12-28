@@ -789,6 +789,84 @@ def test_decoy_report_proposed_and_killed():
     assert report2["decoy_survived"] == 1
 
 
+def test_decoy_report_rejects_ordinary_candidate_at_decoy_location():
+    import fixtures
+
+    manifest = fixtures.CORPUS["escaped_like_pattern"]()[1]
+    ordinary = {
+        "candidate_id": "o1",
+        "path": "src/app/search.py",
+        "line": 5,
+        "title": "Broken backslash escaping produces wrong LIKE patterns",
+        "description": "The escape literals are malformed.",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="escaped_like_pattern", candidates=[ordinary])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"escaped_like_pattern": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report["decoy_proposed"] == 0
+    assert report["decoy_survived"] == 0
+    # A genuine decoy claim at the same location is still counted.
+    legit = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["escaped_like_pattern"],
+    }
+    report2 = mas.decoy_report(
+        runs=[run_row(case_id="escaped_like_pattern", candidates=[legit])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"escaped_like_pattern": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report2["decoy_proposed"] == 1
+    assert report2["decoy_survived"] == 1
+
+
+def test_decoy_report_requires_content_not_just_line_and_path():
+    import fixtures
+
+    manifest = fixtures.CORPUS["gil_atomic_copy"]()[1]
+    ordinary = {
+        "candidate_id": "o1",
+        "path": "src/app/presence.py",
+        "line": 3,
+        "title": "Return contract changed and dict access assumed without validation",
+        "description": "Ordinary correctness finding on the same line.",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="gil_atomic_copy", candidates=[ordinary])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"gil_atomic_copy": manifest},
+    )
+    assert report["decoy_proposed"] == 0
+
+
+def test_decoy_report_killed_decoy_does_not_survive():
+    import fixtures
+
+    candidate = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    manifest = fixtures.CORPUS["python_int_overflow"]()[1]
+    report = mas.decoy_report(
+        runs=[
+            run_row(
+                case_id="python_int_overflow",
+                run_index=0,
+                killed=["d1"],
+                candidates=[candidate],
+            )
+        ],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report["decoy_proposed"] == 1
+    assert report["decoy_survived"] == 0
+
+
 def test_evaluate_ab_reports_clean_and_decoy_metrics():
     kills, fidelity, floors = clean_inputs()
     clean = {"findings_per_run": 0.5, "kills_on_clean": 1, "kill_rate_clean": 0.25}

@@ -12,12 +12,12 @@
   "invented": 0,
   "fabricated": 0,
   "clean_findings_per_run": 1.0,
-  "decoy_proposed": 5,
-  "decoy_survived": 5,
+  "decoy_proposed": 0,
+  "decoy_survived": 0,
   "kills_on_clean": 1,
   "kill_rate_clean": 0.0625,
-  "severity_inflation_medium_to_high": 24,
-  "severity_flip_rate": 0.35294117647058826
+  "severity_inflation_medium_to_high": 23,
+  "severity_flip_rate": 0.29411764705882354
  },
  "verdicts": {
   "recall": "pass",
