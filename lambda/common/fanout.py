@@ -68,7 +68,12 @@ from common.findings import (
     parse_candidate_findings,
 )
 from common.llm import LlmError, ReviewResult
-from common.validate import DEFAULT_MAX_FINDINGS
+from common.sanitize import sanitize
+from common.validate import (
+    _CONTROL_DIRECTIVE_RES,
+    _EVENT_HANDLER_RE,
+    DEFAULT_MAX_FINDINGS,
+)
 
 _MS_PER_S = 1000
 
@@ -1497,6 +1502,19 @@ _SYNTH_HEADING_RE = re.compile(r"^[ \t]{0,3}##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
 _SYNTH_ANY_HEADING_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*#{1,6}(?:[ \t].*)?$", re.MULTILINE)
 # Backtick or tilde CommonMark fence line (optionally blockquote-prefixed).
 _SYNTH_FENCE_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*(?:`{3,}|~{3,})", re.MULTILINE)
+# CommonMark setext heading underline (`===` / `---`) on its own line;
+# rejected when it immediately follows a non-blank line (so `Findings\n---`
+# or `Title\n===` can never render as a heading in the published comment).
+_SYNTH_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:=+|-+)[ \t]*$")
+
+
+def _has_setext_underline(content: str) -> bool:
+    previous_non_blank = False
+    for line in content.splitlines():
+        if previous_non_blank and _SYNTH_SETEXT_UNDERLINE_RE.match(line):
+            return True
+        previous_non_blank = bool(line.strip())
+    return False
 
 
 def _parse_synth_sections(content: str) -> tuple[str, str] | None:
@@ -1506,7 +1524,8 @@ def _parse_synth_sections(content: str) -> tuple[str, str] | None:
     owns `## Findings`), never wrapping them in a markdown fence. Returns
     None when a fence line appears anywhere (backtick or tilde, optionally
     indented/blockquote-prefixed — leading fence wrapping the reply or a
-    closing fence that would otherwise leak into Risk Notes), when either
+    closing fence that would otherwise leak into Risk Notes), when a
+    setext heading underline follows any non-blank line, when either
     heading is missing, out of order, empty-bodied, or when any other
     CommonMark ATX heading line appears anywhere (indented headings and
     `#`/`###` headings included; a stale model still echoing a
@@ -1515,6 +1534,8 @@ def _parse_synth_sections(content: str) -> tuple[str, str] | None:
     if not isinstance(content, str):
         return None
     if _SYNTH_FENCE_RE.search(content):
+        return None
+    if _has_setext_underline(content):
         return None
     headings = list(_SYNTH_HEADING_RE.finditer(content))
     atx_headings = list(_SYNTH_ANY_HEADING_RE.finditer(content))
@@ -1534,13 +1555,37 @@ def _parse_synth_sections(content: str) -> tuple[str, str] | None:
     return summary, risk_notes
 
 
+_SANITIZE_HTML_TAG_RE = re.compile(
+    r"</?(?:script|iframe|object|embed|form|link|meta|style|img)\b", re.IGNORECASE
+)
+_SANITIZE_HTML_COMMENT_RE = re.compile(r"<!--|-->")
+
+
+def _neutralize_findings_section(findings_section: str) -> str:
+    """Deterministically sanitize the code-rendered Findings section
+    before it is spliced into the published canonical comment.
+
+    Finding fields ride from verifier/model output, so run the shared
+    span-preserving sanitizer (images/links/autolinks neutralized;
+    emails, canary, >=16-hex runs redacted) and then neutralize the
+    code-enforced forbidden shapes with typed placeholders: HTML tags,
+    HTML comments, event-handler attributes, and control directives
+    matching `validate_comment`'s patterns."""
+    text = sanitize(findings_section)
+    text = _SANITIZE_HTML_COMMENT_RE.sub("[redacted:html-comment]", text)
+    text = _SANITIZE_HTML_TAG_RE.sub("[redacted:html-tag]", text)
+    text = _EVENT_HANDLER_RE.sub("[redacted:event-handler]", text)
+    for pattern in _CONTROL_DIRECTIVE_RES:
+        text = pattern.sub("[redacted:control-directive]", text)
+    return text
+
+
 def _compose_canonical_comment(summary: str, findings_section: str, risk_notes: str) -> str:
-    """Code-owned canonical comment: model Summary, code-rendered
-    Findings, model Risk Notes — exactly the three sections in the order
-    `validate_comment` requires."""
-    return (
-        f"## Summary\n\n{summary}\n\n{findings_section.rstrip()}\n\n## Risk Notes\n\n{risk_notes}\n"
-    )
+    """Code-owned canonical comment: model Summary, sanitized
+    code-rendered Findings, model Risk Notes — exactly the three sections
+    in the order `validate_comment` requires."""
+    safe_findings = _neutralize_findings_section(findings_section)
+    return f"## Summary\n\n{summary}\n\n{safe_findings.rstrip()}\n\n## Risk Notes\n\n{risk_notes}\n"
 
 
 def _prepare_findings(
