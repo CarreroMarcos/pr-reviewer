@@ -298,15 +298,42 @@ def test_main_records_repo_relative_prior_round_path(tmp_path, monkeypatch):
     ]
 
 
+def test_main_omits_prior_round_path_escaping_repo_via_symlink(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    # Treat tmp_path as the repo root so an in-repo path would be recorded.
+    monkeypatch.setattr(t046, "_ROOT", tmp_path.resolve())
+    outside = tmp_path.parent / f"{tmp_path.name}-outside-prior.json"
+    outside.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.10}}))
+    link = tmp_path / "prior-link.json"
+    link.symlink_to(outside)
+    t046.main(["--prior-round", str(link)])
+    result = json.loads(out_path.read_text())
+    assert result["inputs"]["prior_round_inputs"] == [
+        {
+            # Symlink resolves outside the repo root: path omitted, sha256
+            # still identifies the actual bytes read.
+            "path": None,
+            "sha256": hashlib.sha256(outside.read_bytes()).hexdigest(),
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "payload",
-    ["not json", "[]", "3", "null", '"text"'],
-    ids=["invalid-json", "list-root", "scalar-root", "null-root", "string-root"],
+    [b"not json", b"[]", b"3", b"null", b'"text"', b"\xff\xfe"],
+    ids=[
+        "invalid-json",
+        "list-root",
+        "scalar-root",
+        "null-root",
+        "string-root",
+        "non-utf8-bytes",
+    ],
 )
 def test_main_refuses_malformed_prior_round_inputs(tmp_path, monkeypatch, payload):
     out_path = _wire_main_fixtures(tmp_path, monkeypatch)
     bad = tmp_path / "prior.json"
-    bad.write_text(payload)
+    bad.write_bytes(payload)
     with pytest.raises(SystemExit, match="prior-round"):
         t046.main(["--prior-round", str(bad)])
     assert not out_path.exists()
