@@ -611,6 +611,15 @@ def test_band_resolution_multi_round_and_ambiguous_inputs():
             [0.10, 0.0],
             {"recall": "fail", "precision": "fail"},
         ),
+        # First round alone would pass recall / fail precision; the two-round
+        # mean must override both (recall mean -0.01 fail, precision mean
+        # 0.12 pass), proving the verdict is the threshold comparison on the
+        # mean rather than an early single-round verdict.
+        (
+            [0.03, -0.05],
+            [0.04, 0.20],
+            {"recall": "fail", "precision": "pass"},
+        ),
     ],
 )
 def test_band_resolution_means_and_verdicts_for_every_gate(
