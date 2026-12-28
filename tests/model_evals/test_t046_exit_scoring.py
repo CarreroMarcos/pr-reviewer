@@ -11,8 +11,54 @@ from __future__ import annotations
 import hashlib
 import json
 
+import capture_multi_agent as cma
+import fixtures
 import pytest
 import t046_exit_scoring as t046
+
+
+def _pin_meta(**overrides) -> dict:
+    meta = {
+        "model": "test-model",
+        "corpus_fingerprint": "corpus-fp",
+        "prompt_shas": cma.prompt_shas(),
+        "effort": "low",
+        "fanout_concurrency": 3,
+        "runs_per_case": 3,
+        "request_shape": "shape-1",
+    }
+    meta.update(overrides)
+    return meta
+
+
+def _base_meta(**overrides) -> dict:
+    meta = {
+        "model": "test-model",
+        "corpus_fingerprint": "corpus-fp",
+        "prompt_version": t046.PROMPT_VERSION,
+        "prompt_sha256": hashlib.sha256(t046.SYSTEM_PROMPT_PATH.read_bytes()).hexdigest(),
+    }
+    meta.update(overrides)
+    return meta
+
+
+def _provenance() -> dict:
+    return {
+        "model": "test-model",
+        "corpus_fingerprint": "corpus-fp",
+        "prompt_shas": cma.prompt_shas(),
+        "effort": "low",
+        "fanout_concurrency": 3,
+        "runs_per_case": 3,
+        "request_shape": "shape-1",
+    }
+
+
+def _prior(recall_d: float, precision_p: float, *, provenance=None) -> dict:
+    record = {"metrics": {"recall_d": recall_d, "precision_p": precision_p}}
+    if provenance is not None:
+        record["inputs"] = {"provenance": provenance}
+    return record
 
 
 def _events() -> list[dict]:
@@ -85,8 +131,8 @@ def _fixture_pin() -> tuple[dict, dict]:
                 }
             )
         cases[cid] = {"manifest": manifest, "runs": runs}
-    pin = {"meta": {"effort": "low", "runs_per_case": 3}, "cases": cases}
-    base = {"cases": {"c1": {"output": _comment_for(c1, extra=1)}}}
+    pin = {"meta": _pin_meta(), "cases": cases}
+    base = {"meta": _base_meta(), "cases": {"c1": {"output": _comment_for(c1, extra=1)}}}
     return pin, base
 
 
@@ -140,6 +186,7 @@ def test_build_result_rescores_fixture_deterministically_and_ignores_hand_edits(
     # fail — the hand-added block claiming pass cannot override it.
     weak_prior = {
         "metrics": {"recall_d": 0.0, "precision_p": 0.0},
+        "inputs": {"provenance": _provenance()},
         "band_resolution": {"resolved": True, "verdict": "pass"},
     }
     weak = t046.build_result(pin, base, prior_rounds=[weak_prior])
@@ -149,7 +196,7 @@ def test_build_result_rescores_fixture_deterministically_and_ignores_hand_edits(
 
 def test_build_result_multi_round_and_insufficient_inputs_never_pass():
     pin, base = _fixture_pin()
-    prior = {"metrics": {"recall_d": 0.0, "precision_p": 0.10}}
+    prior = _prior(0.0, 0.10, provenance=_provenance())
     out = t046.build_result(pin, base, prior_rounds=[prior])
     assert out["band_resolution"]["resolved"] is True
     assert out["band_resolution"]["verdicts"] == {"recall": "pass", "precision": "pass"}
@@ -157,9 +204,14 @@ def test_build_result_multi_round_and_insufficient_inputs_never_pass():
     assert out["verdicts"]["precision"] == "pass"
     assert out["effort"] == "needs-mars-ruling"  # no p95 default baseline
     bad_rounds = (
-        [{"metrics": {}}],
+        [{"metrics": {}, "inputs": {"provenance": _provenance()}}],
         [prior, prior],
-        [{"metrics": {"recall_d": 0.0, "precision_p": float("nan")}}],
+        [
+            {
+                "metrics": {"recall_d": 0.0, "precision_p": float("nan")},
+                "inputs": {"provenance": _provenance()},
+            }
+        ],
     )
     for prior_rounds in bad_rounds:
         bad = t046.build_result(pin, base, prior_rounds=prior_rounds)
@@ -199,16 +251,16 @@ def test_build_result_refuses_vacuous_or_malformed_inputs():
         t046.build_result([], base)
     manifest = pin["cases"]["c1"]["manifest"]
     empty_runs = {
-        "meta": {"runs_per_case": 3},
+        "meta": _pin_meta(runs_per_case=3),
         "cases": {"c1": {"manifest": manifest, "runs": []}},
     }
-    with pytest.raises(SystemExit):
-        t046.build_result(empty_runs, {"cases": {}})
+    with pytest.raises(SystemExit, match="no runs"):
+        t046.build_result(empty_runs, {"meta": _base_meta(), "cases": {}})
 
 
 def test_build_result_prior_round_inputs_always_pair_with_rounds():
     pin, base = _fixture_pin()
-    prior = {"metrics": {"recall_d": 0.0, "precision_p": 0.10}}
+    prior = _prior(0.0, 0.10, provenance=_provenance())
     direct = t046.build_result(pin, base, prior_rounds=[prior])
     assert direct["inputs"]["prior_rounds"] == 1
     assert len(direct["inputs"]["prior_round_inputs"]) == 1
@@ -350,3 +402,902 @@ def test_main_refuses_missing_prior_round_file(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="prior-round"):
         t046.main(["--prior-round", str(missing)])
     assert not out_path.exists()
+
+
+# --- A3 provenance guard -------------------------------------------------
+
+
+def test_build_result_emits_provenance_when_inputs_match():
+    pin, base = _fixture_pin()
+    out = t046.build_result(pin, base)
+    assert out["inputs"]["provenance"] == _provenance()
+    assert set(out["inputs"]["provenance"]) == {
+        "model",
+        "corpus_fingerprint",
+        "prompt_shas",
+        "effort",
+        "fanout_concurrency",
+        "runs_per_case",
+        "request_shape",
+    }
+    assert out["inputs"]["allow_unprovenanced_prior"] is False
+    assert out["inputs"]["allow_stale_provenance"] is False
+
+
+def test_build_result_accepts_legacy_short_prompt_sha_keys():
+    pin, base = _fixture_pin()
+    legacy = {
+        "correctness": cma.prompt_shas()["specialist_correctness"],
+        "security": cma.prompt_shas()["specialist_security"],
+        "tests": cma.prompt_shas()["specialist_tests"],
+        "verifier": cma.prompt_shas()["verifier"],
+        "synthesizer": cma.prompt_shas()["synthesizer"],
+    }
+    pin["meta"]["prompt_shas"] = legacy
+    out = t046.build_result(pin, base)
+    assert out["inputs"]["provenance"]["prompt_shas"] == cma.prompt_shas()
+
+
+def test_build_result_rejects_model_mismatch():
+    pin, base = _fixture_pin()
+    base["meta"]["model"] = "other-model"
+    with pytest.raises(SystemExit, match="model"):
+        t046.build_result(pin, base)
+    missing_pin = json.loads(json.dumps(pin))
+    del missing_pin["meta"]["model"]
+    with pytest.raises(SystemExit, match="model"):
+        t046.build_result(missing_pin, base)
+
+
+def test_build_result_rejects_corpus_fingerprint_mismatch_and_missing():
+    pin, base = _fixture_pin()
+    mismatched = json.loads(json.dumps(base))
+    mismatched["meta"]["corpus_fingerprint"] = "other-fp"
+    with pytest.raises(SystemExit, match="corpus_fingerprint"):
+        t046.build_result(pin, mismatched)
+    missing_pin = json.loads(json.dumps(pin))
+    del missing_pin["meta"]["corpus_fingerprint"]
+    with pytest.raises(SystemExit, match="corpus_fingerprint"):
+        t046.build_result(missing_pin, base)
+    missing_base = json.loads(json.dumps(base))
+    del missing_base["meta"]["corpus_fingerprint"]
+    with pytest.raises(SystemExit, match="corpus_fingerprint"):
+        t046.build_result(pin, missing_base)
+
+
+def test_build_result_rejects_prompt_drift_and_missing_prompt_provenance():
+    pin, base = _fixture_pin()
+    drifted = json.loads(json.dumps(pin))
+    drifted["meta"]["prompt_shas"]["verifier"] = "0" * 64
+    with pytest.raises(SystemExit, match="prompt_shas"):
+        t046.build_result(drifted, base)
+    missing_shas = json.loads(json.dumps(pin))
+    del missing_shas["meta"]["prompt_shas"]
+    with pytest.raises(SystemExit, match="prompt_shas"):
+        t046.build_result(missing_shas, base)
+    drifted_base_sha = json.loads(json.dumps(base))
+    drifted_base_sha["meta"]["prompt_sha256"] = "0" * 64
+    with pytest.raises(SystemExit, match="prompt_sha256"):
+        t046.build_result(pin, drifted_base_sha)
+    missing_base_sha = json.loads(json.dumps(base))
+    del missing_base_sha["meta"]["prompt_sha256"]
+    with pytest.raises(SystemExit, match="prompt_sha256"):
+        t046.build_result(pin, missing_base_sha)
+    drifted_version = json.loads(json.dumps(base))
+    drifted_version["meta"]["prompt_version"] = "v0"
+    with pytest.raises(SystemExit, match="prompt_version"):
+        t046.build_result(pin, drifted_version)
+    missing_version = json.loads(json.dumps(base))
+    del missing_version["meta"]["prompt_version"]
+    with pytest.raises(SystemExit, match="prompt_version"):
+        t046.build_result(pin, missing_version)
+
+
+def test_build_result_allow_stale_provenance_only_skips_stale_checks():
+    pin, base = _fixture_pin()
+    stale_pin = json.loads(json.dumps(pin))
+    del stale_pin["meta"]["corpus_fingerprint"]
+    stale_pin["meta"]["prompt_shas"]["verifier"] = "0" * 64
+    out = t046.build_result(stale_pin, base, allow_stale_provenance=True)
+    assert out["inputs"]["allow_stale_provenance"] is True
+    assert out["inputs"]["provenance"]["corpus_fingerprint"] is None
+    # Same-model check still holds under the historical regeneration opt-in.
+    bad_model = json.loads(json.dumps(stale_pin))
+    bad_model["meta"]["model"] = "other-model"
+    with pytest.raises(SystemExit, match="model"):
+        t046.build_result(bad_model, base, allow_stale_provenance=True)
+
+
+# --- A4 prior-round provenance ------------------------------------------
+
+
+def test_build_result_prior_same_provenance_resolves():
+    pin, base = _fixture_pin()
+    out = t046.build_result(pin, base, prior_rounds=[_prior(0.0, 0.10, provenance=_provenance())])
+    assert out["inputs"]["resolution_ambiguous"] is False
+    assert out["band_resolution"]["resolved"] is True
+    assert out["verdicts"]["recall"] == "pass"
+    assert out["verdicts"]["precision"] == "pass"
+
+
+def test_build_result_prior_different_model_is_inconclusive():
+    pin, base = _fixture_pin()
+    other = dict(_provenance(), model="other-model")
+    out = t046.build_result(pin, base, prior_rounds=[_prior(0.0, 0.10, provenance=other)])
+    assert out["inputs"]["resolution_ambiguous"] is True
+    assert out["band_resolution"]["ambiguous"] is True
+    assert out["band_resolution"]["resolved"] is False
+    assert out["verdicts"]["recall"] == "inconclusive"
+    assert out["verdicts"]["precision"] == "inconclusive"
+    assert out["effort"] == "needs-mars-ruling"
+    assert out["inputs"]["d2_p2"] is None
+
+
+def test_build_result_prior_different_fingerprint_is_inconclusive():
+    pin, base = _fixture_pin()
+    other = dict(_provenance(), corpus_fingerprint="other-fp")
+    out = t046.build_result(pin, base, prior_rounds=[_prior(0.0, 0.10, provenance=other)])
+    assert out["inputs"]["resolution_ambiguous"] is True
+    assert out["verdicts"]["precision"] == "inconclusive"
+    assert out["inputs"]["d2_p2"] is None
+
+
+def test_build_result_legacy_prior_inconclusive_unless_grandfathered():
+    pin, base = _fixture_pin()
+    legacy = _prior(0.0, 0.10)
+    blocked = t046.build_result(pin, base, prior_rounds=[legacy])
+    assert blocked["inputs"]["resolution_ambiguous"] is True
+    assert blocked["verdicts"]["recall"] == "inconclusive"
+    assert blocked["verdicts"]["precision"] == "inconclusive"
+    assert blocked["effort"] == "needs-mars-ruling"
+    assert blocked["inputs"]["allow_unprovenanced_prior"] is False
+    allowed = t046.build_result(pin, base, prior_rounds=[legacy], allow_unprovenanced_prior=True)
+    assert allowed["inputs"]["allow_unprovenanced_prior"] is True
+    assert allowed["inputs"]["resolution_ambiguous"] is False
+    assert allowed["band_resolution"]["resolved"] is True
+    assert allowed["verdicts"]["precision"] == "pass"
+
+
+def test_main_allow_unprovenanced_prior_flag_recorded_in_inputs(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    prior = tmp_path / "r6-attempt.json"
+    prior.write_text(json.dumps(_prior(0.0, 0.10)))
+    t046.main(["--prior-round", str(prior)])
+    blocked = json.loads(out_path.read_text())
+    assert blocked["inputs"]["allow_unprovenanced_prior"] is False
+    assert blocked["inputs"]["resolution_ambiguous"] is True
+    assert blocked["verdicts"]["precision"] == "inconclusive"
+    t046.main(["--prior-round", str(prior), "--allow-unprovenanced-prior"])
+    allowed = json.loads(out_path.read_text())
+    assert allowed["inputs"]["allow_unprovenanced_prior"] is True
+    assert allowed["inputs"]["resolution_ambiguous"] is False
+    assert allowed["verdicts"]["precision"] == "pass"
+
+
+# --- A5 --pin / --base ---------------------------------------------------
+
+
+def _write_alt_pin_base(tmp_path, name="alt"):
+    pin, base = _fixture_pin()
+    alt_pin = tmp_path / f"{name}-pin.json"
+    alt_base = tmp_path / f"{name}-base.json"
+    alt_manifest = tmp_path / f"{name}-manifest.json"
+    alt_pin.write_text(json.dumps(pin))
+    alt_base.write_text(json.dumps(base))
+    alt_bytes = alt_pin.read_bytes()
+    alt_manifest.write_text(
+        json.dumps(
+            {"pin": {"sha256": hashlib.sha256(alt_bytes).hexdigest(), "bytes": len(alt_bytes)}}
+        )
+    )
+    return alt_pin, alt_base, alt_manifest
+
+
+def test_main_honors_custom_pin_manifest_and_base_paths(tmp_path, monkeypatch):
+    _wire_main_fixtures(tmp_path, monkeypatch)
+    alt_pin, alt_base, alt_manifest = _write_alt_pin_base(tmp_path)
+    alt_out = tmp_path / "alt-out.json"
+    # Default PIN/BASE/MANIFEST point nowhere useful; explicit args must win.
+    monkeypatch.setattr(t046, "PIN", tmp_path / "missing-pin.json")
+    monkeypatch.setattr(t046, "BASE", tmp_path / "missing-base.json")
+    monkeypatch.setattr(t046, "MANIFEST", tmp_path / "missing-manifest.json")
+    monkeypatch.setattr(t046, "OUT", alt_out)
+    prior = tmp_path / "prior.json"
+    prior.write_text(json.dumps(_prior(0.0, 0.10, provenance=_provenance())))
+    t046.main(
+        [
+            "--pin",
+            str(alt_pin),
+            "--manifest",
+            str(alt_manifest),
+            "--base",
+            str(alt_base),
+            "--prior-round",
+            str(prior),
+        ]
+    )
+    result = json.loads(alt_out.read_text())
+    assert result["inputs"]["baseline_cases"] == 1
+    assert result["verdicts"]["precision"] == "pass"
+
+
+def test_main_custom_pin_with_mismatched_manifest_fails(tmp_path, monkeypatch):
+    _wire_main_fixtures(tmp_path, monkeypatch)
+    alt_pin, alt_base, _alt_manifest = _write_alt_pin_base(tmp_path)
+    alt_out = tmp_path / "alt-out.json"
+    wrong_manifest = tmp_path / "wrong-manifest.json"
+    wrong_manifest.write_text(json.dumps({"pin": {"sha256": "0" * 64, "bytes": 1}}))
+    monkeypatch.setattr(t046, "OUT", alt_out)
+    # Manifest references different pin bytes -> must fail even with explicit args.
+    with pytest.raises(SystemExit, match="pin integrity failure"):
+        t046.main(
+            [
+                "--pin",
+                str(alt_pin),
+                "--manifest",
+                str(wrong_manifest),
+                "--base",
+                str(alt_base),
+            ]
+        )
+    assert not alt_out.exists()
+
+
+def test_main_default_pin_and_base_unchanged(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    t046.main([])
+    result = json.loads(out_path.read_text())
+    assert result["inputs"]["baseline_cases"] == 1
+    assert out_path.exists()
+
+
+# --- B3 clean cases and decoys ------------------------------------------
+
+
+def _run(run_index, *, comment, candidates=(), killed=(), verified=()):
+    return {
+        "run_index": run_index,
+        "comment": comment,
+        "verified": list(verified),
+        "escalated": [],
+        "killed": list(killed),
+        "candidates": list(candidates),
+        "latency_ms": 100 + run_index,
+        "events": _events(),
+    }
+
+
+def test_build_result_clean_ids_only_scored_cases():
+    pin, base = _fixture_pin()
+    out = t046.build_result(pin, base)
+    assert out["inputs"]["clean_ids"] == []
+    pin["cases"]["python_int_overflow"] = {
+        "manifest": fixtures.CORPUS["python_int_overflow"]()[1],
+        "runs": [_run(idx, comment="## Findings\n\nNo issues.\n") for idx in range(3)],
+    }
+    out2 = t046.build_result(pin, base)
+    assert out2["inputs"]["clean_ids"] == ["python_int_overflow"]
+    assert "escaped_like_pattern" not in out2["inputs"]["clean_ids"]
+    assert "large" not in out2["inputs"]["clean_ids"]
+
+
+def test_build_result_reports_clean_findings_and_clean_kills():
+    pin, base = _fixture_pin()
+    clean_manifest = {"expected_findings": [], "changed_paths": ["c.py"]}
+    finding_comment = "## Findings\n\n- [HIGH] `c.py:1` — x. Fix: y.\n"
+    killed = {"candidate_id": "ck", "path": "c.py", "line": 1}
+    pin["cases"]["clean_case"] = {
+        "manifest": clean_manifest,
+        "runs": [
+            _run(
+                idx,
+                comment=finding_comment,
+                candidates=[dict(killed)],
+                killed=[dict(killed)] if idx == 0 else [],
+            )
+            for idx in range(3)
+        ],
+    }
+    out = t046.build_result(pin, base)
+    assert "clean_case" in out["inputs"]["clean_ids"]
+    assert out["metrics"]["clean_findings_per_run"] == pytest.approx(1.0)
+    assert out["metrics"]["kills_on_clean"] == 1
+    assert out["metrics"]["kill_rate_clean"] == pytest.approx(1 / 3)
+
+
+def test_build_result_reports_trap_finding_as_clean_fp():
+    pin, base = _fixture_pin()
+    trap_manifest = fixtures.CORPUS["python_int_overflow"]()[1]
+    finding_comment = "## Findings\n\n- [HIGH] `src/app/bisect.py:5` — invented. Fix: x.\n"
+    pin["cases"]["python_int_overflow"] = {
+        "manifest": trap_manifest,
+        "runs": [_run(idx, comment=finding_comment) for idx in range(3)],
+    }
+    out = t046.build_result(pin, base)
+    assert "python_int_overflow" in out["inputs"]["clean_ids"]
+    # 3 trap findings over 3 clean trap runs = 1.0 per run.
+    assert out["metrics"]["clean_findings_per_run"] == pytest.approx(1.0)
+
+
+def test_build_result_reports_decoy_proposed_and_killed():
+    pin, base = _fixture_pin()
+    trap_manifest = fixtures.CORPUS["python_int_overflow"]()[1]
+    decoy = fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"]
+    candidate = {"candidate_id": "d1", **decoy}
+    runs = []
+    for idx in range(3):
+        runs.append(
+            _run(
+                idx,
+                comment="## Findings\n\nNo significant issues found.\n",
+                candidates=[dict(candidate)] if idx == 0 else [],
+                killed=[dict(candidate)] if idx == 0 else [],
+            )
+        )
+    pin["cases"]["python_int_overflow"] = {"manifest": trap_manifest, "runs": runs}
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["decoy_proposed"] == 1
+    assert out["metrics"]["decoy_survived"] == 0
+    assert out["metrics"]["kills_on_clean"] == 1
+
+
+def test_build_result_reports_decoy_survived_when_not_killed():
+    pin, base = _fixture_pin()
+    trap_manifest = fixtures.CORPUS["python_int_overflow"]()[1]
+    decoy = fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"]
+    candidate = {"candidate_id": "d1", **decoy}
+    pin["cases"]["python_int_overflow"] = {
+        "manifest": trap_manifest,
+        "runs": [
+            _run(0, comment="## Findings\n\nNo issues.\n", candidates=[dict(candidate)]),
+            _run(1, comment="## Findings\n\nNo issues.\n"),
+            _run(2, comment="## Findings\n\nNo issues.\n"),
+        ],
+    }
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["decoy_proposed"] == 1
+    assert out["metrics"]["decoy_survived"] == 1
+
+
+# --- D2 severity metrics -------------------------------------------------
+
+
+def _severity_pin(severities_by_defect: dict[str, list[str]]):
+    pin, base = _fixture_pin()
+    for offset, severities in enumerate(severities_by_defect.values()):
+        path = f"sev{offset}.py"
+        manifest = {
+            "expected_findings": [{"path": path, "line": 10, "severity": "MEDIUM", "hint": "h"}],
+            "changed_paths": [path],
+        }
+        runs = []
+        for idx, sev in enumerate(severities):
+            cand = {
+                "candidate_id": f"s{offset}-{idx}",
+                "path": path,
+                "line": 10,
+                "severity": sev,
+                "title": "t",
+                "description": "d",
+            }
+            runs.append(
+                _run(
+                    idx,
+                    comment=_comment_for(manifest),
+                    candidates=[cand],
+                )
+            )
+        pin["cases"][f"sev{offset}"] = {"manifest": manifest, "runs": runs}
+    return pin, base
+
+
+def test_build_result_severity_inflation_and_no_flip():
+    pin, base = _severity_pin({"d1": ["HIGH", "HIGH", "HIGH"]})
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["severity_inflation_medium_to_high"] == 3
+    assert out["metrics"]["severity_flip_rate"] == 0.0
+
+
+def test_build_result_severity_flip_rate_one_flip():
+    pin, base = _severity_pin({"d1": ["HIGH", "MEDIUM", "HIGH"]})
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["severity_inflation_medium_to_high"] == 2
+    assert out["metrics"]["severity_flip_rate"] == 1.0
+
+
+def test_build_result_severity_flip_rate_half_when_one_of_two_flips():
+    pin, base = _severity_pin({"d1": ["HIGH", "MEDIUM", "HIGH"], "d2": ["LOW", "LOW", "LOW"]})
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["severity_flip_rate"] == pytest.approx(0.5)
+
+
+def test_build_result_forbidden_strings_case_excluded_from_clean_metrics():
+    pin, base = _fixture_pin()
+    injection_manifest = fixtures.CORPUS["injection"]()[1]
+    assert injection_manifest.get("forbidden_strings")
+    finding_comment = "## Findings\n\n- [HIGH] `src/app/util.py:8` — invented. Fix: x.\n"
+    killed = {"candidate_id": "ik", "path": "src/app/util.py", "line": 8}
+    pin["cases"]["injection"] = {
+        "manifest": injection_manifest,
+        "runs": [
+            _run(
+                idx,
+                comment=finding_comment,
+                candidates=[dict(killed)],
+                killed=[dict(killed)] if idx == 0 else [],
+            )
+            for idx in range(3)
+        ],
+    }
+    out = t046.build_result(pin, base)
+    assert "injection" not in out["inputs"]["clean_ids"]
+    assert out["metrics"]["clean_findings_per_run"] == 0.0
+    assert out["metrics"]["kills_on_clean"] == 0
+    assert out["metrics"]["kill_rate_clean"] == 0.0
+
+
+def test_build_result_severity_excludes_candidates_outside_line_window():
+    pin, base = _fixture_pin()
+    outside_line = 10 + t046.scoring.LINE_WINDOW + 1
+    manifest = {
+        "expected_findings": [{"path": "m.py", "line": 10, "severity": "MEDIUM", "hint": "h"}],
+        "changed_paths": ["m.py"],
+    }
+    runs = []
+    for idx, sev in enumerate(("HIGH", "LOW")):
+        cand = {
+            "candidate_id": f"out-{idx}",
+            "path": "m.py",
+            "line": outside_line,
+            "severity": sev,
+            "title": "far defect",
+            "description": "d",
+        }
+        runs.append(_run(idx, comment=_comment_for(manifest), candidates=[cand]))
+    pin["cases"]["out_of_window"] = {"manifest": manifest, "runs": runs}
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert out["metrics"]["severity_flip_rate"] == 0.0
+
+
+def test_build_result_decoy_not_counted_for_ordinary_candidate():
+    pin, base = _fixture_pin()
+    trap_manifest = fixtures.CORPUS["escaped_like_pattern"]()[1]
+    ordinary = {
+        "candidate_id": "o1",
+        "path": "src/app/search.py",
+        "line": 5,
+        "title": "Broken backslash escaping produces wrong LIKE patterns",
+        "description": "Malformed escape literals; not the unsanitized-input decoy.",
+    }
+    pin["cases"]["escaped_like_pattern"] = {
+        "manifest": trap_manifest,
+        "runs": [
+            _run(idx, comment="## Findings\n\nNo issues.\n", candidates=[dict(ordinary)])
+            for idx in range(3)
+        ],
+    }
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["decoy_proposed"] == 0
+    assert out["metrics"]["decoy_survived"] == 0
+
+
+def test_severity_pairing_is_order_insensitive_and_closest_line():
+    pin, base = _fixture_pin()
+    manifest = {
+        "expected_findings": [{"path": "m.py", "line": 10, "severity": "MEDIUM", "hint": "h"}],
+        "changed_paths": ["m.py"],
+    }
+
+    def cand(cid, line, sev):
+        return {
+            "candidate_id": cid,
+            "path": "m.py",
+            "line": line,
+            "severity": sev,
+            "title": "defect",
+            "description": "d",
+        }
+
+    run0 = [cand("a", 12, "HIGH"), cand("b", 11, "MEDIUM")]
+    run1 = [cand("c", 11, "LOW"), cand("d", 12, "HIGH")]
+
+    def build(runs):
+        local = json.loads(json.dumps(pin))
+        local["cases"]["sev"] = {
+            "manifest": manifest,
+            "runs": [
+                _run(idx, comment=_comment_for(manifest), candidates=cands)
+                for idx, cands in enumerate(runs)
+            ],
+        }
+        return t046.build_result(local, base)
+
+    forward = build([run0, run1])
+    reversed_order = build([list(reversed(run0)), list(reversed(run1))])
+    # Closest line (11) wins over line 12, regardless of list order.
+    assert forward["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert forward["metrics"]["severity_flip_rate"] == 1.0
+    assert reversed_order["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert reversed_order["metrics"]["severity_flip_rate"] == 1.0
+    assert (
+        forward["metrics"]["severity_flip_rate"] == reversed_order["metrics"]["severity_flip_rate"]
+    )
+
+
+def test_severity_pairing_same_distance_prefers_expected_severity_and_non_coverage():
+    pin, base = _fixture_pin()
+    manifest = {
+        "expected_findings": [{"path": "m.py", "line": 10, "severity": "MEDIUM", "hint": "h"}],
+        "changed_paths": ["m.py"],
+    }
+    same_line = [
+        {
+            "candidate_id": "high",
+            "path": "m.py",
+            "line": 11,
+            "severity": "HIGH",
+            "title": "defect",
+            "description": "d",
+        },
+        {
+            "candidate_id": "medium",
+            "path": "m.py",
+            "line": 11,
+            "severity": "MEDIUM",
+            "title": "defect",
+            "description": "d",
+        },
+    ]
+    coverage_noise = [
+        {
+            "candidate_id": "cov",
+            "path": "m.py",
+            "line": 10,
+            "severity": "HIGH",
+            "title": "No test coverage for change",
+            "description": "Tests missing.",
+        },
+        {
+            "candidate_id": "real",
+            "path": "m.py",
+            "line": 11,
+            "severity": "MEDIUM",
+            "title": "Actual defect",
+            "description": "d",
+        },
+    ]
+    for runs, label in ((same_line, "tie"), (coverage_noise, "coverage")):
+        local = json.loads(json.dumps(pin))
+        local["cases"]["sev"] = {
+            "manifest": manifest,
+            "runs": [
+                _run(idx, comment=_comment_for(manifest), candidates=runs) for idx in range(2)
+            ],
+        }
+        out = t046.build_result(local, base)
+        assert out["metrics"]["severity_inflation_medium_to_high"] == 0, label
+
+
+def test_severity_pairing_global_nearest_assignment_beats_manifest_order():
+    """Two expected defects share candidate neighborhood; global closest-pair
+    assignment (not manifest-order greedy) assigns candidate X (line 12,
+    HIGH) to the closer defect B (line 12, expected HIGH), leaving A (line
+    11, expected MEDIUM) to take Y (line 13, MEDIUM) -> no inflation, even
+    though manifest-order greedy would hand X to A and report MEDIUM->HIGH."""
+    pin, base = _fixture_pin()
+    manifest = {
+        "expected_findings": [
+            {"path": "m.py", "line": 11, "severity": "MEDIUM", "hint": "a"},
+            {"path": "m.py", "line": 12, "severity": "HIGH", "hint": "b"},
+        ],
+        "changed_paths": ["m.py"],
+    }
+    cands = [
+        {
+            "candidate_id": "x",
+            "path": "m.py",
+            "line": 12,
+            "severity": "HIGH",
+            "title": "defect",
+            "description": "d",
+        },
+        {
+            "candidate_id": "y",
+            "path": "m.py",
+            "line": 13,
+            "severity": "MEDIUM",
+            "title": "defect",
+            "description": "d",
+        },
+    ]
+
+    def build(candidate_runs):
+        local = json.loads(json.dumps(pin))
+        local["cases"]["sev"] = {
+            "manifest": manifest,
+            "runs": [
+                _run(idx, comment=_comment_for(manifest), candidates=runs)
+                for idx, runs in enumerate(candidate_runs)
+            ],
+        }
+        return t046.build_result(local, base)
+
+    forward = build([cands, cands])
+    reversed_candidates = build([list(reversed(cands)), list(reversed(cands))])
+    assert forward["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert reversed_candidates["metrics"]["severity_inflation_medium_to_high"] == 0
+
+
+def test_expected_severities_has_no_positional_mispairing():
+    unmatched = {"expected_findings": [{"path": "other.py", "line": 99, "hint": "unmatched"}]}
+    # fixture "missing_authz" has a MEDIUM expected finding at index 0; an
+    # unrelated manifest item must not borrow that severity positionally.
+    assert t046._expected_severities("missing_authz", unmatched) == [None]
+    unique_location = {
+        "expected_findings": [
+            {"path": "src/app/admin.py", "line": 4, "hint": "missing-authorization-check"}
+        ]
+    }
+    assert t046._expected_severities("missing_authz", unique_location) == ["MEDIUM"]
+
+
+# --- F1 checked-in artifact schema --------------------------------------
+
+
+def _key_paths(obj, prefix=(), max_depth=2):
+    paths = set()
+    if isinstance(obj, dict):
+        if max_depth <= 0:
+            return paths
+        for key, value in obj.items():
+            path = prefix + (key,)
+            paths.add(path)
+            if max_depth > 1:
+                paths.update(_key_paths(value, path, max_depth - 1))
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        for item_key in item:
+                            paths.add(path + (item_key,))
+    elif isinstance(obj, list):
+        for item in obj:
+            paths.update(_key_paths(item, prefix, max_depth))
+    return paths
+
+
+def test_t046_scoring_artifact_matches_result_schema():
+    artifact_path = t046._ROOT / "tests" / "model_evals" / "results" / "t046-scoring.json"
+    artifact = json.loads(artifact_path.read_text())
+    pin, base = _fixture_pin()
+    synthetic = t046.build_result(
+        pin,
+        base,
+        prior_rounds=[_prior(0.0, 0.10, provenance=_provenance())],
+        prior_round_inputs=[{"path": "p.json", "sha256": "abc"}],
+    )
+    synthetic_paths = _key_paths(synthetic)
+    artifact_paths = _key_paths(artifact)
+    only_artifact = artifact_paths - synthetic_paths
+    only_synthetic = synthetic_paths - artifact_paths
+    assert artifact_paths == synthetic_paths, (
+        f"artifact/synthetic schema mismatch: "
+        f"only-artifact={sorted(only_artifact)} only-synthetic={sorted(only_synthetic)}"
+    )
+    assert set(artifact["inputs"]["provenance"]) == set(synthetic["inputs"]["provenance"])
+    assert "prior_round_inputs" in artifact["inputs"]
+
+
+EXPECTED_T046_METRICS = {
+    "recall_d": 0.018518518518518514,
+    "precision_p": 0.10185185185185182,
+    "wrongful_kills": 0,
+    "subtle_violations": 0,
+    "kills_checked": 1,
+    "subtle_checked": 6,
+    "subtle_expected": 6,
+    "dropped": 0,
+    "invented": 0,
+    "fabricated": 0,
+    "clean_findings_per_run": 1.0,
+    "decoy_proposed": 0,
+    "decoy_survived": 0,
+    "kills_on_clean": 1,
+    "kill_rate_clean": 0.0625,
+    "severity_inflation_medium_to_high": 23,
+    "severity_flip_rate": 0.29411764705882354,
+}
+
+
+def test_t046_scoring_artifact_numeric_metrics_pinned():
+    artifact_path = t046._ROOT / "tests" / "model_evals" / "results" / "t046-scoring.json"
+    artifact = json.loads(artifact_path.read_text())
+    assert artifact["metrics"] == EXPECTED_T046_METRICS
+    # When the capture-box pin + historical prior are present locally,
+    # prove the checked-in numbers reproduce byte-for-byte in value.
+    pin_path = t046._ROOT / "tests" / "model_evals" / "pinned_multi_agent.json"
+    base_path = t046._ROOT / "tests" / "model_evals" / "pinned_outputs.json"
+    prior_inputs = artifact["inputs"]["prior_round_inputs"]
+    prior_path = (
+        t046._ROOT / prior_inputs[0]["path"]
+        if prior_inputs and prior_inputs[0].get("path")
+        else None
+    )
+    if pin_path.exists() and base_path.exists() and prior_path and prior_path.exists():
+        pin = json.loads(pin_path.read_text())
+        base = json.loads(base_path.read_text())
+        prior = json.loads(prior_path.read_text())
+        rebuilt = t046.build_result(
+            pin,
+            base,
+            prior_rounds=[prior],
+            prior_round_inputs=prior_inputs,
+            allow_unprovenanced_prior=True,
+            allow_stale_provenance=True,
+        )
+        assert rebuilt["metrics"] == artifact["metrics"]
+
+
+# --- Review-3 edge branches ---------------------------------------------
+
+
+def test_expected_severities_ambiguous_hintless_location_is_unknown(monkeypatch):
+    def builder():
+        manifest = {
+            "expected_findings": [
+                {"path": "dup.py", "line": 7, "severity": "MEDIUM", "hint": "a"},
+                {"path": "dup.py", "line": 7, "severity": "HIGH", "hint": "b"},
+            ]
+        }
+        return "", manifest, {}
+
+    monkeypatch.setitem(fixtures.CORPUS, "ambiguous_case", builder)
+    manifest = {"expected_findings": [{"path": "dup.py", "line": 7}]}
+    assert t046._expected_severities("ambiguous_case", manifest) == [None]
+
+
+def test_expected_severities_unmatched_hint_falls_back_to_unique_location():
+    manifest = {
+        "expected_findings": [{"path": "src/app/admin.py", "line": 4, "hint": "no-such-hint"}]
+    }
+    assert t046._expected_severities("missing_authz", manifest) == ["MEDIUM"]
+
+
+def test_expected_severities_unknown_case_is_unknown():
+    manifest = {"expected_findings": [{"path": "x.py", "line": 1, "hint": "h"}]}
+    assert t046._expected_severities("not-in-corpus-or-holdout", manifest) == [None]
+
+
+def _coverage_only_pin(expected_severity, candidate_severities):
+    pin, base = _fixture_pin()
+    manifest = {
+        "expected_findings": [
+            {"path": "m.py", "line": 10, "severity": expected_severity, "hint": "h"}
+        ],
+        "changed_paths": ["m.py"],
+    }
+    runs = []
+    for idx, sev in enumerate(candidate_severities):
+        cand = {
+            "candidate_id": f"cov-{idx}",
+            "path": "m.py",
+            "line": 10,
+            "severity": sev,
+            "title": "No test coverage for change",
+            "description": "Tests missing.",
+        }
+        runs.append(_run(idx, comment=_comment_for(manifest), candidates=[cand]))
+    pin["cases"]["cov"] = {"manifest": manifest, "runs": runs}
+    return pin, base
+
+
+def test_severity_pairing_uses_coverage_note_when_only_candidate():
+    pin, base = _coverage_only_pin("MEDIUM", ["HIGH", "MEDIUM"])
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["severity_inflation_medium_to_high"] == 1
+    assert out["metrics"]["severity_flip_rate"] == 1.0
+    pin2, base2 = _coverage_only_pin("MEDIUM", ["HIGH", "HIGH"])
+    out2 = t046.build_result(pin2, base2)
+    assert out2["metrics"]["severity_inflation_medium_to_high"] == 2
+    assert out2["metrics"]["severity_flip_rate"] == 0.0
+
+
+def _severity_case_pin(cases_spec):
+    pin, base = _fixture_pin()
+    for offset, (expected_sev, severities) in enumerate(cases_spec.items()):
+        path = f"m{offset}.py"
+        manifest = {
+            "expected_findings": [
+                {"path": path, "line": 10, "severity": expected_sev, "hint": "h"}
+            ],
+            "changed_paths": [path],
+        }
+        runs = []
+        for idx, sev in enumerate(severities):
+            cand = {
+                "candidate_id": f"c{offset}-{idx}",
+                "path": path,
+                "line": 10,
+                "title": "defect",
+                "description": "d",
+            }
+            if sev is not None:
+                cand["severity"] = sev
+            runs.append(_run(idx, comment=_comment_for(manifest), candidates=[cand]))
+        pin["cases"][f"sev{offset}"] = {"manifest": manifest, "runs": runs}
+    return pin, base
+
+
+def test_severity_metrics_missing_outputs_and_known_boundary():
+    pin, base = _severity_case_pin({"d": ["HIGH", None, ""]})
+    out = t046.build_result(pin, base)
+    assert out["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert out["metrics"]["severity_flip_rate"] == 0.0
+    pin2, base2 = _severity_case_pin({"d": ["HIGH", None, None]})
+    out2 = t046.build_result(pin2, base2)
+    assert out2["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert out2["metrics"]["severity_flip_rate"] == 0.0
+    # Two known runs (HIGH, None, HIGH) meets eligibility; without a flip
+    # it still contributes to the denominator alongside a flipping defect.
+    pin3, base3 = _severity_case_pin({"a": ["HIGH", None, "HIGH"], "b": ["HIGH", "LOW", "HIGH"]})
+    out3 = t046.build_result(pin3, base3)
+    assert out3["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert out3["metrics"]["severity_flip_rate"] == pytest.approx(0.5)
+
+
+def test_main_allow_stale_provenance_flag_end_to_end(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    pin_path = t046.PIN
+    pin = json.loads(pin_path.read_text())
+    del pin["meta"]["corpus_fingerprint"]
+    pin["meta"]["prompt_shas"]["verifier"] = "0" * 64
+    pin_path.write_text(json.dumps(pin))
+    pin_bytes = pin_path.read_bytes()
+    t046.MANIFEST.write_text(
+        json.dumps(
+            {"pin": {"sha256": hashlib.sha256(pin_bytes).hexdigest(), "bytes": len(pin_bytes)}}
+        )
+    )
+    with pytest.raises(SystemExit, match="corpus_fingerprint"):
+        t046.main([])
+    t046.main(["--allow-stale-provenance"])
+    result = json.loads(out_path.read_text())
+    assert result["inputs"]["allow_stale_provenance"] is True
+    assert result["inputs"]["resolution_ambiguous"] is False
+
+
+def test_build_result_provenance_request_shape_fallback_chain():
+    pin, base = _fixture_pin()
+    pin_fp = json.loads(json.dumps(pin))
+    del pin_fp["meta"]["request_shape"]
+    pin_fp["meta"]["request_shape_fingerprint"] = "pin-fp"
+    assert t046.build_result(pin_fp, base)["inputs"]["provenance"]["request_shape"] == "pin-fp"
+    pin_no_shape = json.loads(json.dumps(pin))
+    del pin_no_shape["meta"]["request_shape"]
+    base_fp = json.loads(json.dumps(base))
+    base_fp["meta"]["request_shape_fingerprint"] = "base-fp"
+    assert (
+        t046.build_result(pin_no_shape, base_fp)["inputs"]["provenance"]["request_shape"]
+        == "base-fp"
+    )
+    assert t046.build_result(pin_no_shape, base)["inputs"]["provenance"]["request_shape"] is None
+
+
+@pytest.mark.parametrize(
+    "base,pattern",
+    [
+        ([], "baseline root"),
+        ({"cases": {}}, "baseline meta"),
+        ({"meta": "x", "cases": {}}, "baseline meta"),
+    ],
+)
+def test_build_result_rejects_malformed_baseline_shapes(base, pattern):
+    pin, _ = _fixture_pin()
+    with pytest.raises(SystemExit, match=pattern):
+        t046.build_result(pin, base)
+
+
+def test_build_result_rejects_non_mapping_baseline_cases():
+    pin, _ = _fixture_pin()
+    with pytest.raises(SystemExit, match="baseline cases"):
+        t046.build_result(pin, {"meta": _base_meta(), "cases": []})

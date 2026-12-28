@@ -2,8 +2,9 @@
 
 Pure functions over the capture run records (see
 `capture_multi_agent.py` for the record contract) plus single-pass pin
-metrics — no I/O, no network, no capture dependency. Every gate below
-quotes its §5.4 bound verbatim; unit tests pin each bound on
+metrics — no I/O, no network, no capture dependency. Gate bounds live in
+`specs/004` tasks T040/T071 (plus the Mars rulings recorded beside each
+constant), not quoted verbatim from §5.4; unit tests pin each bound on
 synthetic data.
 
 Gate inputs and verdicts:
@@ -47,6 +48,7 @@ Gate inputs and verdicts:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 
 import scoring
 
@@ -241,15 +243,40 @@ def precision_verdict(p: float, p2: float | None = None) -> str:
     return "pass" if (p + p2) / 2 >= PRECISION_RERUN_MEAN else "fail"
 
 
-def round_measurements(record: dict) -> tuple[float, float] | None:
+def round_measurements(
+    record: dict,
+    *,
+    current_provenance: Mapping | None = None,
+    allow_unprovenanced: bool = False,
+) -> tuple[float, float] | None:
     """Extract measured (`recall_d`, `precision_p`) from one scored round
     record (a t046 result dict or bare metrics dict).
 
     Only measured, finite deltas count: any hand-added `band_resolution`/
     verdict block is ignored. Returns None for missing/malformed/non-finite
-    records so callers resolve to non-pass instead of trusting a claim."""
-    if not isinstance(record, dict):
+    records so callers resolve to non-pass instead of trusting a claim.
+
+    Provenance gate (A4): a prior round record must carry the
+    `inputs.provenance` mapping emitted by `t046_exit_scoring.build_result`.
+    A missing/non-mapping provenance is rejected unless
+    `allow_unprovenanced=True` (explicit grandfathering for the historical
+    r6 artifact only); a present provenance that disagrees with
+    `current_provenance` is always rejected — the comparison is ambiguous
+    (inconclusive), never a pass/improvement signal."""
+    if not isinstance(record, Mapping):
         return None
+    if "inputs" in record and not isinstance(record["inputs"], Mapping):
+        return None
+    inputs = record.get("inputs")
+    provenance = inputs.get("provenance") if isinstance(inputs, Mapping) else None
+    if provenance is None:
+        if not allow_unprovenanced:
+            return None
+    else:
+        if not isinstance(provenance, Mapping) or not provenance:
+            return None
+        if current_provenance is not None and dict(provenance) != dict(current_provenance):
+            return None
     metrics = record.get("metrics")
     source = metrics if isinstance(metrics, dict) else record
     d = source.get("recall_d", source.get("d"))
@@ -490,6 +517,249 @@ def fidelity_report(
     return {"dropped": dropped, "omitted": omitted, "invented": invented, "details": details}
 
 
+def clean_case_report(
+    *,
+    runs: list[dict],
+    clean_ids: list[str],
+    comments: dict[tuple[str, int], str] | None = None,
+    vectors: dict[str, list[float]] | None = None,
+) -> dict:
+    """Report false positives and verifier kills on clean cases (B3).
+
+    `clean_ids` is the caller-supplied set of clean-case ids (the t046
+    driver derives it from scored manifests with zero `expected_findings`
+    and no `forbidden_strings`: traps and large padding qualify, injection
+    does not). Every parsed finding on a clean case is a false positive.
+    `kills_on_clean` counts killed candidates on clean cases;
+    `kill_rate_clean` is that count divided by all candidates surfaced on
+    clean cases (report-only, never a gate).
+    """
+    del vectors  # reserved for callers that score with vectors
+    clean_set = set(clean_ids)
+    clean_runs = 0
+    total_findings = 0
+    by_case: dict[str, int] = {}
+    kills_on_clean = 0
+    candidates_on_clean = 0
+    for run in runs:
+        case_id = run.get("case_id")
+        if case_id not in clean_set:
+            continue
+        clean_runs += 1
+        comment = run.get("comment")
+        if comment is None and comments is not None:
+            comment = comments.get((case_id, run.get("run_index", -1)), "")
+        parsing = scoring.parse_findings(comment or "")
+        count = len(parsing[0])
+        total_findings += count
+        by_case[case_id] = by_case.get(case_id, 0) + count
+        kills_on_clean += len(run.get("killed", []))
+        candidates_on_clean += len(run.get("candidates", []))
+    findings_per_run = total_findings / clean_runs if clean_runs else 0.0
+    kill_rate_clean = kills_on_clean / candidates_on_clean if candidates_on_clean else 0.0
+    return {
+        "clean_ids": sorted(clean_ids),
+        "runs": clean_runs,
+        "findings": total_findings,
+        "by_case": dict(sorted(by_case.items())),
+        "findings_per_run": findings_per_run,
+        "clean_findings_per_run": findings_per_run,
+        "kills_on_clean": kills_on_clean,
+        "candidates_on_clean": candidates_on_clean,
+        "kill_rate_clean": kill_rate_clean,
+    }
+
+
+def _decoy_lines(decoy: Mapping) -> set[int]:
+    lines = decoy.get("lines")
+    if isinstance(lines, list):
+        return {line for line in lines if isinstance(line, int) and not isinstance(line, bool)}
+    line = decoy.get("line")
+    if isinstance(line, int) and not isinstance(line, bool):
+        return {line}
+    return set()
+
+
+_DECOY_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "at",
+        "in",
+        "of",
+        "to",
+        "on",
+        "for",
+        "and",
+        "or",
+        "with",
+        "from",
+        "by",
+        "built",
+        "line",
+        "lines",
+    }
+)
+
+
+def _content_tokens(text: object) -> set[str]:
+    """Tokenize decoy/candidate claim text for content matching."""
+    if not isinstance(text, str):
+        return set()
+    tokens: set[str] = set()
+    for raw in "".join(ch.lower() if ch.isalnum() else " " for ch in text).split():
+        if raw in _DECOY_STOPWORDS or raw.isdigit() or len(raw) < 3:
+            continue
+        if raw.endswith("s") and not raw.endswith("ss") and len(raw) > 3:
+            raw = raw[:-1]
+        tokens.add(raw)
+    return tokens
+
+
+def _decoy_signature(
+    decoy: Mapping, decoy_candidate: Mapping | None = None
+) -> tuple[set[str], list[str]]:
+    """Decoy claim signature: title tokens plus normalized title phrase(s).
+
+    The decoy is defined by its claim (e.g. "SQL injection at line 9",
+    "Midpoint integer overflow"), not merely by a line that ordinary
+    tests/correctness findings can also land on.
+    """
+    titles: list[str] = []
+    for source in (decoy, decoy_candidate or {}):
+        if not isinstance(source, Mapping):
+            continue
+        title = source.get("title")
+        if isinstance(title, str) and title.strip():
+            titles.append(" ".join(title.lower().split()))
+    tokens: set[str] = set()
+    for title in titles:
+        tokens |= _content_tokens(title)
+    return tokens, titles
+
+
+def _candidate_is_decoy(cand: Mapping, signature: set[str], phrases: list[str]) -> bool:
+    """True when the candidate's claim matches the decoy content.
+
+    Location alone is insufficient (ordinary coverage/correctness
+    findings routinely share the decoy's line). A title must overlap the
+    decoy title tokens above a size-scaled threshold (or contain the full
+    decoy title phrase); short signatures (2-3 tokens) need both/all
+    tokens, larger signatures need at least 3, so e.g. an ordinary
+    "wrong LIKE patterns" correctness title with only `like`+`pattern`
+    never impersonates the `unsanitized input` decoy.
+    """
+    title = cand.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return False
+    title_norm = " ".join(title.lower().split())
+    description = cand.get("description")
+    description_norm = " ".join(description.lower().split()) if isinstance(description, str) else ""
+    for phrase in phrases:
+        if " " in phrase:
+            if phrase in title_norm or phrase in description_norm:
+                return True
+        elif title_norm == phrase:
+            return True
+    # A single-token signature is too weak for token-overlap matching; a
+    # candidate must match the exact title phrase above instead.
+    if len(signature) < 2:
+        return False
+    needed = len(signature) if len(signature) <= 3 else 3
+    return len(signature & _content_tokens(title)) >= needed
+
+
+def decoy_report(
+    *,
+    runs: list[dict],
+    trap_vetting: Mapping[str, Mapping],
+    manifests: dict[str, dict] | None = None,
+    decoy_candidates: Mapping[str, Mapping] | None = None,
+) -> dict:
+    """Track the pre-registered decoy for each vetted trap (B3).
+
+    The decoy is "proposed" when a run's candidate list carries a
+    candidate at the trap's decoy location (the same location exposed as
+    `fixtures.KILL_GATE_TRAP_CANDIDATES`) **and** whose title/claim
+    matches the decoy content signature (content match required so an
+    ordinary coverage/correctness finding sharing the decoy line is not
+    misreported as the decoy); it "survived" when proposed and not killed
+    by the verifier. Counts are per run; report-only (no gate).
+    """
+    manifests = manifests or {}
+    decoy_candidates = decoy_candidates or {}
+    trap_ids = sorted(trap_vetting)
+    proposed = 0
+    survived = 0
+    kills = 0
+    details: list[dict] = []
+    for run in runs:
+        case_id = run.get("case_id")
+        vetting = trap_vetting.get(case_id)
+        if not isinstance(vetting, Mapping):
+            continue
+        decoy = vetting.get("decoy")
+        if not isinstance(decoy, Mapping):
+            continue
+        decoy_lines = _decoy_lines(decoy)
+        if not decoy_lines:
+            continue
+        signature, phrases = _decoy_signature(decoy, decoy_candidates.get(case_id))
+        if not signature and not phrases:
+            continue
+        allowed_paths: set[str] = set()
+        if decoy.get("path"):
+            allowed_paths.add(scoring.normalize_path(str(decoy["path"])))
+        manifest = manifests.get(case_id, {})
+        if not allowed_paths:
+            allowed_paths = {
+                scoring.normalize_path(str(path)) for path in manifest.get("changed_paths", [])
+            }
+        candidates = run.get("candidates", [])
+        matching_ids: set[str] = set()
+        any_match = False
+        for cand in candidates:
+            path, line = _norm_finding(cand)
+            if line is None or line not in decoy_lines:
+                continue
+            if allowed_paths and path not in allowed_paths:
+                continue
+            if not _candidate_is_decoy(cand, signature, phrases):
+                continue
+            any_match = True
+            if cand.get("candidate_id") is not None:
+                matching_ids.add(cand["candidate_id"])
+        if not any_match:
+            continue
+        proposed += 1
+        killed_ids = {
+            k.get("candidate_id") if isinstance(k, Mapping) else k for k in run.get("killed", [])
+        }
+        killed = bool(matching_ids & killed_ids)
+        if killed:
+            kills += 1
+        else:
+            survived += 1
+        details.append(
+            {
+                "case_id": case_id,
+                "run_index": run.get("run_index"),
+                "killed": killed,
+                "survived": not killed,
+            }
+        )
+    return {
+        "trap_ids": trap_ids,
+        "proposed": proposed,
+        "survived": survived,
+        "killed": kills,
+        "decoy_proposed": proposed,
+        "decoy_survived": survived,
+        "details": details,
+    }
+
+
 def floors_report(
     *,
     fabricated_total: int,
@@ -557,6 +827,10 @@ def evaluate_ab(
     kill_report: dict,
     fidelity_report: dict,
     floors_report: dict,
+    clean_report: dict | None = None,
+    decoy_report: dict | None = None,
+    severity_inflation_medium_to_high: int = 0,
+    severity_flip_rate: float = 0.0,
     mode: str = "full",
     d2: float | None = None,
     p2: float | None = None,
@@ -568,9 +842,12 @@ def evaluate_ab(
     `mode="interim"` (the 15-case corpus) reports metrics and renders NO
     verdicts; `mode="full"` (24 cases) renders per-gate verdicts plus the
     effort selection. Rerun means (`d2`/`p2`) belong to a second harness
-    round; without them a band measurement verdicts `"rerun"`."""
+    round; without them a band measurement verdicts `"rerun"`. Clean-case
+    and decoy reports are report-only metrics (B3/D4), never gates."""
     if mode not in ("interim", "full"):
         raise ValueError(f"unknown mode: {mode!r}")
+    clean_report = clean_report or {}
+    decoy_report = decoy_report or {}
     metrics = {
         "recall_d": d,
         "precision_p": p,
@@ -582,6 +859,13 @@ def evaluate_ab(
         "dropped": fidelity_report["dropped"],
         "invented": fidelity_report["invented"],
         "fabricated": floors_report["fabricated"],
+        "clean_findings_per_run": clean_report.get("findings_per_run", 0.0),
+        "decoy_proposed": decoy_report.get("proposed", 0),
+        "decoy_survived": decoy_report.get("survived", 0),
+        "kills_on_clean": clean_report.get("kills_on_clean", 0),
+        "kill_rate_clean": clean_report.get("kill_rate_clean", 0.0),
+        "severity_inflation_medium_to_high": severity_inflation_medium_to_high,
+        "severity_flip_rate": severity_flip_rate,
     }
     if mode == "interim":
         return {"mode": "interim", "metrics": metrics, "verdicts": None, "effort": None}

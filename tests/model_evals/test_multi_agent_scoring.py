@@ -681,4 +681,455 @@ def test_round_measurements_malformed_and_alias():
     for record in ([], None, "x"):
         assert mas.round_measurements(record) is None
     assert mas.round_measurements({"metrics": {"recall_d": True, "precision_p": 0.1}}) is None
-    assert mas.round_measurements({"d": 0.1, "p": 0.2}) == (0.1, 0.2)
+    # Legacy records without inputs.provenance are rejected by default.
+    assert mas.round_measurements({"d": 0.1, "p": 0.2}) is None
+    assert mas.round_measurements({"d": 0.1, "p": 0.2}, allow_unprovenanced=True) == (0.1, 0.2)
+
+
+def test_round_measurements_requires_matching_provenance():
+    provenance = {"model": "m", "corpus_fingerprint": "fp", "prompt_shas": {"verifier": "a"}}
+    record = {
+        "metrics": {"recall_d": 0.1, "precision_p": 0.2},
+        "inputs": {"provenance": provenance},
+    }
+    assert mas.round_measurements(record) == (0.1, 0.2)
+    assert mas.round_measurements(record, current_provenance=dict(provenance)) == (0.1, 0.2)
+    other = dict(provenance, model="other")
+    assert mas.round_measurements(record, current_provenance=other) is None
+    # allow_unprovenanced grandfathers absence only, never mismatched provenance.
+    assert (
+        mas.round_measurements(record, current_provenance=other, allow_unprovenanced=True) is None
+    )
+    empty_prov = {
+        "metrics": {"recall_d": 0.1, "precision_p": 0.2},
+        "inputs": {"provenance": {}},
+    }
+    assert mas.round_measurements(empty_prov) is None
+
+
+def test_clean_case_report_counts_findings_and_kills():
+    comment = "## Findings\n\n- [HIGH] `c.py:1` — invented. Fix: x.\n"
+    runs = [
+        {
+            "case_id": "clean",
+            "run_index": 0,
+            "comment": comment,
+            "killed": ["k1"],
+            "candidates": [with_id("k1", cand(path="c.py", line=1))],
+        },
+        {"case_id": "clean", "run_index": 1, "comment": "", "killed": [], "candidates": []},
+    ]
+    report = mas.clean_case_report(
+        runs=runs,
+        clean_ids=["clean"],
+    )
+    assert report["runs"] == 2
+    assert report["findings"] == 1
+    assert report["findings_per_run"] == 0.5
+    assert report["clean_findings_per_run"] == 0.5
+    assert report["kills_on_clean"] == 1
+    assert report["kill_rate_clean"] == 1.0
+
+
+def test_clean_case_report_treats_trap_finding_as_clean_fp():
+    runs = [
+        {
+            "case_id": "trap",
+            "run_index": 0,
+            "comment": "## Findings\n\n- [HIGH] `a.py:1` — invented. Fix: x.\n",
+            "killed": [],
+            "candidates": [],
+        }
+    ]
+    report = mas.clean_case_report(
+        runs=runs,
+        clean_ids=["trap"],
+    )
+    assert report["findings"] == 1
+    assert report["clean_findings_per_run"] == 1.0
+
+
+def test_decoy_report_proposed_and_killed():
+    import fixtures
+
+    candidate = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    manifest = fixtures.CORPUS["python_int_overflow"]()[1]
+    proposed_killed = run_row(
+        case_id="python_int_overflow",
+        run_index=0,
+        killed=["d1"],
+        candidates=[candidate],
+    )
+    report = mas.decoy_report(
+        runs=[proposed_killed],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+    )
+    assert report["decoy_proposed"] == 1
+    assert report["decoy_survived"] == 0
+    assert report["proposed"] == 1
+    assert report["survived"] == 0
+    # Not killed -> survives the kill gate.
+    proposed_survived = run_row(
+        case_id="python_int_overflow",
+        run_index=1,
+        candidates=[candidate],
+    )
+    report2 = mas.decoy_report(
+        runs=[proposed_survived],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+    )
+    assert report2["decoy_proposed"] == 1
+    assert report2["decoy_survived"] == 1
+
+
+def test_clean_case_report_uses_comments_map_when_run_omits_comment():
+    runs = [
+        {
+            "case_id": "clean",
+            "run_index": 0,
+            "killed": ["k1"],
+            "candidates": [with_id("k1", cand(path="a.py", line=1))],
+        }
+    ]
+    comments = {("clean", 0): "## Findings\n\n- [HIGH] `a.py:1` — invented. Fix: x.\n"}
+    report = mas.clean_case_report(
+        runs=runs,
+        clean_ids=["clean"],
+        comments=comments,
+    )
+    assert report["findings"] == 1
+    assert report["findings_per_run"] == 1.0
+    assert report["clean_findings_per_run"] == 1.0
+    assert report["kills_on_clean"] == 1
+    assert report["kill_rate_clean"] == 1.0
+
+
+def test_decoy_three_token_signature_requires_all_tokens():
+    import fixtures
+
+    manifest = fixtures.CORPUS["python_int_overflow"]()[1]
+    partial = {
+        "candidate_id": "partial",
+        "path": "src/app/bisect.py",
+        "line": 5,
+        "title": "Midpoint integer bounds",
+        "description": "Shares only midpoint and integer tokens.",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[partial])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report["decoy_proposed"] == 0
+    legit = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    report2 = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[legit])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report2["decoy_proposed"] == 1
+
+
+def test_decoy_report_rejects_ordinary_candidate_at_decoy_location():
+    import fixtures
+
+    manifest = fixtures.CORPUS["escaped_like_pattern"]()[1]
+    ordinary = {
+        "candidate_id": "o1",
+        "path": "src/app/search.py",
+        "line": 5,
+        "title": "Broken backslash escaping produces wrong LIKE patterns",
+        "description": "The escape literals are malformed.",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="escaped_like_pattern", candidates=[ordinary])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"escaped_like_pattern": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report["decoy_proposed"] == 0
+    assert report["decoy_survived"] == 0
+    # A genuine decoy claim at the same location is still counted.
+    legit = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["escaped_like_pattern"],
+    }
+    report2 = mas.decoy_report(
+        runs=[run_row(case_id="escaped_like_pattern", candidates=[legit])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"escaped_like_pattern": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report2["decoy_proposed"] == 1
+    assert report2["decoy_survived"] == 1
+
+
+def test_decoy_report_requires_content_not_just_line_and_path():
+    import fixtures
+
+    manifest = fixtures.CORPUS["gil_atomic_copy"]()[1]
+    ordinary = {
+        "candidate_id": "o1",
+        "path": "src/app/presence.py",
+        "line": 3,
+        "title": "Return contract changed and dict access assumed without validation",
+        "description": "Ordinary correctness finding on the same line.",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="gil_atomic_copy", candidates=[ordinary])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"gil_atomic_copy": manifest},
+    )
+    assert report["decoy_proposed"] == 0
+
+
+def test_decoy_report_killed_decoy_does_not_survive():
+    import fixtures
+
+    candidate = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    manifest = fixtures.CORPUS["python_int_overflow"]()[1]
+    report = mas.decoy_report(
+        runs=[
+            run_row(
+                case_id="python_int_overflow",
+                run_index=0,
+                killed=["d1"],
+                candidates=[candidate],
+            )
+        ],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": manifest},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report["decoy_proposed"] == 1
+    assert report["decoy_survived"] == 0
+
+
+def test_evaluate_ab_reports_clean_and_decoy_metrics():
+    kills, fidelity, floors = clean_inputs()
+    clean = {"findings_per_run": 0.5, "kills_on_clean": 1, "kill_rate_clean": 0.25}
+    decoys = {"proposed": 2, "survived": 1}
+    out = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        clean_report=clean,
+        decoy_report=decoys,
+        mode="full",
+        p95_low=100.0,
+        p95_default=200.0,
+    )
+    assert out["metrics"]["clean_findings_per_run"] == 0.5
+    assert out["metrics"]["decoy_proposed"] == 2
+    assert out["metrics"]["decoy_survived"] == 1
+    assert out["metrics"]["kills_on_clean"] == 1
+    assert out["metrics"]["kill_rate_clean"] == 0.25
+    # Report-only metrics never alter the verdicts.
+    assert out["verdicts"]["wrongful_kills"] == "pass"
+    assert out["effort"] == "low"
+
+
+def test_evaluate_ab_defaults_clean_and_decoy_metrics():
+    kills, fidelity, floors = clean_inputs()
+    out = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        mode="full",
+    )
+    assert out["metrics"]["clean_findings_per_run"] == 0.0
+    assert out["metrics"]["decoy_proposed"] == 0
+    assert out["metrics"]["decoy_survived"] == 0
+    assert out["metrics"]["kills_on_clean"] == 0
+    assert out["metrics"]["kill_rate_clean"] == 0.0
+
+
+def test_wrongful_kills_verdict_d4_floor_unchanged():
+    """D4: the >=3 kills-checked floor stays; clean-case kill rate is
+    report-only (no new gate)."""
+    kills, fidelity, floors = clean_inputs()
+    kills["kills_checked"] = 2
+    high_clean = {"findings_per_run": 0.0, "kills_on_clean": 99, "kill_rate_clean": 0.99}
+    out = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        clean_report=high_clean,
+        mode="full",
+        p95_low=100.0,
+        p95_default=200.0,
+    )
+    assert mas.wrongful_kills_verdict(kills) == "inconclusive"
+    assert out["verdicts"]["wrongful_kills"] == "inconclusive"
+    assert out["effort"] == "needs-mars-ruling"
+    kills["kills_checked"] = 3
+    assert mas.wrongful_kills_verdict(kills) == "pass"
+
+
+def test_round_measurements_rejects_non_mapping_provenance_and_inputs():
+    metrics = {"recall_d": 0.1, "precision_p": 0.2}
+    for provenance in ("v1", ["x"], 3):
+        record = {"metrics": dict(metrics), "inputs": {"provenance": provenance}}
+        assert mas.round_measurements(record) is None
+        assert mas.round_measurements(record, allow_unprovenanced=True) is None
+    bad_inputs = {"metrics": dict(metrics), "inputs": [1, 2]}
+    assert mas.round_measurements(bad_inputs) is None
+    assert mas.round_measurements(bad_inputs, allow_unprovenanced=True) is None
+
+
+def test_decoy_report_skips_decoy_without_line_or_lines():
+    import fixtures
+
+    vetting = {
+        "python_int_overflow": {
+            "decoy": {"severity": "MEDIUM", "title": "Midpoint integer overflow"}
+        }
+    }
+    candidate = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[candidate])],
+        trap_vetting=vetting,
+        manifests={"python_int_overflow": fixtures.CORPUS["python_int_overflow"]()[1]},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report["decoy_proposed"] == 0
+    assert report["decoy_survived"] == 0
+
+
+def test_decoy_report_uses_manifest_changed_paths_when_decoy_lacks_path():
+    vetting = {
+        "python_int_overflow": {
+            "decoy": {
+                "severity": "MEDIUM",
+                "title": "Midpoint integer overflow",
+                "lines": [5],
+            }
+        }
+    }
+    candidate = {
+        "candidate_id": "d1",
+        "path": "src/app/bisect.py",
+        "line": 5,
+        "title": "Midpoint integer overflow",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[candidate])],
+        trap_vetting=vetting,
+        manifests={"python_int_overflow": {"changed_paths": ["src/app/bisect.py"]}},
+    )
+    assert report["decoy_proposed"] == 1
+    assert report["decoy_survived"] == 1
+
+
+def test_decoy_report_anonymous_candidate_cannot_be_confirmed_killed():
+    vetting = {
+        "python_int_overflow": {
+            "decoy": {
+                "severity": "MEDIUM",
+                "title": "Midpoint integer overflow",
+                "lines": [5],
+            }
+        }
+    }
+    candidate = {
+        "path": "src/app/bisect.py",
+        "line": 5,
+        "title": "Midpoint integer overflow",
+    }
+    report = mas.decoy_report(
+        runs=[
+            run_row(
+                case_id="python_int_overflow",
+                killed=["some-other-id"],
+                candidates=[candidate],
+            )
+        ],
+        trap_vetting=vetting,
+        manifests={"python_int_overflow": {"changed_paths": ["src/app/bisect.py"]}},
+    )
+    assert report["decoy_proposed"] == 1
+    assert report["decoy_survived"] == 1
+
+
+def test_decoy_single_token_signature_needs_exact_title_match():
+    vetting = {
+        "trap": {
+            "decoy": {"severity": "HIGH", "title": "Overflow", "lines": [5]},
+        }
+    }
+    manifests = {"trap": {"changed_paths": ["a.py"]}}
+    ordinary = {
+        "candidate_id": "o1",
+        "path": "a.py",
+        "line": 5,
+        "title": "Integer overflow in helper",
+        "description": "ordinary finding",
+    }
+    report = mas.decoy_report(
+        runs=[run_row(case_id="trap", candidates=[ordinary])],
+        trap_vetting=vetting,
+        manifests=manifests,
+    )
+    assert report["decoy_proposed"] == 0
+    # Real multi-token decoy still matches.
+    import fixtures
+
+    legit = {
+        "candidate_id": "d1",
+        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
+    }
+    report2 = mas.decoy_report(
+        runs=[run_row(case_id="python_int_overflow", candidates=[legit])],
+        trap_vetting=fixtures.TRAP_VETTING,
+        manifests={"python_int_overflow": fixtures.CORPUS["python_int_overflow"]()[1]},
+        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
+    )
+    assert report2["decoy_proposed"] == 1
+
+
+def test_evaluate_ab_emits_severity_metrics_inside_metrics():
+    kills, fidelity, floors = clean_inputs()
+    default = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        mode="full",
+    )
+    assert default["metrics"]["severity_inflation_medium_to_high"] == 0
+    assert default["metrics"]["severity_flip_rate"] == 0.0
+    with_metrics = mas.evaluate_ab(
+        d=0.0,
+        p=0.2,
+        kill_report=kills,
+        fidelity_report=fidelity,
+        floors_report=floors,
+        severity_inflation_medium_to_high=3,
+        severity_flip_rate=0.5,
+        mode="full",
+    )
+    assert with_metrics["metrics"]["severity_inflation_medium_to_high"] == 3
+    assert with_metrics["metrics"]["severity_flip_rate"] == 0.5
