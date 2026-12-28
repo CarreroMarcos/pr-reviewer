@@ -51,7 +51,12 @@ _PATH_ONLY_RE = re.compile(
 # Anchored at the bullet description's lead phrase so a defect description
 # that merely mentions missing tests incidentally is not demoted.
 _COVERAGE_NOTE_RE = re.compile(
-    r"^(?:no tests?\b|missing tests?\b|without tests?\b|test coverage\b)",
+    r"^(?:"
+    r"(?:no|missing|without)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"|(?:lacks?|needs?)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"|test coverage\b"
+    r"|add(?:ing|s)?\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r")",
     re.IGNORECASE,
 )
 # In-body line references (`(line 8)`, `line 8`, `lines 8-10`): matching

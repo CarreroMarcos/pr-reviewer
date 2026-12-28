@@ -231,6 +231,30 @@ def test_precision_adj_denominator_zero_matches_precision_convention() -> None:
     assert accepted_only.precision_adj == 0.0  # expected finding exists
 
 
+def test_coverage_note_broadened_lead_phrasings() -> None:
+    coverage_descriptions = (
+        "No unit tests cover this.",
+        "No integration test covers this.",
+        "Missing regression tests for this.",
+        "Lack tests for this path.",
+        "Lacks tests around this.",
+        "Need tests here.",
+        "Needs tests for this branch.",
+        "Add integration tests for this.",
+        "Adding a unit test would catch this.",
+    )
+    for description in coverage_descriptions:
+        assert _is_coverage_note(f"[LOW] `src/app/x.py:6` — {description}") is True, description
+    defect_descriptions = (
+        "SQL injection in query builder.",
+        "Missing authorization check on delete.",
+        "Needs input validation before use.",
+        "Add bounds check before indexing.",
+    )
+    for description in defect_descriptions:
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+
+
 def test_coverage_note_detection_for_loose_path_only_and_annotated_bullets() -> None:
     output = _output(
         "- [HIGH] src/app/x.py:6 — No tests cover this.",
