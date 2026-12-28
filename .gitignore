@@ -53,6 +53,11 @@ coverage.xml
 .aws-sam/
 samconfig.toml
 
+# ---- Model-eval capture artifacts (durable; capture-box-local, never tracked) ----
+/tests/model_evals/pinned_multi_agent.json
+/tests/model_evals/results/multi-checkpoint.json
+*.checkpoint.json
+
 # ---- Tooling caches ----
 .cache/
 .pip-cache/

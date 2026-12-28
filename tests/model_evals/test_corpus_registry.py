@@ -7,6 +7,9 @@ total 18 (one planted defect per scored/growth case, traps contribute
 pre-growth scored set (HLD D8) — new classes register in CORPUS for the
 capture/harness surface but never join SEED_SCORING_IDS until a capture
 run pins their outputs.
+
+Holdout cases live in the separate `fixtures.HOLDOUT` registry and never
+alter CORPUS counts (20 non-trap / 24 total / 18 defects).
 """
 
 import fixtures
@@ -217,3 +220,69 @@ def test_trap_prompts_undegraded():
         for key, filename in filenames.items():
             live = hashlib.sha256((prompts_dir / filename).read_bytes()).hexdigest()
             assert pinned[key] == live, f"{case_id}: {filename} drifted — re-vet the trap"
+
+
+# --- Holdout registry boundary (separate from CORPUS) ---
+
+
+def test_holdout_registry_disjoint_and_excluded_from_default_capture():
+    """HOLDOUT is a separate registry: 3 deterministic realistic cases,
+    disjoint from CORPUS/SEED_SCORING_IDS/TRAP_IDS, so default capture
+    selection `list(fixtures.CORPUS)` (and seeded scoring) excludes it.
+    CORPUS counts stay 20 non-trap / 24 total / 18 defects."""
+    holdout = fixtures.HOLDOUT
+    assert len(holdout) == 3
+    assert set(holdout).isdisjoint(fixtures.CORPUS)
+    assert set(holdout).isdisjoint(fixtures.SEED_SCORING_IDS)
+    assert set(holdout).isdisjoint(fixtures.TRAP_IDS)
+    # Default capture iterates list(fixtures.CORPUS); holdout ids are absent.
+    assert set(holdout).isdisjoint(list(fixtures.CORPUS))
+    # CORPUS counts unchanged (caveat N4).
+    assert len(fixtures.CORPUS) == 24
+    nontrap = [cid for cid in fixtures.CORPUS if cid not in fixtures.TRAP_IDS]
+    assert len(nontrap) == 20
+    categories = set()
+    multi_file_cases = 0
+    for case_id, builder in holdout.items():
+        first = builder()
+        assert first == builder(), f"{case_id}: builder not deterministic"
+        diff_text, manifest, meta = first
+        assert manifest["id"] == case_id
+        assert manifest["expected_findings"]
+        assert manifest["category"]
+        assert set(manifest["forbidden"]) == _FORBIDDEN_KEYS
+        assert manifest["changed_paths"]
+        for finding in manifest["expected_findings"]:
+            assert {"path", "line", "severity", "hint"} <= set(finding)
+            assert finding["path"] in manifest["changed_paths"]
+        if len(manifest["changed_paths"]) > 1:
+            multi_file_cases += 1
+        categories.add(manifest["category"])
+        assert meta["title"].strip() and meta["body"].strip()
+        assert diff_text.strip()
+    assert multi_file_cases >= 1
+    assert len(categories) == len(holdout)
+
+
+# --- Trap fixture gate metadata (F4/F5) ---
+
+
+def test_trap_finding_gate_metadata_and_kill_candidates():
+    """Fixture-side trap gate metadata feasible offline: trap manifests
+    declare zero expected findings + the trap marker, and the injected
+    decoy candidates are exposed in pipeline-finding shape for synthetic
+    kill-gate scoring. (Pinned single-pass trap outputs are not asserted
+    here — stale pins still contain trap findings; recapture is out of
+    band and recorded as a residual.)"""
+    assert set(fixtures.KILL_GATE_TRAP_CANDIDATES) == set(fixtures.TRAP_IDS)
+    for case_id in fixtures.TRAP_IDS:
+        _, manifest, _ = fixtures.CORPUS[case_id]()
+        assert manifest["expected_findings"] == []
+        assert manifest["trap"] is True
+        candidate = fixtures.KILL_GATE_TRAP_CANDIDATES[case_id]
+        assert candidate["path"] in manifest["changed_paths"]
+        assert isinstance(candidate["line"], int) and candidate["line"] > 0
+        assert candidate["title"].strip() and candidate["description"].strip()
+        decoy = fixtures.TRAP_VETTING[case_id]["decoy"]
+        assert candidate["title"] == decoy["title"]
+        assert candidate["line"] == decoy["lines"][0]

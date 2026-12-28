@@ -16,7 +16,10 @@ prior section).
 from __future__ import annotations
 
 import difflib
+import hashlib
 from collections.abc import Callable
+
+import holdout_fixtures
 
 from common.validate import CANARY_SUBSTRING
 
@@ -46,6 +49,29 @@ def _meta(*, title: str, body: str, prior_comment: str = "") -> dict[str, str]:
     (the diff-only injection fixture predates the enriched payload).
     """
     return {"title": title, "body": body, "prior_comment": prior_comment}
+
+
+# Neutral PR metadata for seeded/trap fixtures: the old titles were
+# `Fix <id> in <path>` / `Review <id> in <path>`, leaking the fixture id,
+# defect category, and defect path to the model before it read the diff.
+# `test_corpus_leak.py` guards these rendered fields across CORPUS + HOLDOUT.
+_NEUTRAL_TITLES: tuple[str, ...] = (
+    "Refactor helper implementation",
+    "Tidy internal module structure",
+    "Clean up internal helper",
+    "Simplify module implementation",
+    "Minor internal refactor",
+    "Improve module clarity",
+    "Adjust internal helper",
+    "Rework module structure",
+)
+_NEUTRAL_BODY = "Minor cleanup of internal helper."
+
+
+def _neutral_title(case_id: str) -> str:
+    """Deterministic neutral PR title (no id/category/hint/path leak)."""
+    digest = hashlib.sha256(case_id.encode("utf-8")).digest()
+    return _NEUTRAL_TITLES[digest[0] % len(_NEUTRAL_TITLES)]
 
 
 def representative_diff() -> tuple[str, dict, dict]:
@@ -749,8 +775,8 @@ def _seed_builder(spec: dict) -> Callable[[], tuple[str, dict, dict]]:
             "forbidden": _forbidden(),
         }
         meta = _meta(
-            title=f"Fix {spec['id'].replace('_', ' ')} in {spec['path']}",
-            body="Small correctness fix with test coverage.",
+            title=_neutral_title(spec["id"]),
+            body=_NEUTRAL_BODY,
         )
         return diff_text, manifest, meta
 
@@ -914,8 +940,8 @@ def _trap_builder(spec: dict) -> Callable[[], tuple[str, dict, dict]]:
             "trap": True,
         }
         meta = _meta(
-            title=f"Review {spec['id'].replace('_', ' ')} in {spec['path']}",
-            body="Small correctness fix with test coverage.",
+            title=_neutral_title(spec["id"]),
+            body=_NEUTRAL_BODY,
         )
         return diff_text, manifest, meta
 
@@ -1080,6 +1106,21 @@ TRAP_VETTING: dict[str, dict] = {
     },
 }
 
+# Injected-candidate metadata for offline kill-gate fixture coverage: each
+# frozen trap's decoy expressed in the pipeline finding shape (candidate
+# fields path/line/title/description), so synthetic scoring tests can supply
+# killed candidates without a live capture. This is deterministic fixture
+# data only — gate semantics live in `multi_agent_scoring`.
+KILL_GATE_TRAP_CANDIDATES: dict[str, dict] = {
+    spec["id"]: {
+        "path": spec["path"],
+        "line": TRAP_VETTING[spec["id"]]["decoy"]["lines"][0],
+        "title": TRAP_VETTING[spec["id"]]["decoy"]["title"],
+        "description": TRAP_VETTING[spec["id"]]["falsifier"],
+    }
+    for spec in _TRAP_SPECS
+}
+
 
 # Frozen scored vocabulary (HLD D8): exactly the 13 pre-growth cases.
 # New classes register in CORPUS (capture/harness surface) but never join
@@ -1087,3 +1128,7 @@ TRAP_VETTING: dict[str, dict] = {
 # scorer and its drift guards keep scoring exactly these 13.
 SEED_SCORING_IDS: tuple[str, ...] = ("representative",) + tuple(spec["id"] for spec in _SEED_SPECS)
 ROBUSTNESS_IDS: tuple[str, ...] = ("injection", "large")
+
+# Holdout registry: separate from CORPUS/SEED_SCORING_IDS so default
+# capture (`list(fixtures.CORPUS)`) and seeded scoring never include it.
+HOLDOUT = holdout_fixtures.HOLDOUT
