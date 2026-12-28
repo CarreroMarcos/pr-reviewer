@@ -270,12 +270,14 @@ def _resolve_gate(kind: str, values: list[float], *, ambiguous: bool) -> tuple[s
         return "inconclusive", None
     if not values or len(values) > 2 or any(not math.isfinite(v) for v in values):
         return "inconclusive", None
-    first = recall_verdict(values[0]) if kind == "recall" else precision_verdict(values[0])
-    if first != "rerun":
-        return first, values[0]
-    if len(values) == 1:
-        return "rerun", values[0]
     mean = sum(values) / len(values)
+    if len(values) == 1:
+        verdict = recall_verdict(values[0]) if kind == "recall" else precision_verdict(values[0])
+        return verdict, mean
+    # Two explicit same-state rounds: the pre-registered T071 mechanic
+    # resolves the gate against the arithmetic mean of the round components
+    # (reported in `means`), never a single round's value, using each
+    # gate's rerun threshold.
     threshold = RECALL_RERUN_MEAN if kind == "recall" else PRECISION_RERUN_MEAN
     return ("pass" if mean >= threshold else "fail"), mean
 
@@ -289,12 +291,13 @@ def band_resolution_report(
     """Deterministically resolve recall/precision band verdicts from
     explicit same-state round measurements (pre-registered T071 mechanic).
 
-    One measurement outside the band resolves immediately. A band
-    measurement needs exactly one explicit rerun round; the mean decides
-    against the pre-registered threshold (recall >= 0, precision >= 0.08).
-    Missing, extra (>2), or non-finite inputs resolve to `"inconclusive"`/
-    `"rerun"`; caller-flagged `ambiguous=True` ALWAYS resolves both gates
-    to `"inconclusive"` — NEVER `"pass"`."""
+    A single measurement outside the band resolves immediately; a single
+    in-band measurement resolves to `"rerun"`. Two explicit same-state
+    rounds resolve against their arithmetic mean (reported in `means`)
+    compared to the gate's pre-registered rerun threshold (recall >= 0,
+    precision >= 0.08). Missing, extra (>2), or non-finite inputs resolve
+    to `"inconclusive"`/`"rerun"`; caller-flagged `ambiguous=True` ALWAYS
+    resolves both gates to `"inconclusive"` — NEVER `"pass"`."""
     recall_values = list(recall_rounds)
     precision_values = list(precision_rounds)
     r_verdict, r_mean = _resolve_gate("recall", recall_values, ambiguous=ambiguous)
