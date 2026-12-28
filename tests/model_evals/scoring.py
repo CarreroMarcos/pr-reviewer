@@ -38,14 +38,83 @@ _LOOSE_LOCATION_RE = re.compile(
 # `:LINE` anchor (e.g. `src/app/worker.py`). Additive diagnostic only —
 # such bullets still count as `unparsable` and can never produce a hit
 # (adversary M3: do NOT loosen the anchor parser to accept bare paths).
-# Path-like means a directory slash OR a plausible file extension, so
-# dotted code identifiers (`os.path.join`, `dict.get`) are NOT paths.
+# Path-like means a directory slash, a plausible file extension, a dotfile
+# (`.env`, `.gitignore`), or a well-known extensionless filename (`Makefile`,
+# `Dockerfile`, `CODEOWNERS`), so dotted code identifiers (`os.path.join`,
+# `dict.get`) are NOT paths.
 _PATH_ONLY_RE = re.compile(
     r"^(?:/?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+"
     r"|/?[A-Za-z0-9_.-]+\.(?:py|md|json|ya?ml|toml|txt|js|jsx|ts|tsx|sh|tf|cfg|ini"
     r"|sql|html|css|lock|env|proto|go|rs|java|rb))$",
     re.IGNORECASE,
 )
+# Recognized dotfiles only, so leading-dot code identifiers (`.get`,
+# `.append`, `.items`) are not misclassified as repository paths.
+_DOTFILES = frozenset(
+    {
+        ".babelrc",
+        ".browserslistrc",
+        ".dockerignore",
+        ".editorconfig",
+        ".env",
+        ".env.local",
+        ".eslintignore",
+        ".eslintrc",
+        ".flake8",
+        ".gitattributes",
+        ".gitignore",
+        ".gitmodules",
+        ".npmrc",
+        ".nvmrc",
+        ".pre-commit-config.yaml",
+        ".prettierignore",
+        ".prettierrc",
+        ".pylintrc",
+        ".python-version",
+        ".rubocop.yml",
+        ".ruff.toml",
+        ".tool-versions",
+        ".yamllint",
+    }
+)
+# Distinctive `*file` basenames are unambiguous even case-insensitively.
+_EXTENSIONLESS_FILES = frozenset(
+    {
+        "brewfile",
+        "caddyfile",
+        "containerfile",
+        "dockerfile",
+        "earthfile",
+        "gemfile",
+        "jenkinsfile",
+        "justfile",
+        "makefile",
+        "procfile",
+        "rakefile",
+        "skaffoldfile",
+        "taskfile",
+        "tiltfile",
+        "vagrantfile",
+    }
+)
+# Conventional metadata paths stay case-sensitive so ordinary lowercase code
+# identifiers (e.g. `license`, `security`) are not misclassified as paths.
+_UPPERCASE_PATH_FILES = frozenset(
+    {
+        "AUTHORS",
+        "CHANGELOG",
+        "CODEOWNERS",
+        "CONTRIBUTORS",
+        "COPYING",
+        "LICENSE",
+        "LICENCE",
+        "NOTICE",
+        "OWNERS",
+        "README",
+        "SECURITY",
+    }
+)
+
 # Tests-coverage/annotation bullets (r7 adjudication) must not outrank the
 # actual defect bullet just because they sit closer to the expected line.
 # Anchored at the bullet description's lead phrase so a defect description
@@ -175,7 +244,9 @@ def _is_path_only(body: str) -> bool:
     for token in _BACKTICK_RE.findall(body):
         if ":" in token:
             continue
-        if _PATH_ONLY_RE.match(token):
+        if _PATH_ONLY_RE.match(token) or token in _DOTFILES:
+            return True
+        if token.lower() in _EXTENSIONLESS_FILES or token in _UPPERCASE_PATH_FILES:
             return True
     return False
 
