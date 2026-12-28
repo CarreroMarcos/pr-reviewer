@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -67,6 +68,7 @@ def build_result(
     base: dict,
     *,
     prior_rounds: list[dict] | None = None,
+    prior_round_inputs: list[dict] | None = None,
 ) -> dict:
     """Score the pin + baseline into the deterministic exit report.
 
@@ -75,10 +77,20 @@ def build_result(
     on the pin or prior round records is ignored: only measured deltas
     count, and a missing/ambiguous round never resolves a gate to `pass`.
     """
-    cases = pin.get("cases") or {}
+    if not isinstance(pin, Mapping):
+        raise SystemExit("pin root is not a mapping — refusing to emit a vacuous report")
+    cases = pin.get("cases")
+    if not isinstance(cases, Mapping):
+        raise SystemExit(
+            f"pin cases is not a mapping (got {type(cases).__name__})"
+            " — refusing to emit a vacuous report"
+        )
     if not cases:
         raise SystemExit("pin has no cases to score — refusing to emit a vacuous report")
-    runs_per_case = pin.get("meta", {}).get("runs_per_case")
+    meta = pin.get("meta")
+    if not isinstance(meta, Mapping):
+        raise SystemExit("pin meta missing or not a mapping — cannot compute subtle_expected")
+    runs_per_case = meta.get("runs_per_case")
     if not isinstance(runs_per_case, int) or isinstance(runs_per_case, bool) or runs_per_case < 1:
         raise SystemExit("pin meta.runs_per_case missing/invalid — cannot compute subtle_expected")
 
@@ -201,6 +213,15 @@ def build_result(
         )
 
     prior_rounds = list(prior_rounds or [])
+    if prior_round_inputs is None:
+        prior_round_inputs = [{"path": None, "sha256": None} for _ in prior_rounds]
+    else:
+        prior_round_inputs = list(prior_round_inputs)
+        if len(prior_round_inputs) != len(prior_rounds):
+            raise SystemExit(
+                f"prior_round_inputs has {len(prior_round_inputs)} record(s) but "
+                f"prior_rounds has {len(prior_rounds)} — refusing unpaired inputs"
+            )
     measured = [mas.round_measurements(record) for record in prior_rounds]
     prior_ambiguous = any(m is None for m in measured) or len(measured) > 1
     d2 = p2 = None
@@ -249,8 +270,9 @@ def build_result(
         "baseline_cases": len(base["cases"]),
         "d2_p2": [d2, p2] if d2 is not None and p2 is not None else None,
         "prior_rounds": len(prior_rounds),
+        "prior_round_inputs": prior_round_inputs,
         "resolution_ambiguous": prior_ambiguous,
-        "multi_arm_effort": pin.get("meta", {}).get("effort"),
+        "multi_arm_effort": meta.get("effort"),
         "kills_checked": kill.get("kills_checked"),
         "subtle_checked": kill.get("subtle_checked"),
         "subtle_expected": kill.get("subtle_expected"),
@@ -264,6 +286,20 @@ def build_result(
         "floors": floors,
     }
     return result
+
+
+def _repo_relative_path(path: Path | str) -> str | None:
+    """Normalized POSIX path relative to the repo root, or None when the
+    input lies outside the repo.
+
+    Recorded `prior_round_inputs[].path` is informational/optional — the
+    input `sha256` is the provenance identity — so paths outside the repo
+    (which would leak local filesystem layout into committed reports) are
+    omitted rather than echoed verbatim."""
+    resolved = Path(path).resolve()
+    if not resolved.is_relative_to(_ROOT):
+        return None
+    return resolved.relative_to(_ROOT).as_posix()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -286,8 +322,34 @@ def main(argv: list[str] | None = None) -> None:
         pin = json.load(f)
     with open(BASE) as f:
         base = json.load(f)
-    prior_rounds = [json.loads(Path(path).read_text()) for path in args.prior_round]
-    result = build_result(pin, base, prior_rounds=prior_rounds)
+    prior_rounds = []
+    prior_round_inputs = []
+    for path in args.prior_round:
+        try:
+            raw = Path(path).read_bytes()
+        except OSError as exc:
+            raise SystemExit(f"--prior-round {path}: cannot read input ({exc})") from exc
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"--prior-round {path}: malformed JSON ({exc})") from exc
+        if not isinstance(record, Mapping):
+            raise SystemExit(
+                f"--prior-round {path}: JSON root must be a mapping/object, "
+                f"got {type(record).__name__}"
+            )
+        prior_rounds.append(record)
+        # `path` is informational/optional: repo-relative when inside the
+        # repo, None otherwise (sha256 remains the provenance identity).
+        prior_round_inputs.append(
+            {
+                "path": _repo_relative_path(path),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        )
+    result = build_result(
+        pin, base, prior_rounds=prior_rounds, prior_round_inputs=prior_round_inputs
+    )
     OUT.parent.mkdir(parents=True, exist_ok=True)
     with open(OUT, "w") as f:
         json.dump(result, f, indent=1, default=str)

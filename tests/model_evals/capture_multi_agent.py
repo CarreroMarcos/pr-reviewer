@@ -259,6 +259,12 @@ def _assert_resume_compatible(prior, current: dict) -> None:
     prior_meta = prior.get("meta") if isinstance(prior, Mapping) else None
     if not isinstance(prior_meta, Mapping):
         raise SystemExit("refusing --resume: prior pin has no meta mapping — start a new pin")
+    prior_invocations = prior_meta.get("invocations", [])
+    if not isinstance(prior_invocations, list):
+        raise SystemExit(
+            "refusing --resume: prior pin meta.invocations is not a list "
+            f"(got {type(prior_invocations).__name__}) — start a new pin instead"
+        )
     prior_shas = _normalize_prompt_shas(prior_meta.get("prompt_shas"))
     current_shas = _normalize_prompt_shas(current.get("prompt_shas"))
     if prior_shas is None or current_shas is None or prior_shas != current_shas:
@@ -303,19 +309,35 @@ def _assert_resume_compatible(prior, current: dict) -> None:
             "start a new pin instead"
         )
     current_case_ids = current.get("cases") or []
-    prior_cases = prior.get("cases")
-    if isinstance(prior_cases, Mapping):
-        for case_id, record in prior_cases.items():
-            if case_id in current_case_ids:
-                continue
-            runs = record.get("runs") if isinstance(record, Mapping) else None
-            if isinstance(runs, list) and runs and len(runs) != current_runs:
-                raise SystemExit(
-                    "refusing --resume: prior case "
-                    f"{case_id!r} has {len(runs)} stored run(s) != requested --runs "
-                    f"{current_runs} and is not in the current --cases to top up — "
-                    "start a new pin or include the case in --cases"
-                )
+    prior_cases = prior.get("cases", {})
+    if not isinstance(prior_cases, Mapping):
+        raise SystemExit(
+            "refusing --resume: prior pin cases is not a mapping "
+            f"(got {type(prior_cases).__name__}) — start a new pin instead"
+        )
+    for case_id, record in prior_cases.items():
+        if not isinstance(record, Mapping):
+            raise SystemExit(
+                "refusing --resume: prior case "
+                f"{case_id!r} record is not a mapping "
+                f"(got {type(record).__name__}) — start a new pin instead"
+            )
+        runs = record.get("runs")
+        if not isinstance(runs, list):
+            raise SystemExit(
+                "refusing --resume: prior case "
+                f"{case_id!r} runs is not a list "
+                f"(got {type(runs).__name__}) — start a new pin instead"
+            )
+        if case_id in current_case_ids:
+            continue
+        if len(runs) != current_runs:
+            raise SystemExit(
+                "refusing --resume: prior case "
+                f"{case_id!r} has {len(runs)} stored run(s) != requested --runs "
+                f"{current_runs} and is not in the current --cases to top up — "
+                "start a new pin or include the case in --cases"
+            )
 
 
 def extract_candidates(system_prompt: str) -> list[dict]:
@@ -821,6 +843,13 @@ def main(
         "fanout_concurrency": cfg.fanout_concurrency,
         "captured_at": datetime.datetime.now(datetime.UTC).isoformat(),
     }
+    prior_meta = prior.get("meta") if isinstance(prior, Mapping) else None
+    prior_invocations = prior_meta.get("invocations", []) if isinstance(prior_meta, Mapping) else []
+    if not isinstance(prior_invocations, list):
+        raise SystemExit(
+            "refusing --resume: prior pin meta.invocations is not a list "
+            f"(got {type(prior_invocations).__name__}) — start a new pin instead"
+        )
     pinned = {
         "meta": {
             "effort": args.effort,
@@ -833,7 +862,7 @@ def main(
             "wall_s": round(wall_s, 1),
             "wall_clock_note": wall_claim(wall_s, cfg.fanout_concurrency, stats["runs_completed"]),
             "captured_at": datetime.datetime.now(datetime.UTC).isoformat(),
-            "invocations": list(prior.get("meta", {}).get("invocations", [])) + [invocation],
+            "invocations": list(prior_invocations) + [invocation],
         },
         "cases": merged,
     }
