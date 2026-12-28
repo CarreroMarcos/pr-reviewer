@@ -399,6 +399,28 @@ def test_cites_diff_quote_accepts_added_line_starting_with_double_plus():
     assert fanout_mod._cites_diff_quote("`+++ b/foo.py` is a header", diff) is False
 
 
+def test_cites_diff_quote_accepts_content_starting_with_plus():
+    diff = (
+        "diff --git a/foo.py b/foo.py\n"
+        "--- a/foo.py\n"
+        "+++ b/foo.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+    + total = a + b\n"
+        "++ p\n"
+    )
+    # Content line `+ total = a + b` and short `+ p` are quoted verbatim.
+    assert fanout_mod._cites_diff_quote("`+ total = a + b` proves it", diff) is True
+    assert fanout_mod._cites_diff_quote("`+ p` proves it", diff) is True
+    # A quote carrying the raw diff marker still matches via fallback.
+    assert fanout_mod._cites_diff_quote("`++ total = a + b` is added", diff) is True
+    assert fanout_mod._cites_diff_quote("`++ p` is added", diff) is True
+    # Metadata/headers and hunk headers remain rejected.
+    assert fanout_mod._cites_diff_quote("`+++ b/foo.py` is a header", diff) is False
+    assert fanout_mod._cites_diff_quote("`--- a/foo.py` is a header", diff) is False
+    assert fanout_mod._cites_diff_quote("`diff --git a/foo.py b/foo.py`", diff) is False
+    assert fanout_mod._cites_diff_quote("`@@ -1,2 +1,4 @@`", diff) is False
+
+
 def test_cites_diff_quote_multifile_diff_metadata_and_second_hunk():
     diff = (
         "diff --git a/one.py b/one.py\n"

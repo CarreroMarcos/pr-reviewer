@@ -496,27 +496,38 @@ def _leading_code_span(text: str) -> str | None:
     return rest[: close.start()]
 
 
-def _cites_diff_quote(text: str, diff_text: str) -> bool:
-    """True iff `text` OPENS (first non-whitespace content) with a
-    balanced backticked code span whose whitespace-normalized content
-    matches an added or context diff content line, or is a meaningful
-    substring (>= 4 non-space chars) of such a line. Diff metadata,
-    hunk headers, removed (`-`) lines and trivial tokens never satisfy
-    the gate."""
-    span = _leading_code_span(text)
-    if span is None:
-        return False
-    quote = _WHITESPACE_RE.sub(" ", span).strip()
-    if quote.startswith("+"):
-        quote = _WHITESPACE_RE.sub(" ", quote[1:]).strip()
-    if not quote:
-        return False
-    lines = _diff_content_lines(diff_text)
+def _quote_matches_lines(quote: str, lines: list[str]) -> bool:
     if quote in lines:
         return True
     if len(_WHITESPACE_RE.sub("", quote)) < 4:
         return False
     return any(quote in line for line in lines)
+
+
+def _cites_diff_quote(text: str, diff_text: str) -> bool:
+    """True iff `text` OPENS (first non-whitespace content) with a
+    balanced backticked code span whose whitespace-normalized content
+    matches an added or context diff content line, or is a meaningful
+    substring (>= 4 non-space chars) of such a line. The verbatim span
+    is tried FIRST (so content that itself starts with `+` matches
+    exactly); only when the verbatim form matches nothing is a single
+    leading `+` diff marker stripped and retried. Diff metadata, hunk
+    headers, removed (`-`) lines and trivial tokens never satisfy the
+    gate."""
+    span = _leading_code_span(text)
+    if span is None:
+        return False
+    quote = _WHITESPACE_RE.sub(" ", span).strip()
+    if not quote:
+        return False
+    lines = _diff_content_lines(diff_text)
+    if _quote_matches_lines(quote, lines):
+        return True
+    if quote.startswith("+"):
+        stripped = _WHITESPACE_RE.sub(" ", quote[1:]).strip()
+        if stripped and _quote_matches_lines(stripped, lines):
+            return True
+    return False
 
 
 _VERIFIED_FIELDS = frozenset(
