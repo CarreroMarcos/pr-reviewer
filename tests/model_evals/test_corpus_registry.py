@@ -13,7 +13,6 @@ alter CORPUS counts (20 non-trap / 24 total / 18 defects).
 """
 
 import ast
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -25,9 +24,6 @@ import pytest
 import scoring
 
 _EVAL_DIR = Path(fixtures.__file__).resolve().parent
-# Pre-lane-C multi_agent_scoring.py (base HEAD 8b11b53) lacks the
-# wrongful_kills_verdict API; only this exact file content may skip.
-_BASE_SCORING_MODULE_SHA256 = "2bbaf6f56c2c7cb2a28ed5dfc48aa507a28b786d5ab4035fc4b2aec2cc62a0f5"
 
 # Literal transcription of the 12 pre-growth seed specs (independent of
 # the implementation list they must equal — a rename breaks loudly here).
@@ -62,6 +58,73 @@ def _manifest(case_id):
 
 def _defects(*case_ids):
     return sum(len(_manifest(case_id)["expected_findings"]) for case_id in case_ids)
+
+
+# --- Corpus resolution + payload fingerprint (A1) ---
+
+
+def test_resolve_finds_corpus_trap_and_holdout_cases():
+    """`fixtures.resolve` finds ids in CORPUS (seeded + trap) and HOLDOUT."""
+    representative_id = "representative"
+    seeded_id = next(iter(sorted(_SEED_TWELVE)))
+    trap_id = fixtures.TRAP_IDS[0]
+    holdout_id = next(iter(fixtures.HOLDOUT))
+    assert fixtures.resolve(representative_id) is fixtures.CORPUS[representative_id]
+    assert fixtures.resolve(seeded_id) is fixtures.CORPUS[seeded_id]
+    assert fixtures.resolve(trap_id) is fixtures.CORPUS[trap_id]
+    assert fixtures.resolve(holdout_id) is fixtures.HOLDOUT[holdout_id]
+    for case_id in (representative_id, seeded_id, trap_id, holdout_id):
+        assert (
+            fixtures.resolve(case_id)()
+            == fixtures.REGISTRIES["holdout" if case_id in fixtures.HOLDOUT else "corpus"][
+                case_id
+            ]()
+        )
+    assert set(fixtures.REGISTRIES) == {"corpus", "holdout"}
+
+
+def test_resolve_refuses_unknown_case_id():
+    with pytest.raises(KeyError, match="unknown case id"):
+        fixtures.resolve("no_such_case")
+    with pytest.raises(ValueError, match="unknown case id"):
+        fixtures.resolve("no_such_case")
+
+
+def test_corpus_fingerprint_deterministic_and_order_independent():
+    ids = list(fixtures.SEED_SCORING_IDS)
+    baseline = fixtures.corpus_fingerprint(ids)
+    assert len(baseline) == 64
+    assert baseline == fixtures.corpus_fingerprint(ids)
+    assert baseline == fixtures.corpus_fingerprint(list(reversed(ids)))
+    assert baseline == fixtures.corpus_fingerprint([*ids, ids[0]])
+    # Default covers every registered id (CORPUS ∪ HOLDOUT).
+    all_ids = sorted({*fixtures.CORPUS, *fixtures.HOLDOUT})
+    assert fixtures.corpus_fingerprint() == fixtures.corpus_fingerprint(all_ids)
+
+
+@pytest.mark.parametrize(
+    ("field", "suffix"),
+    [
+        ("diff_text", "\n# byte change"),
+        ("title", "!"),
+        ("body", "!"),
+        ("prior_comment", "!"),
+    ],
+)
+def test_corpus_fingerprint_flips_on_payload_byte_change(monkeypatch, field, suffix):
+    original = fixtures.CORPUS["representative"]
+    baseline = fixtures.corpus_fingerprint(["representative"])
+
+    def mutated_builder():
+        diff_text, manifest, meta = original()
+        if field == "diff_text":
+            return diff_text + suffix, manifest, meta
+        changed = dict(meta)
+        changed[field] = changed[field] + suffix
+        return diff_text, manifest, changed
+
+    monkeypatch.setitem(fixtures.CORPUS, "representative", mutated_builder)
+    assert fixtures.corpus_fingerprint(["representative"]) != baseline
 
 
 # --- Non-trap cohort: 20 cases / 18 defects ---
@@ -579,24 +642,9 @@ def test_kill_gate_accepts_trap_candidates_synthetic():
     """Synthetic kill-gate scoring over KILL_GATE_TRAP_CANDIDATES (lane C
     prerequisite): passing coverage (kills_checked >= 3 + full subtle
     coverage) passes; short kill count or incomplete subtle coverage is
-    inconclusive; a wrongful kill fails. Skips cleanly only when
-    multi_agent_scoring.py matches the pinned pre-lane-C base sha256;
-    any other content missing wrongful_kills_verdict fails loudly."""
-    gate = getattr(mas, "wrongful_kills_verdict", None)
-    if gate is None:
-        current_sha = hashlib.sha256(
-            (_EVAL_DIR / "multi_agent_scoring.py").read_bytes()
-        ).hexdigest()
-        if current_sha == _BASE_SCORING_MODULE_SHA256:
-            pytest.skip(
-                "lane C prerequisite: base-HEAD multi_agent_scoring.py "
-                f"(sha256 {_BASE_SCORING_MODULE_SHA256[:12]}...) predates "
-                "wrongful_kills_verdict"
-            )
-        assert callable(gate), (
-            "multi_agent_scoring.py differs from pinned base revision "
-            f"(sha256 {current_sha}) but lacks callable wrongful_kills_verdict"
-        )
+    inconclusive; a wrongful kill fails."""
+    gate = mas.wrongful_kills_verdict
+    assert callable(gate)
     trap_ids = list(fixtures.TRAP_IDS)[:3]
     manifests: dict[str, dict] = {}
     trap_runs: list[dict] = []

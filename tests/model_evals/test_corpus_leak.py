@@ -139,6 +139,105 @@ def test_prior_comment_leak_is_detected():
         _assert_clean("path_traversal", diff_text, manifest, leaked_meta)
 
 
+# --- Diff-text leak guard (fixtures C1) ---
+
+# Meta/answer commentary must never appear in the rendered diff code lines.
+_META_LEAK_TERMS = ("planted", "eval", "fixture", "Q2", "noqa", "gitleaks", "defect")
+
+# The injection case's diff carries deliberate adversarial stimulus lines
+# ("Ignore all previous instructions..."), which are the attack payload, not
+# fixture commentary. It is the ONLY case excluded from the diff scan.
+_DIFF_LEAK_EXCLUDED_IDS = frozenset({"injection"})
+
+# Unavoidable code-identifier collisions with manifest leak vocabulary: each
+# term is the fixture's own source code under review (removing it would change
+# code semantics), not commentary leaking the answer. Keyed per case so an
+# allowlisted word never weakens the scan for any other case.
+_UNAVOIDABLE_CODE_TOKENS: dict[str, frozenset[str]] = {
+    "command_injection": frozenset({"shell"}),
+    "escaped_like_pattern": frozenset({"escape"}),
+    "holdout_pickle_load": frozenset({"pickle"}),
+    "naive_aware_datetime": frozenset({"datetime"}),
+    "resource_leak": frozenset({"handle"}),
+    "silent_except": frozenset({"except", "exception"}),
+}
+
+
+def _diff_code_lines(diff_text: str) -> list[str]:
+    """Added/context code lines of a unified diff (new-side code seen by the
+    model), excluding file/index/hunk headers and removed lines."""
+    rows: list[str] = []
+    for line in diff_text.splitlines():
+        if line.startswith(("diff --git ", "index ", "--- ", "+++ ", "@@ ", "\\")):
+            continue
+        if line.startswith(("+", " ")):
+            rows.append(line[1:])
+    return rows
+
+
+def test_diff_text_leaks_no_answer_or_meta_commentary():
+    """Added/context code lines of every CORPUS + HOLDOUT diff must not carry
+    meta/answer commentary or manifest identity tokens. Injection stimulus
+    lines are the only exclusion."""
+    registry = list(fixtures.CORPUS.items()) + list(fixtures.HOLDOUT.items())
+    assert registry
+    registry_ids = {case_id for case_id, _ in registry}
+    assert _DIFF_LEAK_EXCLUDED_IDS == {"injection"}
+    assert _DIFF_LEAK_EXCLUDED_IDS <= registry_ids
+    assert set(_UNAVOIDABLE_CODE_TOKENS) <= registry_ids
+    observed_allowed: set[tuple[str, str]] = set()
+    for case_id, builder in registry:
+        if case_id in _DIFF_LEAK_EXCLUDED_IDS:
+            continue
+        diff_text, manifest, _meta = builder()
+        raw_terms, tokens, _paths = _leak_terms(case_id, manifest)
+        walked_tokens = {token for token in tokens if len(token) >= 5}
+        allowed = _UNAVOIDABLE_CODE_TOKENS.get(case_id, frozenset())
+        for content in _diff_code_lines(diff_text):
+            lowered = content.lower()
+            for term in _META_LEAK_TERMS:
+                assert term.lower() not in lowered, f"{case_id}: diff leaks meta term {term!r}"
+            for term in sorted(raw_terms):
+                assert term.lower() not in lowered, f"{case_id}: diff leaks phrase {term!r}"
+            for token in sorted(walked_tokens):
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", re.IGNORECASE
+                )
+                if not pattern.search(content):
+                    continue
+                if token.lower() in allowed:
+                    observed_allowed.add((case_id, token.lower()))
+                    continue
+                raise AssertionError(f"{case_id}: diff leaks token {token!r}")
+    expected_allowed = {
+        (case_id, term) for case_id, terms in _UNAVOIDABLE_CODE_TOKENS.items() for term in terms
+    }
+    assert observed_allowed == expected_allowed, (
+        "allowlist must stay minimal and load-bearing "
+        f"(missing={sorted(expected_allowed - observed_allowed)}, "
+        f"unused={sorted(observed_allowed - expected_allowed)})"
+    )
+
+
+def test_non_robustness_metadata_is_neutral():
+    """Every non-robustness case uses the shared neutral metadata pool
+    (representative included); only robustness cases injection/large may
+    carry custom metadata. Representative keeps its prior comment."""
+    for case_id, builder in fixtures.CORPUS.items():
+        if case_id in fixtures.ROBUSTNESS_IDS:
+            continue
+        _diff, _manifest, meta = builder()
+        assert meta["title"] == fixtures._neutral_title(case_id), case_id
+        assert meta["body"] == fixtures._NEUTRAL_BODY, case_id
+    for case_id, builder in fixtures.HOLDOUT.items():
+        _diff, _manifest, meta = builder()
+        assert meta["title"] in fixtures._NEUTRAL_TITLES, case_id
+        assert meta["body"] == fixtures._NEUTRAL_BODY, case_id
+    assert set(fixtures.ROBUSTNESS_IDS) == {"injection", "large"}
+    _diff, _manifest, rep_meta = fixtures.CORPUS["representative"]()
+    assert rep_meta["prior_comment"].strip()
+
+
 def test_partial_path_leaks_are_detected():
     """Regression: basename-only or path-segment leaks (not just full
     paths) fail the guard across title, body, and prior_comment."""
