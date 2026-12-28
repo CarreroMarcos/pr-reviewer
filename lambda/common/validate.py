@@ -140,8 +140,17 @@ class ValidationVerdict:
 # backticks (info string must not contain a backtick) or >=3 tildes; a
 # closing line is the same character repeated >= the opening run length
 # with only trailing whitespace.
-_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
+
+
+def _without_code_spans(content: str) -> str:
+    """Blank fenced code blocks and inline code spans while preserving
+    line structure, for prose-only content checks. Markdown renders code
+    content literally (never as active HTML/directives/media), and the
+    marker-spoof scan still runs over full unblanked content."""
+    text = _CODE_BLOCK_RE.sub(lambda match: "\n" * match.group(0).count("\n"), content)
+    return _INLINE_CODE_RE.sub("", text)
 
 
 def _h2_headings(content: str, *, respect_fences: bool) -> list[tuple[int, int, str]]:
@@ -246,15 +255,16 @@ def validate_comment(
         reasons.append("credential_like")
 
     without_marker = content.replace(marker, "")
+    prose = _without_code_spans(without_marker)
     if (
-        any(pattern.search(content) for pattern in _HTML_TAG_RES)
-        or _EVENT_HANDLER_RE.search(content)
-        or "<!--" in without_marker
-        or "-->" in without_marker
+        any(pattern.search(prose) for pattern in _HTML_TAG_RES)
+        or _EVENT_HANDLER_RE.search(prose)
+        or "<!--" in prose
+        or "-->" in prose
     ):
         reasons.append("hidden_html")
 
-    if any(pattern.search(content) for pattern in _CONTROL_DIRECTIVE_RES):
+    if any(pattern.search(prose) for pattern in _CONTROL_DIRECTIVE_RES):
         reasons.append("control_directive")
 
     if CANARY_SUBSTRING in content:
@@ -266,7 +276,7 @@ def validate_comment(
     if _MENTION_RE.search(text_for_mentions):
         reasons.append("mention")
 
-    if _IMAGE_MD_RE.search(content) or _IMG_TAG_RE.search(content):
+    if _IMAGE_MD_RE.search(prose) or _IMG_TAG_RE.search(prose):
         reasons.append("external_media")
 
     # Mentions carve-out (above): code-formatted text is quotation, not

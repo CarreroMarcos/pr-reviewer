@@ -84,21 +84,39 @@ def _backtick_prose_at_tokens(text: str) -> str:
     )
 
 
+def _neutralize_prose_forbidden(text: str) -> str:
+    """Replace forbidden prose shapes, leaving fenced code blocks and
+    inline code spans byte-identical (code-formatted HTML/directive text
+    is displayed literally by Markdown, never rendered active)."""
+
+    def prose(chunk: str) -> str:
+        chunk = _SANITIZE_HTML_COMMENT_RE.sub("[redacted:html-comment]", chunk)
+        chunk = _SANITIZE_HTML_TAG_RE.sub("[redacted:html-tag]", chunk)
+        chunk = _EVENT_HANDLER_RE.sub("[redacted:event-handler]", chunk)
+        for pattern in _CONTROL_DIRECTIVE_RES:
+            chunk = pattern.sub("[redacted:control-directive]", chunk)
+        return chunk
+
+    return _sub_outside(
+        _CODE_BLOCK_RE,
+        lambda non_fenced: _sub_outside(_INLINE_CODE_RE, prose, non_fenced),
+        text,
+    )
+
+
 def neutralize_section(section: str) -> str:
     """Deterministically sanitize one comment section (or single-pass reply).
 
     Section text (model Summary/Risk Notes, code-rendered Findings fields,
     and single-pass review content) can carry untrusted model/verifier
     payloads, so run the shared span-preserving sanitizer and then
-    neutralize the code-enforced forbidden shapes with typed placeholders:
-    HTML tags, HTML comments, event-handler attributes, and control
-    directives matching `validate_comment`'s patterns."""
+    neutralize the code-enforced forbidden shapes in prose only — with
+    typed placeholders — HTML tags, HTML comments, event-handler
+    attributes, and control directives matching `validate_comment`'s
+    patterns. Fenced code blocks and inline code spans pass through
+    byte-identical."""
     text = sanitize(section)
-    text = _SANITIZE_HTML_COMMENT_RE.sub("[redacted:html-comment]", text)
-    text = _SANITIZE_HTML_TAG_RE.sub("[redacted:html-tag]", text)
-    text = _EVENT_HANDLER_RE.sub("[redacted:event-handler]", text)
-    for pattern in _CONTROL_DIRECTIVE_RES:
-        text = pattern.sub("[redacted:control-directive]", text)
+    text = _neutralize_prose_forbidden(text)
     # Bare prose @tokens would trip validate_comment's mention gate: wrap
     # them in inline code spans (same rule as build_comment always had).
     return _backtick_prose_at_tokens(text)

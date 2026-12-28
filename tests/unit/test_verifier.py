@@ -28,6 +28,7 @@ import pytest
 from common import fanout as fanout_mod
 from common.config import MultiAgentConfig
 from common.fanout import FanoutDegraded, run_verifier
+from common.findings import TITLE_MAX_CHARS
 from common.llm import LlmError, ReviewResult
 
 V_PROMPT = "VPrompt-sentinel"
@@ -700,6 +701,14 @@ def test_verifier_title_bound_and_nonempty(title):
     with pytest.raises(FanoutDegraded) as excinfo:
         result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
     assert excinfo.value.reason == "invalid_response"
+
+
+def test_verifier_title_at_max_length_passes_unchanged():
+    title = "t" * TITLE_MAX_CHARS
+    item = verified_item("correctness:0", title=title)
+    payload = {"verified": [item], "killed": [], "escalated": []}
+    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert outcome["verified"][0]["title"] == title
 
 
 @pytest.mark.parametrize(

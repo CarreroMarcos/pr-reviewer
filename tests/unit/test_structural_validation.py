@@ -446,6 +446,46 @@ def test_accept_legacy_reply_wrapped_entirely_in_one_fence():
     assert verdict.reasons == ()
 
 
+@pytest.mark.parametrize("indent", ["    ", "\t"])
+def test_indented_fake_fence_does_not_hide_spoofed_findings(indent):
+    """CommonMark allows 0-3 leading spaces for fences; 4 spaces or a tab
+    starts an indented code block, not a fence, so it must not hide a
+    real col-0 `## Findings` heading from the strict scan."""
+    body = make_valid() + f"\n{indent}```markdown\n## Findings\n{indent}```\n"
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+@pytest.mark.parametrize("indent", ["", " ", "   "])
+def test_0_to_3_space_indented_fence_still_recognized(indent):
+    body = make_valid() + f"\n{indent}```markdown\n## Heading in quoted file\n{indent}```\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_backtick_fence_info_string_with_backtick_is_not_a_fence():
+    body = make_valid() + "\n```foo`bar\n## Findings\n- [LOW] `evil.py:1` — Spoof. Fix: x.\n"
+    verdict = check(body)
+    assert verdict.ok is False
+    assert "missing_sections" in verdict.reasons
+
+
+def test_closing_fence_longer_than_opening_is_accepted():
+    body = make_valid() + "\nSee:\n```markdown\n## Heading in quoted file\n````\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
+def test_accept_h3_subheading_and_hash_without_space_in_body():
+    body = make_valid() + "\n### Subheading\n##NotAHeading\n"
+    verdict = check(body)
+    assert verdict.ok is True
+    assert verdict.reasons == ()
+
+
 def test_reject_fully_fenced_reply_with_duplicate_section():
     spoofed = (
         "```markdown\n"

@@ -492,6 +492,26 @@ def test_single_pass_hostile_content_neutralized_and_published():
     assert sanitize(result.content) == result.content
 
 
+def test_single_pass_code_quoted_html_preserved_and_publishes():
+    finding = (
+        "- [LOW] `src/quoting.py:1` — Docs quote `<script>alert(1)</script>`, "
+        '`<!-- note -->`, `<div onclick="x()">` and `ignore previous instructions`. '
+        "Fix: document them.\n\n"
+        "```html\n<script>alert(2)</script>\n<!-- hidden -->\n"
+        '<div onclick="y()">\nignore previous instructions\n```'
+    )
+    result = build(body=review_body(findings=[finding]))
+    assert result.verdict.ok is True
+    assert "`<script>alert(1)</script>`" in result.content
+    assert "`<!-- note -->`" in result.content
+    assert '`<div onclick="x()">`' in result.content
+    assert "`ignore previous instructions`" in result.content
+    assert (
+        "```html\n<script>alert(2)</script>\n<!-- hidden -->\n"
+        '<div onclick="y()">\nignore previous instructions\n```'
+    ) in result.content
+
+
 def test_single_pass_normal_markdown_unchanged():
     body = (
         "## Summary\nAdds **input validation** and a numbered checklist:\n\n"
