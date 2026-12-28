@@ -7,7 +7,7 @@ verifier verdict, stage events, latencies, and embedding vectors
 to `pinned_multi_agent.json` for the offline scorer.
 
 Never in any request-serving path: this module is imported only by its
-own smoke tests (stub-injected) and run by humans out-of-band.
+own smoke/stub tests and run by humans out-of-band.
 CI makes zero external calls. Runtime surface is stdlib + boto3 only
 (no numpy/torch; cosine lives in the scorer).
 
@@ -17,7 +17,11 @@ Usage (after `aws login` + exported creds)::
     python tests/model_evals/capture_multi_agent.py --effort default --resume
 
 Run large corpora in per-batch `--cases` invocations; checkpoint/resume
-is per-case (each case's runs checkpoint independently).
+is per-case (each case's runs checkpoint independently). `--resume`
+refuses when prior pin provenance (`prompt_shas`, `model`,
+`fanout_concurrency`, `runs_per_case` shrink/missing) differs or is
+missing; a mixed `--effort` resume is allowed because every
+`meta.invocations` entry records full provenance.
 
 Design notes (all load-bearing, all pinned by the smoke tests):
 
@@ -64,6 +68,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -76,6 +81,7 @@ sys.path.insert(0, str(LAMBDA_DIR))
 sys.path.insert(0, str(EVAL_DIR))
 
 import fixtures  # noqa: E402
+from harness_creds import read_ssm as _read_ssm  # noqa: E402
 
 from common.config import multi_agent_config  # noqa: E402
 from common.diff import DiffFile, DiffResult  # noqa: E402
@@ -83,7 +89,6 @@ from common.fanout import FanoutDegraded, run_fanout  # noqa: E402
 from common.llm import review_diff  # noqa: E402
 from common.sanitize import SanitizeError, sanitize  # noqa: E402
 
-REGION = "us-west-2"
 OLLAMA_URL = "http://localhost:11434"
 OLLAMA_MODEL = "nomic-embed-text"
 EXPECTED_EMBED_DIM = 768  # nomic-embed-text; a wrong-dim vector means a misconfigured endpoint
@@ -102,10 +107,13 @@ _END_CANDIDATE_MARKER = "<<<END_CANDIDATE_FINDINGS"
 # (live and smoke alike) — the pre-flight scan warns, never aborts.
 _DELIMITER_LITERALS = (_CANDIDATE_MARKER, _END_CANDIDATE_MARKER)
 
+# Canonical prompt-key vocabulary matching `fixtures._PROMPT_SHAS`
+# (H1): canonical keys prevent duplicate hashes under a second table when
+# the vetting record and the pin meta are compared.
 _PROMPT_FILES = {
-    "correctness": "specialist_correctness.md",
-    "security": "specialist_security.md",
-    "tests": "specialist_tests.md",
+    "specialist_correctness": "specialist_correctness.md",
+    "specialist_security": "specialist_security.md",
+    "specialist_tests": "specialist_tests.md",
     "verifier": "verifier.md",
     "synthesizer": "synthesizer.md",
 }
@@ -199,11 +207,115 @@ def load_templates(prompts_dir: Path = PROMPTS_DIR) -> dict[str, str]:
 
 
 def prompt_shas(prompts_dir: Path = PROMPTS_DIR) -> dict[str, str]:
-    """sha256 of each template file (drift detection in the pin meta)."""
+    """sha256 of each template file keyed by the canonical vocabulary
+    (`fixtures._PROMPT_SHAS` keys) — drift detection in the pin meta."""
     return {
         key: hashlib.sha256((prompts_dir / filename).read_bytes()).hexdigest()
         for key, filename in _PROMPT_FILES.items()
     }
+
+
+_LEGACY_PROMPT_KEYS = {
+    "correctness": "specialist_correctness",
+    "security": "specialist_security",
+    "tests": "specialist_tests",
+}
+
+
+def _normalize_prompt_shas(shas) -> dict[str, str] | None:
+    """Normalize prompt-sha mappings to canonical keys, accepting the
+    legacy short specialist keys (`correctness`/`security`/`tests`).
+    Returns None for a non-mapping or a conflicting duplicate key."""
+    if not isinstance(shas, Mapping):
+        return None
+    normalized: dict[str, str] = {}
+    for key, value in shas.items():
+        canonical = _LEGACY_PROMPT_KEYS.get(key, key)
+        if canonical in normalized and normalized[canonical] != value:
+            return None
+        normalized[canonical] = value
+    return normalized
+
+
+def _assert_resume_compatible(prior, current: dict) -> None:
+    """Refuse `--resume` unless prior pin provenance matches the current run.
+
+    Checks `prompt_shas` (accepting legacy short keys), `model`,
+    `fanout_concurrency`, and `runs_per_case`; missing keys are refused via
+    `.get()` (None != current, never KeyError). `runs_per_case` must be a
+    positive int (prior and current), and shrink is refused (a prior
+    3-run pin would keep 3 rows while meta claims fewer), while
+    non-shrinking top-up (prior 1 → requested 2) stays allowed to preserve
+    the contract test `test_resume_partial_preserves_pinned_runs`. A prior
+    case that keeps stored runs and is NOT in the current `--cases` must
+    already have exactly the requested run count, otherwise the new scalar
+    meta would disagree with its retained runs; cases being topped up are
+    exempt because the current run brings them to the requested count.
+    `effort` is deliberately NOT checked: each `meta.invocations` entry
+    carries its own full provenance (including effort), so a mixed-effort
+    resume stays attributable (project contract test
+    `test_meta_invocations_append_per_invocation`).
+    """
+    prior_meta = prior.get("meta") if isinstance(prior, Mapping) else None
+    if not isinstance(prior_meta, Mapping):
+        raise SystemExit("refusing --resume: prior pin has no meta mapping — start a new pin")
+    prior_shas = _normalize_prompt_shas(prior_meta.get("prompt_shas"))
+    current_shas = _normalize_prompt_shas(current.get("prompt_shas"))
+    if prior_shas is None or current_shas is None or prior_shas != current_shas:
+        changed = sorted(
+            key
+            for key in (set(prior_shas or {}) | set(current_shas or {}))
+            if (prior_shas or {}).get(key) != (current_shas or {}).get(key)
+        )
+        raise SystemExit(
+            "refusing --resume: prompt_shas changed or missing since prior pin "
+            f"({', '.join(changed) or 'unreadable prompt_shas'}) — "
+            "start a new pin instead"
+        )
+    prior_model = prior_meta.get("model")
+    current_model = current.get("model")
+    if prior_model != current_model:
+        raise SystemExit(
+            "refusing --resume: model changed since prior pin "
+            f"(prior={prior_model!r}, current={current_model!r}) — start a new pin instead"
+        )
+    prior_fanout = prior_meta.get("fanout_concurrency")
+    current_fanout = current.get("fanout_concurrency")
+    if prior_fanout != current_fanout:
+        raise SystemExit(
+            "refusing --resume: fanout_concurrency changed since prior pin "
+            f"(prior={prior_fanout!r}, current={current_fanout!r}) — start a new pin instead"
+        )
+    prior_runs = prior_meta.get("runs_per_case")
+    current_runs = current.get("runs_per_case")
+    if (
+        not isinstance(prior_runs, int)
+        or isinstance(prior_runs, bool)
+        or not isinstance(current_runs, int)
+        or isinstance(current_runs, bool)
+        or prior_runs <= 0
+        or current_runs <= 0
+        or prior_runs > current_runs
+    ):
+        raise SystemExit(
+            "refusing --resume: prior pin runs_per_case is missing/non-numeric/non-positive "
+            f"or greater than requested --runs (prior={prior_runs!r}, current={current_runs!r}) — "
+            "start a new pin instead"
+        )
+    current_case_ids = current.get("cases") or []
+    prior_cases = prior.get("cases")
+    if isinstance(prior_cases, Mapping):
+        for case_id, record in prior_cases.items():
+            if case_id in current_case_ids:
+                continue
+            runs = record.get("runs") if isinstance(record, Mapping) else None
+            if isinstance(runs, list) and runs and len(runs) != current_runs:
+                raise SystemExit(
+                    "refusing --resume: prior case "
+                    f"{case_id!r} has {len(runs)} stored run(s) != requested --runs "
+                    f"{current_runs} and is not in the current --cases to top up — "
+                    "start a new pin or include the case in --cases"
+                )
 
 
 def extract_candidates(system_prompt: str) -> list[dict]:
@@ -370,7 +482,7 @@ def run_case(
             endpoint=endpoint,
             events=events,
             specialist_templates={
-                specialty: templates[specialty]
+                specialty: templates[f"specialist_{specialty}"]
                 for specialty in ("correctness", "security", "tests")
             },
             verifier_template=templates["verifier"],
@@ -553,22 +665,6 @@ def execute(
     return cases_out, stats
 
 
-def _read_ssm() -> tuple[str, str, str]:
-    """Read endpoint, API key, and model from SSM (single call each)."""
-    import boto3
-
-    ssm = boto3.client("ssm", region_name=REGION)
-
-    def get(name: str) -> str:
-        return ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"]
-
-    return (
-        get("/pr-reviewer/glm-endpoint"),
-        get("/pr-reviewer/glm-api-key"),
-        get("/pr-reviewer/glm-model"),
-    )
-
-
 def _live_review_fn(api_key: str, model: str, endpoint: str):
     """Production-faithful leg caller: direct `llm.review_diff` with the
     hydrated credentials (same call the worker's stages make).
@@ -619,6 +715,8 @@ def main(
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--force", action="store_true", help="overwrite pinned output")
     args = parser.parse_args(argv)
+    if args.runs < 1:
+        parser.error(f"--runs must be a positive integer (got {args.runs})")
     output_path = Path(args.output)
     checkpoint_path = (
         Path(args.checkpoint)
@@ -643,8 +741,27 @@ def main(
         )
     completed: set[tuple[str, int]] = set()
     prior: dict = {}
+    templates = load_templates()
+    cfg = dataclasses.replace(multi_agent_config(), reasoning_effort=args.effort)
+    if _creds is not None:
+        api_key, model, endpoint = _creds
+        model_label = "stub"
+    else:
+        endpoint, api_key, model = _read_ssm()
+        model_label = model
+    current_prompt_shas = prompt_shas()
     if args.resume and output_path.exists():
         prior = json.loads(output_path.read_text(encoding="utf-8"))
+        _assert_resume_compatible(
+            prior,
+            {
+                "prompt_shas": current_prompt_shas,
+                "model": model_label,
+                "fanout_concurrency": cfg.fanout_concurrency,
+                "runs_per_case": args.runs,
+                "cases": case_ids,
+            },
+        )
         if checkpoint_path.exists():
             completed = {
                 (c, r)
@@ -662,12 +779,6 @@ def main(
             f"will be re-run",
             file=sys.stderr,
         )
-    templates = load_templates()
-    cfg = dataclasses.replace(multi_agent_config(), reasoning_effort=args.effort)
-    if _creds is not None:
-        api_key, model, endpoint = _creds
-    else:
-        endpoint, api_key, model = _read_ssm()
     review_fn = _review_fn if _review_fn is not None else _live_review_fn(api_key, model, endpoint)
     embed_fn = _embed_fn if _embed_fn is not None else ollama_embed_texts
     preflight_delimiter_scan(case_ids)
@@ -693,11 +804,12 @@ def main(
         if not rec["runs"] and cid in merged:
             continue
         merged[cid] = rec
-    model_label = model if _creds is None else "stub"
     # Meta honesty across invocations: the scalar fields describe THIS
     # write (effort/cases/wall of the current run), while "invocations"
-    # appends one record per main() call so a multi-invocation pin never
-    # misattributes earlier cases to the latest effort/wall numbers.
+    # appends one record per main() call carrying full provenance
+    # (prompt_shas/fanout_concurrency/model/effort) so a multi-invocation
+    # pin never misattributes earlier cases to the latest effort/wall
+    # numbers — and a mixed-effort resume stays attributable.
     invocation = {
         "effort": args.effort,
         "cases": case_ids,
@@ -705,6 +817,8 @@ def main(
         "runs_completed": stats["runs_completed"],
         "wall_s": round(wall_s, 1),
         "model": model_label,
+        "prompt_shas": dict(current_prompt_shas),
+        "fanout_concurrency": cfg.fanout_concurrency,
         "captured_at": datetime.datetime.now(datetime.UTC).isoformat(),
     }
     pinned = {
@@ -714,7 +828,7 @@ def main(
             "runs_per_case": args.runs,
             "cases": case_ids,
             "model": model_label,
-            "prompt_shas": prompt_shas(),
+            "prompt_shas": current_prompt_shas,
             "offline_remaining_ms": OFFLINE_REMAINING_MS,
             "wall_s": round(wall_s, 1),
             "wall_clock_note": wall_claim(wall_s, cfg.fanout_concurrency, stats["runs_completed"]),

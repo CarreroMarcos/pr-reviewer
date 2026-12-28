@@ -1,0 +1,303 @@
+"""Multi-agent capture resume-provenance and prompt-vocabulary tests.
+
+F4 (as amended by the orchestrator ruling + hunt F2 + verify F2a/F2b):
+`--resume` refuses when prior pin provenance disagrees on `prompt_shas`
+(legacy short keys normalized), `model`, `fanout_concurrency`, or
+`runs_per_case` (shrink, missing/non-numeric, or non-positive; fresh
+`--runs` must be a positive int too), or when prior/meta is not a mapping.
+Non-shrinking same-case top-up is allowed to preserve the authoritative
+partial-resume contract test; a prior case with stored runs that is NOT
+among the current `--cases` must already match the requested run count
+or resume is refused (otherwise scalar meta would contradict its retained
+runs). `effort` is NOT refused: `meta.invocations[]` carries full
+per-invocation provenance, so mixed-effort resume stays attributable.
+
+`prompt_shas()` speaks the canonical `fixtures._PROMPT_SHAS` key
+vocabulary. Values are recomputed from disk here (never copied from the
+fixture pin) so the test cannot pass vacuously; comparison against
+`fixtures._PROMPT_SHAS` is keys-only so the known prompt-hardening pin
+drift stays the single expected failure.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+import capture_multi_agent as cma
+import fixtures
+import pytest
+
+_CURRENT_SHAS = {
+    "specialist_correctness": "sha-correctness",
+    "specialist_security": "sha-security",
+    "specialist_tests": "sha-tests",
+    "verifier": "sha-verifier",
+    "synthesizer": "sha-synthesizer",
+}
+_CURRENT = {
+    "prompt_shas": _CURRENT_SHAS,
+    "model": "glm-x",
+    "fanout_concurrency": 3,
+    "runs_per_case": 3,
+}
+_LEGACY_SHAS = {
+    "correctness": "sha-correctness",
+    "security": "sha-security",
+    "tests": "sha-tests",
+    "verifier": "sha-verifier",
+    "synthesizer": "sha-synthesizer",
+}
+_DRIFTED_SHAS = {**_CURRENT_SHAS, "specialist_security": "sha-DRIFT"}
+_DRIFTED_LEGACY_SHAS = {**_LEGACY_SHAS, "security": "sha-DRIFT"}
+_MISSING_KEY_SHAS = {key: value for key, value in _CURRENT_SHAS.items() if key != "verifier"}
+_MISSING = object()
+
+
+def _meta(**overrides):
+    base = {
+        "prompt_shas": dict(_CURRENT_SHAS),
+        "model": "glm-x",
+        "fanout_concurrency": 3,
+        "runs_per_case": 3,
+        "effort": "low",
+    }
+    for key, value in overrides.items():
+        if value is _MISSING:
+            base.pop(key, None)
+        else:
+            base[key] = value
+    return base
+
+
+def _pin(meta):
+    return {"meta": meta, "cases": {}}
+
+
+@pytest.mark.parametrize(
+    ("prior", "reason"),
+    [
+        pytest.param(
+            _pin(_meta(effort="default")),  # differing effort is ALLOWED
+            None,
+            id="canonical-match-different-effort-allowed",
+        ),
+        pytest.param(
+            _pin(_meta(prompt_shas=dict(_LEGACY_SHAS))),
+            None,
+            id="legacy-short-keys-normalized-match",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=2)),  # prior 2 -> requested 3 top-up allowed
+            None,
+            id="runs-per-case-non-shrinking-growth-allowed",
+        ),
+        pytest.param(
+            _pin(_meta(prompt_shas=_DRIFTED_SHAS)),
+            "prompt_shas",
+            id="canonical-prompt-sha-mismatch",
+        ),
+        pytest.param(
+            _pin(_meta(prompt_shas=_DRIFTED_LEGACY_SHAS)),
+            "prompt_shas",
+            id="legacy-prompt-sha-mismatch",
+        ),
+        pytest.param(
+            _pin(_meta(prompt_shas=_MISSING_KEY_SHAS)),
+            "prompt_shas",
+            id="prompt-shas-missing-key",
+        ),
+        pytest.param(
+            _pin(_meta(prompt_shas=_MISSING)),
+            "prompt_shas",
+            id="prompt-shas-missing",
+        ),
+        pytest.param(
+            _pin(_meta(prompt_shas="not-a-mapping")),
+            "prompt_shas",
+            id="prompt-shas-not-mapping",
+        ),
+        pytest.param(_pin(_meta(model="glm-y")), "model", id="model-mismatch"),
+        pytest.param(_pin(_meta(model=_MISSING)), "model", id="model-missing"),
+        pytest.param(
+            _pin(_meta(fanout_concurrency=5)),
+            "fanout_concurrency",
+            id="fanout-mismatch",
+        ),
+        pytest.param(
+            _pin(_meta(fanout_concurrency=_MISSING)),
+            "fanout_concurrency",
+            id="fanout-missing",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=4)),  # prior 4 -> requested 3 shrink refused
+            "runs_per_case",
+            id="runs-per-case-shrink-mismatch",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=_MISSING)),
+            "runs_per_case",
+            id="runs-per-case-missing",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case="3")),
+            "runs_per_case",
+            id="runs-per-case-non-numeric",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=0)),
+            "runs_per_case",
+            id="runs-per-case-zero",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=-1)),
+            "runs_per_case",
+            id="runs-per-case-negative",
+        ),
+        pytest.param(
+            _pin(_meta(runs_per_case=True)),
+            "runs_per_case",
+            id="runs-per-case-bool",
+        ),
+        pytest.param(_pin(None), "meta", id="meta-not-mapping"),
+        pytest.param([], "meta", id="prior-pin-not-mapping"),
+    ],
+)
+def test_resume_provenance_guard(prior, reason):
+    if reason is None:
+        cma._assert_resume_compatible(prior, _CURRENT)
+    else:
+        with pytest.raises(SystemExit, match=reason):
+            cma._assert_resume_compatible(prior, _CURRENT)
+
+
+def _pin_with_runs(meta, case_id, run_count):
+    return {
+        "meta": meta,
+        "cases": {
+            case_id: {
+                "runs": [{"run_index": index} for index in range(run_count)],
+            }
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("prior", "current", "reason"),
+    [
+        pytest.param(
+            _pin_with_runs(_meta(runs_per_case=1), "representative", 1),
+            _meta(runs_per_case=3, cases=["path_traversal"]),
+            "not in the current --cases",
+            id="retained-case-run-count-mismatch-refused",
+        ),
+        pytest.param(
+            _pin_with_runs(_meta(runs_per_case=1), "representative", 1),
+            _meta(runs_per_case=3, cases=["representative"]),
+            None,
+            id="same-case-top-up-allowed",
+        ),
+        pytest.param(
+            _pin_with_runs(_meta(runs_per_case=3), "representative", 3),
+            _meta(runs_per_case=3, cases=["path_traversal"]),
+            None,
+            id="retained-case-matching-run-count-allowed",
+        ),
+    ],
+)
+def test_resume_selective_case_run_count_guard(prior, current, reason):
+    if reason is None:
+        cma._assert_resume_compatible(prior, current)
+    else:
+        with pytest.raises(SystemExit, match=reason):
+            cma._assert_resume_compatible(prior, current)
+
+
+@pytest.mark.parametrize(
+    "bad_runs",
+    ["0", "-1", "True", "1.5"],
+    ids=["zero", "negative", "boolish", "non-integer"],
+)
+def test_fresh_capture_refuses_non_positive_or_non_int_runs(tmp_path, bad_runs):
+    output = tmp_path / "pinned_multi_agent.json"
+    with pytest.raises(SystemExit):
+        cma.main(["--runs", bad_runs, "--output", str(output)])
+    assert not output.exists()
+
+
+def test_prompt_shas_and_templates_use_canonical_vocabulary():
+    files = {
+        "specialist_correctness": "specialist_correctness.md",
+        "specialist_security": "specialist_security.md",
+        "specialist_tests": "specialist_tests.md",
+        "verifier": "verifier.md",
+        "synthesizer": "synthesizer.md",
+    }
+    expected = {
+        key: hashlib.sha256((cma.PROMPTS_DIR / filename).read_bytes()).hexdigest()
+        for key, filename in files.items()
+    }
+    assert cma.prompt_shas() == expected
+    assert set(cma.prompt_shas()) == set(fixtures._PROMPT_SHAS)
+    assert set(cma.load_templates()) == set(fixtures._PROMPT_SHAS)
+
+
+def test_resume_allows_mixed_effort_and_records_invocation_provenance(tmp_path, monkeypatch):
+    """Mixed-effort `--resume` is allowed (existing contract) and each
+    `meta.invocations` entry carries full provenance; `--resume` itself
+    is wired through the provenance guard."""
+
+    def _fake_run_fanout(*args, **kwargs):
+        events = kwargs.get("events")
+        if isinstance(events, list):
+            events.append(
+                {
+                    "type": "verification_done",
+                    "verified": [],
+                    "killed": [],
+                    "escalated": [],
+                    "wave_survivors": 0,
+                }
+            )
+        return "## Findings\n\nNo significant issues found.\n"
+
+    def _stub_embed(texts):
+        return [[1.0, 2.0] for _ in texts]
+
+    monkeypatch.setattr(cma, "run_fanout", _fake_run_fanout)
+    output = tmp_path / "pinned_multi_agent.json"
+    checkpoint = tmp_path / "resume.json"
+    base_args = [
+        "--cases",
+        "representative",
+        "--runs",
+        "1",
+        "--output",
+        str(output),
+        "--checkpoint",
+        str(checkpoint),
+    ]
+    stubs = {"_review_fn": lambda **kw: "unused", "_embed_fn": _stub_embed}
+    creds = ("stub-key", "stub-model", "https://stub.example.test/v1")
+
+    cma.main([*base_args, "--effort", "low"], _creds=creds, **stubs)
+    cma.main([*base_args, "--effort", "default", "--resume"], _creds=creds, **stubs)
+
+    pinned = json.loads(output.read_text(encoding="utf-8"))
+    meta = pinned["meta"]
+    assert meta["effort"] == "default"  # top-level scalar = latest write
+    assert [inv["effort"] for inv in meta["invocations"]] == ["low", "default"]
+    for inv in meta["invocations"]:
+        assert inv["prompt_shas"] == cma.prompt_shas()
+        assert set(inv["prompt_shas"]) == set(fixtures._PROMPT_SHAS)
+        assert inv["fanout_concurrency"] == meta["fanout_concurrency"] == 3
+        assert inv["model"] == meta["model"] == "stub"
+        assert inv["cases"] == ["representative"]
+        assert inv["runs_per_case"] == 1
+        assert "wall_s" in inv and "captured_at" in inv
+
+    # Guard is wired into main(): a model drift on the prior pin refuses resume.
+    meta["model"] = "some-other-model"
+    output.write_text(json.dumps(pinned), encoding="utf-8")
+    with pytest.raises(SystemExit, match="model"):
+        cma.main([*base_args, "--effort", "default", "--resume"], _creds=creds, **stubs)

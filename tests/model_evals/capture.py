@@ -1,27 +1,37 @@
 """Out-of-band pinned-output capture (ARCHITECTURE.md §5.4).
 
-Human-run tool that calls the live model once per corpus case and pins the
-raw outputs to `pinned_outputs.json` plus the scored Q2 baseline to
-`results/baseline.json` for the offline rubric harness
-(`test_model_evals.py`). NEVER imported by the pytest harness — the harness
-scores pinned bytes only, so CI makes zero external calls.
+Human-run tool that calls the live model once per corpus case through the
+production transport (`common.llm.review_diff` — same payload, headers,
+GLM thinking gate, and `finish_reason == "length"` error semantics the
+worker uses) and pins the raw outputs to `pinned_outputs.json` plus the
+scored Q2 baseline to `results/baseline.json` for the offline rubric
+harness (`test_model_evals.py`). The offline harness imports this module
+only for its floor/rescore helpers; it never calls the live capture path,
+so CI makes zero external calls.
 
 Usage (after `aws login` + exported creds)::
 
     python tests/model_evals/capture.py [--force]
     python tests/model_evals/capture.py --tag NAME --cases seeded [--force]
+    python tests/model_evals/capture.py --rescore [--force]
 
 Refuses to overwrite existing outputs unless `--force`. One mint of AWS
-creds (SSM read ONCE per process); no retry loops on AWS/LLM calls.
-Per-case errors are recorded as `{"output": "", "error": ...}` and the batch
-continues — a transient timeout must not void a 72-call run (record-and-continue).
-The empty output scores 0 through the standard functions,
-so errored defect cases fail the quality floors mechanically (no silent
-partial pin); total failures (SSM/creds) still raise before the loop with
-nothing written — and a run where EVERY case fails writes nothing at all
-(vacuous-pin guard). Variant (`--tag`) runs record errors without an
-`output` key (its aggregate counts errors separately); per-case
-`latency_ms` and run latency stats land in the results file.
+creds (SSM read ONCE per process via `harness_creds.read_ssm`); no retry
+loop in this tool — transport failures surface as typed `LlmError`s and
+are recorded per case. Per-case errors are recorded as
+`{"output": "", "error": ...}` and the batch continues — a transient
+timeout must not void a 72-call run (record-and-continue). The empty
+output scores 0 through the standard functions, so errored defect cases
+fail the quality floors mechanically (no silent partial pin); total
+failures (SSM/creds) still raise before the loop with nothing written —
+and a run where EVERY case fails writes nothing at all (vacuous-pin
+guard). A capture that finishes with any errored case still writes the
+pin for diagnostics and exits non-zero. Variant (`--tag`) runs record
+errors without an `output` key (its aggregate counts errors separately);
+per-case `latency_ms` and run latency stats land in the results file.
+`--rescore` deterministically rebuilds the baseline from an existing pin
+with no network/model calls, refusing pins with `error` entries, vacuous
+seed coverage, or quality-floor violations.
 """
 
 from __future__ import annotations
@@ -29,10 +39,10 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
-import http.client
 import json
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -47,90 +57,37 @@ sys.path.insert(0, str(EVAL_DIR))
 
 import fixtures  # noqa: E402
 import scoring  # noqa: E402
+from harness_creds import read_ssm as _read_ssm  # noqa: E402
 
+from common import llm  # noqa: E402
 from common.assemble import render_review_payload  # noqa: E402
 from common.validate import PROMPT_VERSION  # noqa: E402
 
-REGION = "us-west-2"
-TEMPERATURE = 0.2
-GLM_HOSTS = frozenset({"api.z.ai"})
+TEMPERATURE = llm.TEMPERATURE
 RESULTS_PATH = EVAL_DIR / "results" / "baseline.json"
 
 
-def _read_ssm() -> tuple[str, str, str]:
-    """Read endpoint, API key, and model from SSM (single call each)."""
-    import boto3
+def request_shape_fingerprint(*, model: str, thinking: str, timeout_s: int) -> str:
+    """Informational fingerprint of the production request shape a pin used.
 
-    ssm = boto3.client("ssm", region_name=REGION)
-
-    def get(name: str) -> str:
-        return ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"]
-
-    return (
-        get("/pr-reviewer/glm-endpoint"),
-        get("/pr-reviewer/glm-api-key"),
-        get("/pr-reviewer/glm-model"),
-    )
-
-
-def _post_review(
-    *,
-    endpoint: str,
-    api_key: str,
-    model: str,
-    system_prompt: str,
-    diff_text: str,
-    temperature: float = TEMPERATURE,
-    thinking: str = "disabled",
-    timeout_s: int = 60,
-) -> str:
-    """POST one chat-completions review; return the raw output text.
-
-    Mirrors `lambda/common/llm.py` request shape (system + diff messages,
-    GLM-only thinking key: `disabled` sends the llm.py shape, `enabled`
-    sends the `enabled` variant, anything else omits the key). No retries.
+    Derived only from production constants in `common.llm` plus the
+    capture options — never from the SSM endpoint (N1: the allow-list is
+    the production default, passed as `allowed_hosts=None`). Records which
+    transport/payload shape produced a pin for human provenance; no gate
+    depends on it (B2).
     """
-    parts = urlsplit(endpoint)
-    host = parts.hostname or ""
-    port = parts.port or 443
-    path = parts.path or "/"
-    if parts.query:
-        path += "?" + parts.query
-    payload: dict = {
+    shape = {
+        "transport": "common.llm.review_diff",
         "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": diff_text},
-        ],
-        "temperature": temperature,
+        "temperature": llm.TEMPERATURE,
+        "max_tokens": llm.MAX_TOKENS,
+        "thinking_requested": thinking,
+        "allowed_hosts": sorted(llm.GLM_ALLOWED_HOSTS),
+        "user_agent": llm.USER_AGENT,
+        "read_timeout_s": timeout_s,
     }
-    if (
-        thinking in ("disabled", "enabled")
-        and model.startswith("glm")
-        and host.lower() in GLM_HOSTS
-    ):
-        payload["thinking"] = {"type": thinking}
-    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
-    conn = http.client.HTTPSConnection(host, port, timeout=timeout_s)
-    try:
-        conn.request(
-            "POST",
-            path,
-            body=body,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-        )
-        response = conn.getresponse()
-        raw = response.read()
-        if response.status != 200:
-            raise RuntimeError(f"chat-completions HTTP {response.status}: {raw[:200]!r}")
-        data = json.loads(raw.decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
-    finally:
-        conn.close()
+    canonical = json.dumps(shape, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 # Quality floors for the pinned baseline: a pin must be publishable evidence,
@@ -144,7 +101,13 @@ QUALITY_FLOORS = {"recall_min": 1.0, "fabricated_max": 0, "unparsable_max": 5}
 
 
 def floor_violations(aggregate: dict) -> list[str]:
-    """Return human-readable violations of QUALITY_FLOORS for an aggregate."""
+    """Return human-readable violations of QUALITY_FLOORS for an aggregate.
+
+    Fails closed on a non-mapping/empty aggregate: an empty aggregate is a
+    violation, never an AttributeError/TypeError or a vacuous pass.
+    """
+    if not isinstance(aggregate, Mapping) or not aggregate:
+        return ["empty aggregate"]
     bad: list[str] = []
     if aggregate.get("recall", 0.0) < QUALITY_FLOORS["recall_min"]:
         bad.append(f"recall {aggregate.get('recall')} < {QUALITY_FLOORS['recall_min']}")
@@ -153,6 +116,86 @@ def floor_violations(aggregate: dict) -> list[str]:
     if aggregate.get("unparsable", 0) > QUALITY_FLOORS["unparsable_max"]:
         bad.append(f"unparsable {aggregate.get('unparsable')} > {QUALITY_FLOORS['unparsable_max']}")
     return bad
+
+
+def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
+    """Deterministically rebuild the scored baseline from an existing pin.
+
+    No network/model access: pure `scoring.score_output`/`aggregate` over
+    the pin's seeded outputs plus fixture manifests, meta copied verbatim
+    so the offline drift guard (`baseline["meta"] == pinned["meta"]`)
+    still holds. Returns `(baseline, [])` or `(None, problems)` — refuses
+    non-object pin roots, pins with any `error` entry, malformed entries,
+    vacuous seed coverage (a `SEED_SCORING_IDS` case missing), or
+    recomputed metrics that violate `QUALITY_FLOORS` (rescore must never
+    launder a bad pin).
+    """
+    if not isinstance(pin, Mapping):
+        return None, ["pin root is not a JSON object"]
+    cases = pin.get("cases")
+    if not isinstance(cases, dict):
+        return None, ["pin has no 'cases' mapping"]
+    problems: list[str] = []
+    if "meta" not in pin:
+        problems.append("pin has no 'meta'")
+    errored = sorted(
+        name for name, entry in cases.items() if isinstance(entry, dict) and "error" in entry
+    )
+    if errored:
+        problems.append(f"pin has errored cases: {errored}")
+    malformed = sorted(
+        name
+        for name, entry in cases.items()
+        if not isinstance(entry, dict) or not isinstance(entry.get("output"), str)
+    )
+    if malformed:
+        problems.append(f"pin entries lack a string output: {malformed}")
+    missing_seeds = [cid for cid in fixtures.SEED_SCORING_IDS if cid not in cases]
+    if missing_seeds:
+        problems.append(f"pin is missing seeded cases: {missing_seeds} (vacuous seed coverage)")
+    if problems:
+        return None, problems
+    scored_metrics = [
+        scoring.score_output(cid, cases[cid]["output"], fixtures.CORPUS[cid]()[1])
+        for cid in fixtures.SEED_SCORING_IDS
+    ]
+    aggregate = scoring.aggregate(scored_metrics)
+    violations = floor_violations(aggregate)
+    if violations:
+        return None, [f"quality floors failed ({'; '.join(violations)})"]
+    baseline = {
+        "meta": pin["meta"],
+        "per_case": {metrics.case_id: metrics.to_dict() for metrics in scored_metrics},
+        "aggregate": aggregate,
+    }
+    return baseline, []
+
+
+def _rescore_main(parser: argparse.ArgumentParser, args) -> int:
+    """`--rescore` path: rebuild results/baseline.json from a local pin."""
+    if args.tag is not None:
+        parser.error("--rescore cannot be combined with --tag")
+    pin_path = Path(args.output)
+    results_path = Path(args.results)
+    if not pin_path.exists():
+        print(f"rescore refused: pin file {pin_path} not found", file=sys.stderr)
+        return 1
+    if results_path.exists() and not args.force:
+        print(f"refusing to overwrite {results_path} (use --force)", file=sys.stderr)
+        return 1
+    try:
+        pin = json.loads(pin_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"rescore refused: unreadable pin {pin_path}: {exc}", file=sys.stderr)
+        return 1
+    baseline, problems = build_baseline_from_pin(pin)
+    if baseline is None:
+        print("rescore refused: " + "; ".join(problems), file=sys.stderr)
+        return 1
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    results_path.write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
+    print(f"rescored {len(baseline['per_case'])} seeded cases -> {results_path}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -167,7 +210,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cases", choices=("all", "seeded"), default="all")
     parser.add_argument("--timeout-s", type=int, default=60, help="HTTPS socket timeout")
     parser.add_argument("--tag", default=None, help="write results/NAME.json, skip pinned file")
+    parser.add_argument(
+        "--rescore",
+        action="store_true",
+        help="rebuild --results from the existing --output pin (no network)",
+    )
     args = parser.parse_args(argv)
+    if args.rescore:
+        return _rescore_main(parser, args)
+    if args.temperature != llm.TEMPERATURE:
+        parser.error(
+            f"--temperature {args.temperature} unsupported: production "
+            f"common.llm.review_diff pins temperature {llm.TEMPERATURE}"
+        )
     variant = args.tag is not None
     output_path = Path(args.output)
     results_path = EVAL_DIR / "results" / f"{args.tag}.json" if variant else Path(args.results)
@@ -184,8 +239,13 @@ def main(argv: list[str] | None = None) -> int:
     model = args.model or ssm_model
     system_prompt = PROMPT_PATH.read_text(encoding="utf-8")
     host = (urlsplit(endpoint).hostname or "").lower()
+    # Informational only: the production gate (review_diff with
+    # allowed_hosts=None) owns the real decision; GLM_ALLOWED_HOSTS is the
+    # production default, never derived from the SSM endpoint.
     thinking_effective = (
-        args.thinking if (model.startswith("glm") and host in GLM_HOSTS) else "provider-default"
+        args.thinking
+        if (model.startswith("glm") and host in llm.GLM_ALLOWED_HOSTS)
+        else "provider-default"
     )
     wanted = list(fixtures.SEED_SCORING_IDS) if args.cases == "seeded" else list(fixtures.CORPUS)
     cases: dict[str, dict[str, str]] = {}
@@ -206,22 +266,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"capturing {name} ({len(payload_text)} input bytes) ...", flush=True)
         start = time.perf_counter()
         try:
-            cases[name] = {
-                "output": _post_review(
-                    endpoint=endpoint,
-                    api_key=api_key,
-                    model=model,
-                    system_prompt=system_prompt,
-                    diff_text=payload_text,
-                    temperature=args.temperature,
-                    thinking=args.thinking,
-                    timeout_s=args.timeout_s,
-                )
-            }
+            result = llm.review_diff(
+                api_key=api_key,
+                model=model,
+                endpoint=endpoint,
+                system_prompt=system_prompt,
+                diff_text=payload_text,
+                thinking_enabled=args.thinking == "enabled",
+                read_timeout_s=args.timeout_s,
+                allowed_hosts=None,
+            )
+            cases[name] = {"output": result.content}
         except Exception as exc:  # noqa: BLE001 (out-of-band tool: record, don't raise)
             # Record-and-continue: a failed case is recorded and the batch
             # never aborts mid-loop — one transient timeout must not void
-            # the whole run. Legacy records use the multi harness's
+            # the whole run. Typed `LlmError` classes (including `length`
+            # from `finish_reason == "length"`) land here and never read as
+            # success. Legacy records use the multi harness's
             # FanoutDegraded convention (empty output + error): the empty
             # output scores 0, so a defect case counts its miss in the
             # floors below. Variant keeps its error-only record (its
@@ -246,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if not variant and n_err:
         # A mostly-failed re-baseline must not slide in quietly;
-        # floors still arbitrate.
+        # floors still arbitrate, and the exit code stays non-zero.
         print(
             f"WARNING: {n_err}/{len(wanted)} cases errored in this"
             " re-baseline — floors must refuse the pin if the misses matter",
@@ -280,11 +341,14 @@ def main(argv: list[str] | None = None) -> int:
         "prompt_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
         "model": model,
         "payload": {
-            "temperature": args.temperature,
+            "temperature": llm.TEMPERATURE,
             "thinking": thinking_effective,
             "cases": args.cases,
             "timeout_s": args.timeout_s,
         },
+        "request_shape_fingerprint": request_shape_fingerprint(
+            model=model, thinking=args.thinking, timeout_s=args.timeout_s
+        ),
         "latency_mean_ms": round(sum(lat_values) / len(lat_values), 1),
         "latency_max_ms": max(lat_values),
         "wall_s": round(wall_s, 1),
@@ -295,8 +359,8 @@ def main(argv: list[str] | None = None) -> int:
         results_path.parent.mkdir(parents=True, exist_ok=True)
         results_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
         done = len(scored)
-        print(f"pinned {done}/{len(wanted)} cases -> {results_path}")
-        return 0
+        print(f"pinned {done}/{len(wanted)} cases, {n_err} errored -> {results_path}")
+        return 1 if n_err else 0
     violations = floor_violations(aggregate)
     if violations:
         print(
@@ -312,8 +376,8 @@ def main(argv: list[str] | None = None) -> int:
     results_path.parent.mkdir(parents=True, exist_ok=True)
     results_path.write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
     total = len(cases)
-    print(f"pinned {total}/{total} cases -> {output_path} + {results_path}")
-    return 0
+    print(f"pinned {total}/{total} cases, {n_err} errored -> {output_path} + {results_path}")
+    return 1 if n_err else 0
 
 
 if __name__ == "__main__":

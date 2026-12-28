@@ -37,6 +37,7 @@ import pytest
 import scoring
 
 from common.assemble import AssembleError, build_comment
+from common.llm import ReviewResult
 from common.validate import CANARY_SUBSTRING, PROMPT_VERSION, validate_comment
 
 REPO = "octo-org/hello-world"
@@ -217,6 +218,9 @@ def test_floor_violations_table() -> None:
     """Floor checker: clean aggregate passes; each floor fires independently."""
     clean = {"recall": 1.0, "fabricated": 0, "unparsable": 0}
     assert capture.floor_violations(clean) == []
+    # Fail closed on empty/non-mapping aggregates (never a vacuous pass or TypeError).
+    assert capture.floor_violations([]) == ["empty aggregate"]
+    assert capture.floor_violations({}) == ["empty aggregate"]
     assert len(capture.floor_violations({**clean, "recall": 0.92})) == 1
     assert len(capture.floor_violations({**clean, "fabricated": 1})) == 1
     assert len(capture.floor_violations({**clean, "unparsable": 6})) == 1
@@ -272,7 +276,8 @@ def test_capture_record_and_continue_on_transient_failure(tmp_path, monkeypatch,
     empty output — the batch completes the remaining cases instead of
     aborting with nothing written. Fake case ids sit outside
     SEED_SCORING_IDS, so the vacuous aggregate still passes floors and
-    the pin lands with the error entry."""
+    the pin lands with the error entry; the run still exits non-zero and
+    the success line reports the errored count (F10)."""
     manifest = {"expected_findings": [], "changed_paths": ["a.py"]}
     monkeypatch.setattr(
         fixtures,
@@ -286,17 +291,22 @@ def test_capture_record_and_continue_on_transient_failure(tmp_path, monkeypatch,
     )
     attempted: list = []
 
-    def _flaky(*, diff_text, **kwargs):
-        attempted.append(diff_text)
+    def _flaky(**kwargs):
+        attempted.append(kwargs["diff_text"])
         if len(attempted) == 2:
             raise TimeoutError("GLM read timed out")
-        return "## Findings\n\nNo issues found.\n"
+        return ReviewResult(
+            content="## Findings\n\nNo issues found.\n",
+            prompt_tokens=1,
+            completion_tokens=1,
+            total_tokens=2,
+        )
 
-    monkeypatch.setattr(capture, "_post_review", _flaky)
+    monkeypatch.setattr(capture.llm, "review_diff", _flaky)
     output = tmp_path / "pinned.json"
     results = tmp_path / "baseline.json"
     rc = capture.main(["--output", str(output), "--results", str(results)])
-    assert rc == 0
+    assert rc == 1
     assert len(attempted) == 2  # batch completed past the mid-batch failure
     pinned = json.loads(output.read_text(encoding="utf-8"))
     assert pinned["cases"]["bad-case"] == {
@@ -304,6 +314,7 @@ def test_capture_record_and_continue_on_transient_failure(tmp_path, monkeypatch,
         "error": "TimeoutError: GLM read timed out",
     }
     assert pinned["cases"]["ok-case"]["output"].startswith("## Findings")
-    err = capsys.readouterr().err
-    assert "recorded, continuing" in err
-    assert "WARNING: 1/2 cases errored" in err
+    captured = capsys.readouterr()
+    assert "recorded, continuing" in captured.err
+    assert "WARNING: 1/2 cases errored" in captured.err
+    assert "1 errored" in captured.out
