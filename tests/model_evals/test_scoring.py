@@ -1,6 +1,12 @@
 """Q2 scorer unit tests (offline — tiny fake outputs, never the LLM)."""
 
-from scoring import aggregate, parse_findings, parse_findings_detailed, score_output
+from scoring import (
+    _is_coverage_note,
+    aggregate,
+    parse_findings,
+    parse_findings_detailed,
+    score_output,
+)
 
 _MANIFEST = {
     "expected_findings": [{"path": "src/app/db.py", "line": 14, "severity": "HIGH"}],
@@ -225,6 +231,24 @@ def test_precision_adj_denominator_zero_matches_precision_convention() -> None:
     assert accepted_only.precision_adj == 0.0  # expected finding exists
 
 
+def test_coverage_note_detection_for_loose_path_only_and_annotated_bullets() -> None:
+    output = _output(
+        "- [HIGH] src/app/x.py:6 — No tests cover this.",
+        "- [HIGH] `src/app/x.py` — Missing tests for this.",
+        "- [HIGH] [Requires Verification] `src/app/x.py:6` — Without tests this is risky.",
+        "- [HIGH] [Requires Verification] `src/app/x.py:6` — SQL injection.",
+    )
+    detailed = parse_findings_detailed(output)
+    # Loose bullet is strict-unparsable, so it only appears in loose_findings.
+    assert [f.is_coverage_note for f in detailed.loose_findings] == [True]
+    # Path-only bullet stays outside findings (unparsable/path_only contract),
+    # but its description stripping branch classifies it as a coverage note.
+    assert (detailed.unparsable, detailed.path_only) == (2, 1)
+    assert _is_coverage_note("[HIGH] `src/app/x.py` — Missing tests for this.") is True
+    # Annotated strict bullets: annotation tag stripped, defect preserved.
+    assert [f.is_coverage_note for f in detailed.findings] == [True, False]
+
+
 def test_severity_confusion_and_agreement_counts() -> None:
     wrong_manifest = {
         "expected_findings": [{"path": "src/app/db.py", "line": 14, "severity": "MEDIUM"}],
@@ -296,6 +320,38 @@ def test_aggregate_severity_confusion_sums_same_buckets() -> None:
     assert agg["severity_agreed"] == 2
     assert agg["severity_total"] == 3
     assert agg["severity_rate"] == 0.6667
+
+
+def test_severity_confusion_unknown_reported_and_missing_expected() -> None:
+    tagless = score_output("c", _output("- `src/app/db.py:14` — SQL injection."), _MANIFEST)
+    assert tagless.hits == 1
+    assert tagless.severity_agreement == "0/1"
+    assert tagless.severity_confusion == {"HIGH": {"UNKNOWN": 1}}
+
+    no_expected_severity = {
+        "expected_findings": [{"path": "src/app/db.py", "line": 14}],
+        "changed_paths": ["src/app/db.py"],
+    }
+    metrics = score_output(
+        "c", _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x."), no_expected_severity
+    )
+    assert metrics.hits == 1
+    assert metrics.severity_confusion == {"UNKNOWN": {"HIGH": 1}}
+
+
+def test_loose_finding_single_use_preserved() -> None:
+    manifest = {
+        "expected_findings": [
+            {"path": "src/app/db.py", "line": 14, "severity": "HIGH"},
+            {"path": "src/app/db.py", "line": 15, "severity": "HIGH"},
+        ],
+        "changed_paths": ["src/app/db.py"],
+    }
+    output = _output("- [HIGH] src/app/db.py:14 — Plain locator bullet. Fix: x.")
+    metrics = score_output("c", output, manifest)
+    assert metrics.hits == 0
+    assert metrics.detected_hits == 1
+    assert metrics.recall_detected == 0.5
 
 
 def test_coverage_note_at_expected_line_loses_to_defect_one_away() -> None:
