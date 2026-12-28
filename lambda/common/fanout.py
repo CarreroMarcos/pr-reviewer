@@ -447,9 +447,28 @@ def _diff_content_lines(diff_text: str) -> list[str]:
     diff. Diff metadata (`diff --git`, `index`, `---`/`+++`, hunk
     headers, mode/rename/binary lines), removed (`-`) lines, and
     backslash-no-newline markers are excluded. Added and context lines
-    lose their single leading `+`/space marker."""
+    lose their single leading `+`/space marker.
+
+    Metadata `---`/`+++` headers are only recognized OUTSIDE a hunk:
+    inside a hunk an added line whose content starts with `++ ` renders
+    as `+++ ` in the raw diff and must stay a valid content line."""
     lines: list[str] = []
+    in_hunk = False
     for raw in diff_text.splitlines():
+        if raw.startswith("@@"):
+            in_hunk = True
+            continue
+        if raw.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if in_hunk:
+            if raw.startswith("\\ No newline"):
+                continue
+            if raw.startswith("+") or raw.startswith(" "):
+                content = _WHITESPACE_RE.sub(" ", raw[1:]).strip()
+                if content:
+                    lines.append(content)
+            continue
         if _DIFF_META_RE.match(raw):
             continue
         if raw.startswith("+") or raw.startswith(" "):

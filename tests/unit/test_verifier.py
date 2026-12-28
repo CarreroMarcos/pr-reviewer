@@ -297,8 +297,9 @@ def test_high_kill_with_non_diff_backtick_reroutes():
 
 
 def test_verified_without_diff_quote_reroutes_to_escalated():
+    source = verified_item("correctness:0", verification_note="reproduced offline")
     payload = {
-        "verified": [verified_item("correctness:0", verification_note="reproduced offline")],
+        "verified": [source],
         "killed": [],
         "escalated": [],
     }
@@ -306,13 +307,23 @@ def test_verified_without_diff_quote_reroutes_to_escalated():
     assert outcome["verified"] == []
     assert len(outcome["escalated"]) == 1
     escalated = outcome["escalated"][0]
-    assert escalated["escalation_reason"] == UNVERIFIED_REROUTE_NOTE
-    assert escalated["severity"] == "HIGH"
-    assert (escalated["file_path"], escalated["line_start"], escalated["line_end"]) == (
-        "a.py",
-        10,
-        12,
-    )
+    expected = {
+        **(source | {"escalation_reason": UNVERIFIED_REROUTE_NOTE}),
+    }
+    del expected["verification_note"]
+    assert escalated == expected
+    assert set(escalated) == {
+        "candidate_id",
+        "file_path",
+        "line_start",
+        "line_end",
+        "title",
+        "description",
+        "suggested_fix",
+        "severity",
+        "category",
+        "escalation_reason",
+    }
     done = failed_events(events, "verification_done")[0]
     assert (done["survived_n"], done["escalated_n"]) == (0, 1)
 
@@ -372,6 +383,50 @@ def test_cites_diff_quote_rejects_short_partial_substring():
     diff = "+alpha\n+beta\n"
     assert fanout_mod._cites_diff_quote("`et` cites a token", diff) is False
     assert fanout_mod._cites_diff_quote("`alpha` proves it", diff) is True
+
+
+def test_cites_diff_quote_accepts_added_line_starting_with_double_plus():
+    diff = (
+        "diff --git a/foo.py b/foo.py\n"
+        "--- a/foo.py\n"
+        "+++ b/foo.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+++ foo\n"
+        " context = 3\n"
+    )
+    assert fanout_mod._cites_diff_quote("`++ foo` is added", diff) is True
+    assert fanout_mod._cites_diff_quote("`+++ foo` is added", diff) is True
+    # The `+++ b/foo.py` file header stays metadata outside the hunk.
+    assert fanout_mod._cites_diff_quote("`+++ b/foo.py` is a header", diff) is False
+
+
+def test_mixed_source_escalated_order_model_then_rerouted_verified_then_kill():
+    mixed_candidates = [
+        candidate("model:0", severity="HIGH", category="correctness"),
+        candidate("ver:0", severity="LOW", category="tests"),
+        candidate("kill:0", severity="HIGH", category="security"),
+    ]
+    payload = {
+        "verified": [
+            verified_item(
+                "ver:0",
+                severity="LOW",
+                category="tests",
+                verification_note="no diff quote here",
+            )
+        ],
+        "killed": [{"candidate_id": "kill:0", "kill_reason": "no mechanism"}],
+        "escalated": [{**mixed_candidates[0], "escalation_reason": "model asked for human review"}],
+    }
+    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=mixed_candidates)
+    assert [item["candidate_id"] for item in outcome["escalated"]] == [
+        "model:0",
+        "ver:0",
+        "kill:0",
+    ]
+    assert outcome["escalated"][0]["escalation_reason"] == "model asked for human review"
+    assert outcome["escalated"][1]["escalation_reason"] == UNVERIFIED_REROUTE_NOTE
+    assert outcome["escalated"][2]["escalation_reason"] == "no mechanism"
 
 
 # --- policy: MEDIUM/LOW kills need cited reasons -----------------------------------

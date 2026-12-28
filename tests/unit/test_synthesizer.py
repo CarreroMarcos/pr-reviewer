@@ -662,10 +662,12 @@ def test_cap_findings_keeps_top_by_severity_and_preserves_input_order():
     kept, omitted_n = cap_findings(merged)
     assert omitted_n == 2
     assert len(kept) == DEFAULT_MAX_FINDINGS
-    # The two lowest-ranked (first LOW items in tie order) were dropped.
+    # The two lowest-ranked items were dropped: stable tie order keeps
+    # the earlier LOW entries and drops the trailing ones (c:16, c:17).
     dropped = [m for m in merged if m not in kept]
     assert len(dropped) == 2
     assert all(m["severity"] == "LOW" for m in dropped)
+    assert [m["candidate_id"] for m in dropped] == ["c:16", "c:17"]
     # Kept preserves dedupe input order (the event/eval-truth list order).
     assert [m["candidate_id"] for m in kept] == [m["candidate_id"] for m in merged if m in kept]
     severities = [m["severity"] for m in kept]
@@ -719,6 +721,10 @@ def test_stage_caps_survivors_and_notes_omission():
     assert "Note: 2 additional findings omitted from this comment." in prompt
     assert "lower-severity" not in prompt
     assert outcome.comment.count("\n- [") == DEFAULT_MAX_FINDINGS
+    assert outcome.comment.count("\n- [") <= DEFAULT_MAX_FINDINGS
+    marker = build_marker("o/r", 1)
+    verdict = validate_comment(marker + "\n" + outcome.comment, repo_full_name="o/r", pr_number=1)
+    assert verdict.reasons == ()
 
 
 # --- synthesizer two-section contract: parse + splice (+ degrade) -------------------
