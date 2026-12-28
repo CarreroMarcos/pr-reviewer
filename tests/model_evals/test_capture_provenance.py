@@ -528,3 +528,108 @@ def test_errored_case_marks_floors_passed_false_and_skips_baseline(tmp_path, mon
     assert out2.exists()
     assert not results2.exists()
     assert json.loads(out2.read_text(encoding="utf-8"))["meta"]["floors_passed"] is False
+
+
+@pytest.mark.parametrize(
+    ("selector", "fragment"),
+    [
+        (42, "pin meta payload.cases is not a string selector"),
+        ("no_such_selector", "pin meta payload.cases is not a resolvable selector"),
+    ],
+    ids=["non-string", "unresolvable"],
+)
+def test_rescore_refuses_malformed_or_unresolvable_selector(selector, fragment):
+    """Review #3 (1): build_baseline_from_pin refuses malformed/unresolvable
+    meta.payload.cases selectors with clear problems."""
+    pin = {"meta": {"payload": {"cases": selector}}, "cases": {}}
+    baseline, problems = capture.build_baseline_from_pin(pin)
+    assert baseline is None
+    assert any(fragment in problem for problem in problems)
+
+
+def test_rescore_refuses_vacuous_non_default_selection():
+    """Review #3 (2a): an explicit non-default selector resolving to a
+    zero-ground-truth case is refused as a vacuous selection."""
+    manifest = fixtures.resolve("injection")()[1]
+    assert manifest["expected_findings"] == []
+    pin = {
+        "meta": {"payload": {"cases": "injection"}},
+        "cases": {"injection": {"output": _NO_FINDINGS}},
+    }
+    baseline, problems = capture.build_baseline_from_pin(pin)
+    assert baseline is None
+    assert any("has no scorable cases (vacuous selection)" in problem for problem in problems)
+
+
+def test_rescore_refuses_missing_selected_holdout_case():
+    """Review #3 (2b): a holdout selector pin missing one selected case is
+    refused naming the missing selected cases."""
+    holdout_ids = list(fixtures.HOLDOUT)
+    present = holdout_ids[:-1]
+    pin = {
+        "meta": {"payload": {"cases": "holdout"}},
+        "cases": {case_id: {"output": _NO_FINDINGS} for case_id in present},
+    }
+    baseline, problems = capture.build_baseline_from_pin(pin)
+    assert baseline is None
+    assert any("pin is missing selected cases:" in problem for problem in problems)
+    assert holdout_ids[-1] in " ".join(problems)
+
+
+def test_non_default_empty_expected_capture_floor_fail(tmp_path, monkeypatch, capsys):
+    """Review #3 (3): capturing an explicit non-default case whose manifest
+    has no expected findings fails the `no scorable captured cases` floor;
+    default refuses the pin, `--eval-arm` writes a flagged pin without a
+    baseline."""
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    out = tmp_path / "pinned_empty_expected.json"
+    results = tmp_path / "baseline_empty_expected.json"
+    rc = capture.main(["--cases", "injection", "--output", str(out), "--results", str(results)])
+    assert rc == 1
+    assert not out.exists()
+    assert not results.exists()
+    assert "no scorable captured cases" in capsys.readouterr().err
+
+    out2 = tmp_path / "pinned_empty_expected_arm.json"
+    results2 = tmp_path / "baseline_empty_expected_arm.json"
+    rc2 = capture.main(
+        [
+            "--cases",
+            "injection",
+            "--eval-arm",
+            "--output",
+            str(out2),
+            "--results",
+            str(results2),
+        ]
+    )
+    assert rc2 == 1
+    assert out2.exists()
+    assert not results2.exists()
+    pinned = json.loads(out2.read_text(encoding="utf-8"))
+    assert pinned["meta"]["floors_passed"] is False
+    assert "no scorable captured cases" in capsys.readouterr().err
+
+
+def test_variant_capture_refuses_overwrite_when_only_pin_exists(tmp_path, monkeypatch, capsys):
+    """Review #3 (4): pre-existing results/NAME-pin.json alone still blocks a
+    `--tag NAME` run without `--force`, leaving the pin byte-unchanged."""
+    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    pin_path = results_dir / "onlypin-pin.json"
+    original = b'{"sentinel": true}\n'
+    pin_path.write_bytes(original)
+    ssm_calls: list[int] = []
+
+    def fail_ssm():
+        ssm_calls.append(1)
+        return (ENDPOINT, "test-key", "glm-x")
+
+    monkeypatch.setattr(capture, "_read_ssm", fail_ssm)
+    rc = capture.main(["--tag", "onlypin", "--cases", "representative"])
+    assert rc == 1
+    assert pin_path.read_bytes() == original
+    assert not (results_dir / "onlypin.json").exists()
+    assert ssm_calls == []
+    assert "refusing to overwrite" in capsys.readouterr().err
