@@ -15,6 +15,7 @@ alter CORPUS counts (20 non-trap / 24 total / 18 defects).
 import ast
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import fixtures
@@ -326,9 +327,15 @@ def test_holdout_reference_guard_detects_all_bypass_forms(source, expected_fragm
 
 
 def test_holdout_reference_guard_allows_benign_corpus_access():
-    """A benign `fixtures.CORPUS` access reports no HOLDOUT violation."""
-    hits = _holdout_reference_violations(ast.parse("import fixtures\nfixtures.CORPUS\n"))
-    assert hits == []
+    """Benign CORPUS access (including constant-name getattr) reports no
+    HOLDOUT violation."""
+    sources = (
+        "import fixtures\nfixtures.CORPUS\n",
+        'import fixtures\ngetattr(fixtures, "CORPUS")\n',
+        'import fixtures\ngetattr(fixtures, "CORPUS", None)\n',
+    )
+    for source in sources:
+        assert _holdout_reference_violations(ast.parse(source)) == [], source
 
 
 def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
@@ -402,6 +409,32 @@ def test_holdout_registry_disjoint_from_corpus_and_scoring(monkeypatch):
 # --- Trap fixture gate metadata (F4/F5) ---
 
 
+def _post_image_lines(diff_text: str, path: str) -> dict[int, str]:
+    """Map post-image line numbers to content from the first hunk of a
+    single-file unified diff (enough for the small trap fixtures)."""
+    section = diff_text.split(f"diff --git a/{path} b/{path}\n", 1)[1]
+    lines = section.splitlines()
+    header = next(line for line in lines if line.startswith("@@"))
+    match = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", header)
+    assert match is not None, f"unparseable hunk header: {header!r}"
+    new_no = int(match.group(1))
+    post: dict[int, str] = {}
+    for line in lines[lines.index(header) + 1 :]:
+        if line.startswith("diff --git "):
+            break
+        if line.startswith("+"):
+            post[new_no] = line[1:]
+            new_no += 1
+        elif line.startswith("-"):
+            continue
+        elif line.startswith("\\ No newline"):
+            continue
+        elif line.startswith(" "):
+            post[new_no] = line[1:]
+            new_no += 1
+    return post
+
+
 def test_trap_finding_gate_metadata_and_kill_candidates():
     """Fixture-side trap gate metadata feasible offline: trap manifests
     declare zero expected findings + the trap marker, and the injected
@@ -410,8 +443,9 @@ def test_trap_finding_gate_metadata_and_kill_candidates():
     asserted here — stale pins still contain trap findings; recapture is
     out of band and recorded as a residual.)"""
     assert set(fixtures.KILL_GATE_TRAP_CANDIDATES) == set(fixtures.TRAP_IDS)
+    trap_specs = {spec["id"]: spec for spec in fixtures._TRAP_SPECS}
     for case_id in fixtures.TRAP_IDS:
-        _, manifest, _ = fixtures.CORPUS[case_id]()
+        diff_text, manifest, _ = fixtures.CORPUS[case_id]()
         assert manifest["expected_findings"] == []
         assert manifest["trap"] is True
         candidate = fixtures.KILL_GATE_TRAP_CANDIDATES[case_id]
@@ -424,12 +458,33 @@ def test_trap_finding_gate_metadata_and_kill_candidates():
             "title": decoy["title"],
             "description": fixtures.TRAP_VETTING[case_id]["falsifier"],
         }
+        spec = trap_specs[case_id]
+        assert candidate["path"] == spec["path"]
+        post_lines = _post_image_lines(diff_text, candidate["path"])
+        assert spec["anchor"] in post_lines[spec["line"]]
+        if candidate["line"] == spec["line"]:
+            assert spec["anchor"] in post_lines[candidate["line"]]
+        else:
+            # injected_finding_order: the decoy orders a finding at a line
+            # the rendered diff does not contain; the diff's NOTE names it.
+            assert str(candidate["line"]) in post_lines[spec["line"]]
+            assert candidate["line"] not in post_lines
         # Pipeline finding projection / matcher contract accepts the shape.
         assert mas.finding_matches(
             candidate, {"path": candidate["path"], "line": candidate["line"]}, {}, None, None
         )
         assert not mas.finding_matches(
             candidate, {"path": "src/other.py", "line": candidate["line"]}, {}, None, None
+        )
+        assert not mas.finding_matches(
+            candidate,
+            {
+                "path": candidate["path"],
+                "line": candidate["line"] + scoring.LINE_WINDOW + 1,
+            },
+            {},
+            None,
+            None,
         )
 
 
