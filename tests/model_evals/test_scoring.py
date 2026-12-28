@@ -89,3 +89,24 @@ def test_path_only_classification_preserves_unparsable_and_miss() -> None:
         )
         assert (ident.hits, ident.path_only, ident.unparsable) == (0, 0, 1)
     assert aggregate([path_only])["path_only"] == 1
+
+
+def test_omission_note_skipped_not_unparsable() -> None:
+    bullets = [f"- [HIGH] `src/app/db.py:{100 + i * 10}` — Defect {i}. Fix: x." for i in range(20)]
+    plural = _output(*bullets, "Note: 2 additional findings omitted from this comment.")
+    findings, unparsable = parse_findings(plural)
+    assert (len(findings), unparsable) == (20, 0)
+    metrics = score_output("c", plural, _MANIFEST)
+    assert (metrics.unparsable, metrics.path_only) == (0, 0)
+    singular = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "Note: 1 additional finding omitted from this comment.",
+    )
+    findings_singular, unparsable_singular = parse_findings(singular)
+    assert (len(findings_singular), unparsable_singular) == (1, 0)
+    ordinary = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "Note: several findings were omitted from this comment.",
+    )
+    findings_ordinary, unparsable_ordinary = parse_findings(ordinary)
+    assert (len(findings_ordinary), unparsable_ordinary) == (1, 1)

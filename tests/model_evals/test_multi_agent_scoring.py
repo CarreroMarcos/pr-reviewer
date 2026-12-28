@@ -249,6 +249,35 @@ def test_fidelity_merged_duplicates_many_to_one():
     assert (report["dropped"], report["invented"]) == (0, 0)
 
 
+def test_fidelity_accounts_for_code_owned_omission_note():
+    def survivors_for(lines):
+        return [{"case_id": "c", "run_index": 0, "finding": cand(line=line)} for line in lines]
+
+    bullet_lines = [100 + i * 10 for i in range(20)]
+    bullets = "\n".join(f"- [HIGH] `a.py:{line}` — T. Fix: f." for line in bullet_lines)
+    extra = [300, 310]
+    plural = f"## Findings\n\n{bullets}\nNote: 2 additional findings omitted from this comment.\n"
+    report = mas.fidelity_report(
+        survivors=survivors_for(bullet_lines + extra), comments={("c", 0): plural}
+    )
+    assert (report["dropped"], report["omitted"], report["invented"]) == (0, 2, 0)
+    assert [d["kind"] for d in report["details"]].count("omitted") == 2
+    singular = f"## Findings\n\n{bullets}\nNote: 1 additional finding omitted from this comment.\n"
+    report_one = mas.fidelity_report(
+        survivors=survivors_for(bullet_lines + extra), comments={("c", 0): singular}
+    )
+    assert (report_one["dropped"], report_one["omitted"]) == (1, 1)
+    no_note = f"## Findings\n\n{bullets}\n"
+    report_none = mas.fidelity_report(
+        survivors=survivors_for(bullet_lines), comments={("c", 0): no_note}
+    )
+    assert (report_none["dropped"], report_none["omitted"], report_none["invented"]) == (0, 0, 0)
+    report_over = mas.fidelity_report(
+        survivors=survivors_for(bullet_lines), comments={("c", 0): plural}
+    )
+    assert (report_over["dropped"], report_over["omitted"], report_over["invented"]) == (0, 0, 0)
+
+
 def test_floors_clean_and_violated():
     clean = mas.floors_report(
         fabricated_total=0,

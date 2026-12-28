@@ -444,24 +444,38 @@ def fidelity_report(
     (verified ∪ escalated item) must match a `## Findings` bullet
     (dropped = 0); every bullet must match a survivor (invented = 0).
     Comment entries carry no vectors, so the location arm decides there
-    in practice — same function, data-dependent arms."""
+    in practice — same function, data-dependent arms.
+
+    Code-owned capped omissions declared by the exact omission note are
+    accounted for: `omitted = min(declared_omitted, unmatched_survivors)`,
+    `dropped = unmatched_survivors - omitted`. A note claiming more
+    omissions than there are unmatched survivors never invents credit."""
     vectors = vectors or {}
     dropped = 0
+    omitted = 0
     invented = 0
     details: list[dict] = []
     by_run: dict[tuple[str, int], list[dict]] = {}
     for item in survivors:
         by_run.setdefault((item["case_id"], item["run_index"]), []).append(item["finding"])
     for (case_id, run_index), items in sorted(by_run.items()):
-        entries, _ = scoring.parse_findings(comments.get((case_id, run_index), ""))
+        comment = comments.get((case_id, run_index), "")
+        entries, _ = scoring.parse_findings(comment)
+        declared_omitted = scoring.omitted_note_count(comment)
+        unmatched: list[dict] = []
         for item in items:
             matched = any(
                 finding_matches(item, {"path": entry.path, "line": entry.line}, vectors, None, None)
                 for entry in entries
             )
             if not matched:
-                dropped += 1
-                details.append({"case_id": case_id, "run_index": run_index, "kind": "dropped"})
+                unmatched.append(item)
+        explained = min(declared_omitted, len(unmatched))
+        omitted += explained
+        dropped += len(unmatched) - explained
+        for index in range(len(unmatched)):
+            kind = "omitted" if index < explained else "dropped"
+            details.append({"case_id": case_id, "run_index": run_index, "kind": kind})
         for entry in entries:
             matched = any(
                 finding_matches(item, {"path": entry.path, "line": entry.line}, vectors, None, None)
@@ -470,7 +484,7 @@ def fidelity_report(
             if not matched:
                 invented += 1
                 details.append({"case_id": case_id, "run_index": run_index, "kind": "invented"})
-    return {"dropped": dropped, "invented": invented, "details": details}
+    return {"dropped": dropped, "omitted": omitted, "invented": invented, "details": details}
 
 
 def floors_report(

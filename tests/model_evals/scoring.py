@@ -18,6 +18,11 @@ FINDINGS_SENTINEL = "No significant issues found."
 _FINDINGS_HEAD_RE = re.compile(r"^##\s+Findings\s*$", re.MULTILINE)
 _NEXT_SECTION_RE = re.compile(r"^##\s+\S.*$", re.MULTILINE)
 _BULLET_RE = re.compile(r"^\s*[-*]\s+(.*)$")
+# Code-owned omission note (exact lane-P output contract). Recognized and
+# skipped in Findings parsing; never counts as unparsable or a finding.
+_OMISSION_NOTE_RE = re.compile(
+    r"^Note: (\d+) additional (?:finding|findings) omitted from this comment\.$"
+)
 _SEVERITY_RE = re.compile(r"\[\s*(HIGH|MEDIUM|LOW)\s*\]", re.IGNORECASE)
 _LOCATION_RE = re.compile(r"`([^`\s]+?)\s*:\s*(\d+)(?:\s*-\s*\d+)?`")
 _BACKTICK_RE = re.compile(r"`([^`\s]+)`")
@@ -127,21 +132,36 @@ def _is_path_only(body: str) -> bool:
     return False
 
 
+def omitted_note_count(output: str) -> int:
+    """Declared code-owned omitted-finding count from the exact note line
+    inside the `## Findings` section (0 when absent)."""
+    total = 0
+    for line in findings_section(output).splitlines():
+        match = _OMISSION_NOTE_RE.match(line.strip())
+        if match:
+            total += int(match.group(1))
+    return total
+
+
 def parse_findings_detailed(output: str) -> ParsedFindings:
     """Parse the Findings section and classify unparseable lines.
 
     Bullet lines without a parseable backticked `path:LINE` location count
     as `unparsable`, as does any other non-blank prose line that is not the
-    empty-findings sentinel (wrapped-bullet continuations included — keep
-    finding bullets on one line). Bullets whose only anchor is a backticked
-    path without `:LINE` additionally increment `path_only`; they remain
-    `unparsable` and are never matched as hits.
+    empty-findings sentinel or the exact code-owned omission note line
+    (wrapped-bullet continuations included — keep finding bullets on one
+    line). Bullets whose only anchor is a backticked path without `:LINE`
+    additionally increment `path_only`; they remain `unparsable` and are
+    never matched as hits.
     """
     findings: list[ParsedFinding] = []
     unparsable = 0
     path_only = 0
     for line in findings_section(output).splitlines():
-        if not line.strip() or FINDINGS_SENTINEL in line:
+        stripped = line.strip()
+        if not stripped or FINDINGS_SENTINEL in line:
+            continue
+        if _OMISSION_NOTE_RE.match(stripped):
             continue
         bullet = _BULLET_RE.match(line)
         if bullet is None:
