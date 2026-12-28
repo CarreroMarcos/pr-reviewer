@@ -82,7 +82,7 @@ def build_result(
     cases = pin.get("cases") or {}
     if not cases:
         raise SystemExit("pin has no cases to score — refusing to emit a vacuous report")
-    meta = pin.get("meta") if isinstance(pin, Mapping) else None
+    meta = pin.get("meta")
     if not isinstance(meta, Mapping):
         raise SystemExit("pin meta missing or not a mapping — cannot compute subtle_expected")
     runs_per_case = meta.get("runs_per_case")
@@ -283,6 +283,20 @@ def build_result(
     return result
 
 
+def _repo_relative_path(path: Path | str) -> str | None:
+    """Normalized POSIX path relative to the repo root, or None when the
+    input lies outside the repo.
+
+    Recorded `prior_round_inputs[].path` is informational/optional — the
+    input `sha256` is the provenance identity — so paths outside the repo
+    (which would leak local filesystem layout into committed reports) are
+    omitted rather than echoed verbatim."""
+    resolved = Path(path).resolve()
+    if not resolved.is_relative_to(_ROOT):
+        return None
+    return resolved.relative_to(_ROOT).as_posix()
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Recompute the t046 multi-agent gate report.")
     parser.add_argument(
@@ -320,7 +334,14 @@ def main(argv: list[str] | None = None) -> None:
                 f"got {type(record).__name__}"
             )
         prior_rounds.append(record)
-        prior_round_inputs.append({"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()})
+        # `path` is informational/optional: repo-relative when inside the
+        # repo, None otherwise (sha256 remains the provenance identity).
+        prior_round_inputs.append(
+            {
+                "path": _repo_relative_path(path),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        )
     result = build_result(
         pin, base, prior_rounds=prior_rounds, prior_round_inputs=prior_round_inputs
     )

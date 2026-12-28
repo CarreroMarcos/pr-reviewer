@@ -264,11 +264,12 @@ def test_main_loads_repeated_prior_rounds(tmp_path, monkeypatch):
     assert result["inputs"]["prior_rounds"] == 2
     assert result["inputs"]["prior_round_inputs"] == [
         {
-            "path": str(prior_a),
+            # Outside the repo root: path omitted, sha256 identifies the input.
+            "path": None,
             "sha256": hashlib.sha256(prior_a.read_bytes()).hexdigest(),
         },
         {
-            "path": str(prior_b),
+            "path": None,
             "sha256": hashlib.sha256(prior_b.read_bytes()).hexdigest(),
         },
     ]
@@ -277,6 +278,24 @@ def test_main_loads_repeated_prior_rounds(tmp_path, monkeypatch):
     assert result["band_resolution"]["resolved"] is False
     assert result["verdicts"]["precision"] != "pass"
     assert result["effort"] == "needs-mars-ruling"
+
+
+def test_main_records_repo_relative_prior_round_path(tmp_path, monkeypatch):
+    out_path = _wire_main_fixtures(tmp_path, monkeypatch)
+    # Treat tmp_path as the repo root so the input lives inside it.
+    monkeypatch.setattr(t046, "_ROOT", tmp_path.resolve())
+    prior = tmp_path / "rounds" / "prior.json"
+    prior.parent.mkdir()
+    prior.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.10}}))
+    unnormalized = tmp_path / "rounds" / ".." / "rounds" / "prior.json"
+    t046.main(["--prior-round", str(unnormalized)])
+    result = json.loads(out_path.read_text())
+    assert result["inputs"]["prior_round_inputs"] == [
+        {
+            "path": "rounds/prior.json",
+            "sha256": hashlib.sha256(prior.read_bytes()).hexdigest(),
+        }
+    ]
 
 
 @pytest.mark.parametrize(
