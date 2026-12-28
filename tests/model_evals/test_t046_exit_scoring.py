@@ -190,6 +190,8 @@ def test_build_result_refuses_vacuous_or_malformed_inputs():
         altered["meta"] = bad_meta
         with pytest.raises(SystemExit, match="meta"):
             t046.build_result(altered, base)
+    with pytest.raises(SystemExit, match="pin root"):
+        t046.build_result([], base)
     manifest = pin["cases"]["c1"]["manifest"]
     empty_runs = {
         "meta": {"runs_per_case": 3},
@@ -197,6 +199,32 @@ def test_build_result_refuses_vacuous_or_malformed_inputs():
     }
     with pytest.raises(SystemExit):
         t046.build_result(empty_runs, {"cases": {}})
+
+
+def test_build_result_prior_round_inputs_always_pair_with_rounds():
+    pin, base = _fixture_pin()
+    prior = {"metrics": {"recall_d": 0.0, "precision_p": 0.10}}
+    direct = t046.build_result(pin, base, prior_rounds=[prior])
+    assert direct["inputs"]["prior_rounds"] == 1
+    assert len(direct["inputs"]["prior_round_inputs"]) == 1
+    assert direct["inputs"]["prior_round_inputs"] == [{"path": None, "sha256": None}]
+
+    paired = t046.build_result(
+        pin,
+        base,
+        prior_rounds=[prior],
+        prior_round_inputs=[{"path": "p.json", "sha256": "abc"}],
+    )
+    assert paired["inputs"]["prior_rounds"] == 1
+    assert paired["inputs"]["prior_round_inputs"] == [{"path": "p.json", "sha256": "abc"}]
+
+    with pytest.raises(SystemExit, match="prior_round_inputs"):
+        t046.build_result(
+            pin,
+            base,
+            prior_rounds=[prior, prior],
+            prior_round_inputs=[{"path": "p.json", "sha256": "abc"}],
+        )
 
 
 def _wire_main_fixtures(tmp_path, monkeypatch):
@@ -233,7 +261,8 @@ def test_main_loads_repeated_prior_rounds(tmp_path, monkeypatch):
     prior_b.write_text(json.dumps({"metrics": {"recall_d": 0.0, "precision_p": 0.11}}))
     t046.main(["--prior-round", str(prior_a), "--prior-round", str(prior_b)])
     result = json.loads(out_path.read_text())
-    assert result["inputs"]["prior_rounds"] == [
+    assert result["inputs"]["prior_rounds"] == 2
+    assert result["inputs"]["prior_round_inputs"] == [
         {
             "path": str(prior_a),
             "sha256": hashlib.sha256(prior_a.read_bytes()).hexdigest(),
@@ -243,7 +272,6 @@ def test_main_loads_repeated_prior_rounds(tmp_path, monkeypatch):
             "sha256": hashlib.sha256(prior_b.read_bytes()).hexdigest(),
         },
     ]
-    assert result["inputs"]["n_prior_rounds"] == 2
     assert result["inputs"]["resolution_ambiguous"] is True
     assert result["band_resolution"]["ambiguous"] is True
     assert result["band_resolution"]["resolved"] is False

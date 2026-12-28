@@ -77,8 +77,9 @@ def build_result(
     on the pin or prior round records is ignored: only measured deltas
     count, and a missing/ambiguous round never resolves a gate to `pass`.
     """
-    cases = pin.get("cases") if isinstance(pin, Mapping) else None
-    cases = cases or {}
+    if not isinstance(pin, Mapping):
+        raise SystemExit("pin root is not a mapping — refusing to emit a vacuous report")
+    cases = pin.get("cases") or {}
     if not cases:
         raise SystemExit("pin has no cases to score — refusing to emit a vacuous report")
     meta = pin.get("meta") if isinstance(pin, Mapping) else None
@@ -207,7 +208,15 @@ def build_result(
         )
 
     prior_rounds = list(prior_rounds or [])
-    prior_round_inputs = list(prior_round_inputs or [])
+    if prior_round_inputs is None:
+        prior_round_inputs = [{"path": None, "sha256": None} for _ in prior_rounds]
+    else:
+        prior_round_inputs = list(prior_round_inputs)
+        if len(prior_round_inputs) != len(prior_rounds):
+            raise SystemExit(
+                f"prior_round_inputs has {len(prior_round_inputs)} record(s) but "
+                f"prior_rounds has {len(prior_rounds)} — refusing unpaired inputs"
+            )
     measured = [mas.round_measurements(record) for record in prior_rounds]
     prior_ambiguous = any(m is None for m in measured) or len(measured) > 1
     d2 = p2 = None
@@ -255,8 +264,8 @@ def build_result(
         "robust_cases": sorted(robust),
         "baseline_cases": len(base["cases"]),
         "d2_p2": [d2, p2] if d2 is not None and p2 is not None else None,
-        "prior_rounds": prior_round_inputs,
-        "n_prior_rounds": len(prior_rounds),
+        "prior_rounds": len(prior_rounds),
+        "prior_round_inputs": prior_round_inputs,
         "resolution_ambiguous": prior_ambiguous,
         "multi_arm_effort": meta.get("effort"),
         "kills_checked": kill.get("kills_checked"),
