@@ -67,7 +67,7 @@ def test_read_ssm_is_one_shared_helper(monkeypatch, capsys):
     assert "secret-key-value" not in repr(calls)
 
 
-def test_socket_guard_blocks_until_acceptance_live():
+def test_socket_guard_blocks_until_acceptance_live(tmp_path):
     """conftest blocks socket connects, datagram sends, and hostname
     resolution unconditionally in the offline suite; ACCEPTANCE_LIVE=1 at
     launch is the only escape hatch. No real connection is made."""
@@ -77,6 +77,7 @@ def test_socket_guard_blocks_until_acceptance_live():
         pytest.skip("ACCEPTANCE_LIVE=1: offline socket guard intentionally disabled")
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        assert isinstance(sock, _socket.socket)
         with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
             sock.connect(("127.0.0.1", 9))
         with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
@@ -86,6 +87,7 @@ def test_socket_guard_blocks_until_acceptance_live():
 
     # Datagram (UDP) paths cannot bypass the connection guard.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        assert isinstance(udp, _socket.socket)
         with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
             udp.sendto(b"probe", ("127.0.0.1", 9))
         if hasattr(udp, "sendmsg"):
@@ -137,6 +139,20 @@ def test_socket_guard_blocks_until_acceptance_live():
             tcp.send(b"probe")
         with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
             tcp.sendall(b"probe")
+
+    # Local AF_UNIX datagram sends are permitted too; AF_INET sendto/sendmsg
+    # remain blocked (checked above).
+    unix_path = str(tmp_path / "guard.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as unix_srv:
+        unix_srv.bind(unix_path)
+        unix_srv.settimeout(5.0)
+        assert isinstance(unix_srv, _socket.socket)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as unix_cli:
+            unix_cli.sendto(b"local", unix_path)
+            assert unix_srv.recv(5) == b"local"
+            if hasattr(unix_cli, "sendmsg"):
+                unix_cli.sendmsg([b"local2"], [], 0, unix_path)
+                assert unix_srv.recv(6) == b"local2"
 
     # `_socket.SocketType` is the raw C type alias: it must be repointed at
     # the guarding subclass and every construction path blocked. The public
