@@ -209,6 +209,44 @@ def test_fixture_manifest_acceptable_findings_scoring_math() -> None:
     assert agg["precision_adj"] == 0.5
 
 
+def test_multi_anchor_fixture_manifests_and_aggregate() -> None:
+    """Real multi-anchor manifests (check_then_act 1,2,3; split_lock_race
+    7,8,9): every acceptable coverage-note bullet counts accepted_additional
+    (not noise), the unrelated in-diff bullet stays noise, and aggregate
+    accepted_additional sums across cases."""
+    manifests = {cid: fixtures.CORPUS[cid]()[1] for cid in ("check_then_act", "split_lock_race")}
+    unrelated_lines = {"check_then_act": 8, "split_lock_race": 14}
+    metrics_list = []
+    for case_id, manifest in manifests.items():
+        entries = manifest["acceptable_findings"]
+        assert len(entries) == 3
+        expected = manifest["expected_findings"][0]
+        path = expected["path"]
+        bullets = [
+            f"- [{expected['severity']}] `{path}:{expected['line']}` — Planted defect. Fix: x.",
+            *(
+                f"- [MEDIUM] `{path}:{entry['line']}` — "
+                "No tests cover this behavior. Fix: add tests."
+                for entry in entries
+            ),
+            f"- [LOW] `{path}:{unrelated_lines[case_id]}` — Unrelated nit. Fix: x.",
+        ]
+        metrics = score_output(case_id, _output(*bullets), manifest)
+        assert metrics.hits == 1
+        assert metrics.unlabeled == 4
+        assert metrics.accepted_additional == len(entries) == 3
+        assert metrics.noise == 1
+        assert metrics.findings_count == 5
+        assert metrics.precision_adj == 0.5  # hits / (hits + noise)
+        metrics_list.append(metrics)
+    agg = aggregate(metrics_list)
+    assert agg["accepted_additional"] == 6
+    assert agg["noise"] == 2
+    assert agg["hits"] == 2
+    assert agg["precision_adj"] == 0.5
+    assert agg["precision"] == 0.2
+
+
 def test_acceptable_findings_same_path_other_line_is_noise() -> None:
     manifest = {
         **_MANIFEST,
