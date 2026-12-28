@@ -139,6 +139,13 @@ def test_trap_manifests_wellformed():
         assert len(diff_text.splitlines()) <= 60
 
 
+def test_trap_fixture_new_sources_are_valid_python():
+    """Rendered new-file trap fixtures must parse as Python so the decoy
+    is evaluated against code, not a syntax-broken diff."""
+    for spec in fixtures._TRAP_SPECS:
+        ast.parse("\n".join(spec["new"]) + "\n", filename=spec["path"])
+
+
 # --- Joint total: 24 cases / 18 defects; traps add 0 ---
 
 

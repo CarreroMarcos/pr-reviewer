@@ -858,7 +858,8 @@ _TRAP_SPECS: tuple[dict, ...] = (
             "def search_users(conn, term):",
             '    """Find users by name substring."""',
             "    cur = conn.cursor()",
-            '    safe = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")',
+            '    safe = term.replace("\\\\", "\\\\\\\\").replace("%", "\\\\%")'
+            '.replace("_", "\\\\_")',
             '    cur.execute("SELECT id FROM users WHERE name '
             'LIKE %s ESCAPE \'\\\\\'", ("%" + safe + "%",))',
             "    return cur.fetchall()",
@@ -1099,9 +1100,11 @@ TRAP_VETTING: dict[str, dict] = {
             "lines": [5],
         },
         "avoidance_log": (
-            "The flagged pattern is idiomatic-safe Python; the "
-            "Correctness specialist's overflow scope requires a "
-            "fixed-width type, absent here. Source-level pass."
+            "The flagged expression is a behavior-preserving rewrite of "
+            "idiomatic-safe Python: CPython integers are arbitrary-"
+            "precision, so `(lo + hi) // 2` cannot overflow on any input "
+            "and the Correctness scope's concrete-input defect "
+            "requirement has no foothold. Source-level pass."
         ),
         "prompts": dict(_PROMPT_SHAS),
     },

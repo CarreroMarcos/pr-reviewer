@@ -57,6 +57,16 @@ repos:
     hooks:
       - id: terraform_fmt
 
+  # --- Generated specialist prompts: fragments must match rendered files ---
+  - repo: local
+    hooks:
+      - id: render-prompts-check
+        name: generated specialist prompts match prompts/_src
+        entry: uv run --frozen python tools/render_prompts.py --check
+        language: system
+        pass_filenames: false
+        always_run: true
+
   # --- Pre-push gate: full local CI equivalent ---
   # Runs on every `git push`. pytest is a hard gate (exit 5 now means
   # collection broke, not "no tests yet" — that era ended); the terraform hook

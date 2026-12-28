@@ -23,6 +23,13 @@ VETTING_RECORD_PATH = EVAL_DIR / "prompt_vetting_record.json"
 GITIGNORE_PATH = EVAL_DIR.parent.parent / ".gitignore"
 
 SOURCE_PIN_SHA256 = "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9"
+_FANOUT_PROMPT_FILES = {
+    "specialist_correctness": "specialist_correctness.md",
+    "specialist_security": "specialist_security.md",
+    "specialist_tests": "specialist_tests.md",
+    "verifier": "verifier.md",
+    "synthesizer": "synthesizer.md",
+}
 _EVAL_COMMAND_TOKEN_RE = re.compile(r"(?:^|[;&|\n])\s*eval(?:\s|$)", re.MULTILINE)
 _PROFILE_PLACEHOLDER = "AWS_PROFILE=<capture-profile>"
 
@@ -73,6 +80,21 @@ def test_vetting_record_binds_prompt_registry():
     }
     for case_id in fixtures.TRAP_IDS:
         assert fixtures.TRAP_VETTING[case_id]["prompts"] == record["bound_prompts"]
+
+
+def test_fanout_prompts_declare_prompt_version():
+    """Every fan-out prompt carries its own non-empty `prompt_version:`
+    header (new-eval prep; the single-pass system prompt stays v3)."""
+    prompts_dir = EVAL_DIR.parent.parent / "prompts"
+    for key, filename in _FANOUT_PROMPT_FILES.items():
+        text = (prompts_dir / filename).read_text(encoding="utf-8")
+        match = re.search(r"^`?prompt_version:\s*([^\s`]*)`?\s*$", text, re.MULTILINE)
+        assert match is not None, f"{key}: {filename} missing prompt_version header"
+        version = match.group(1)
+        assert version, f"{key}: {filename} has empty prompt_version"
+        assert re.fullmatch(r"v\d+", version), (
+            f"{key}: {filename} prompt_version {version!r} is not a vN version"
+        )
 
 
 def test_manifest_pin_provenance_matches_vetting_record():
