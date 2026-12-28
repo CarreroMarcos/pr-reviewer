@@ -2,15 +2,18 @@
 closed-schema pin).
 
 Policy (code-enforced — severity rides trusted candidate data, so both
-rules are mechanically checkable): unverifiable HIGH → `escalated`
-(never killed, no exceptions); MEDIUM/LOW killed ONLY with a non-empty
-`kill_reason` (the "citing missing evidence" substance is prompt
-contract) — a kill without one reroutes to `escalated`, never fails.
-Closed §6 Verifier Output schema: any field outside the pinned
-properties, any unknown/duplicated/omitted `candidate_id` → the stage
-fails (`verification_failed` event + `FanoutDegraded`, never forwarded).
-The verifier re-anchors coordinates; the code counts moves onto
-`verification_done.coordinates_reanchored_n`.
+rules are mechanically checkable): a `verified` item stands ONLY when
+its `verification_note` opens with a backticked quote of an added/context
+diff line, else it reroutes to `escalated`; NO HIGH-severity kill ever
+stands — every HIGH kill reroutes to `escalated` regardless of quotes;
+MEDIUM/LOW kills stand ONLY with a non-blank `kill_reason`, else reroute
+to `escalated` — never a stage failure. Closed §6 Verifier Output schema: any field outside the
+pinned properties, any unknown/duplicated/omitted `candidate_id` → the
+stage fails (`verification_failed` event + `FanoutDegraded`, never
+forwarded). The verifier re-anchors coordinates; the code counts moves
+onto `verification_done.coordinates_reanchored_n`. The verifier leg
+receives the diff ONLY inside its system template (`diff_text=""` on the
+LLM callable — no duplicate user-message diff).
 """
 
 import concurrent.futures
@@ -28,13 +31,26 @@ from common.fanout import FanoutDegraded, run_verifier
 from common.llm import LlmError, ReviewResult
 
 V_PROMPT = "VPrompt-sentinel"
-DIFF_TEXT = "diff --git a/foo.py b/foo.py"
+DIFF_TEXT = (
+    "diff --git a/foo.py b/foo.py\n"
+    "index 1234567..89abcde 100644\n"
+    "--- a/foo.py\n"
+    "+++ b/foo.py\n"
+    "@@ -1,3 +1,4 @@\n"
+    "-old_value = 1\n"
+    "+new_value = 2\n"
+    " context = 3\n"
+)
 
 API_KEY = "glm-test-key-not-a-credential"  # noqa: S105 (dummy fixture)
 MODEL = "glm-5.3-flash"
 ENDPOINT = "https://api.z.ai/v1/chat/completions"
 
 REROUTE_MARKER = "rerouted by policy: kill lacked evidence citation"
+UNVERIFIED_REROUTE_NOTE = "rerouted by policy: verification note cited no diff evidence"
+# A verification note that OPENS with a backticked quote of an added diff
+# content line (present in DIFF_TEXT) — passes the evidence gate.
+VERIFIED_NOTE = "`new_value = 2` reproduces the failure"
 
 
 def make_cfg(**overrides):
@@ -90,7 +106,7 @@ def verified_item(cid, **overrides):
         "suggested_fix": "f",
         "severity": "HIGH",
         "category": "correctness",
-        "verification_note": "reproduced against the diff",
+        "verification_note": VERIFIED_NOTE,
     }
     item.update(overrides)
     return item
@@ -197,7 +213,7 @@ def test_verified_item_passes_through():
     }
     outcome, events = result_of(ScriptedVerifierCall(("ok", payload)))
     assert len(outcome["verified"]) == 1
-    assert outcome["verified"][0]["verification_note"] == "reproduced against the diff"
+    assert outcome["verified"][0]["verification_note"] == VERIFIED_NOTE
     assert len(outcome["killed"]) == 1
     assert len(outcome["escalated"]) == 1
     done = failed_events(events, "verification_done")
@@ -239,6 +255,234 @@ def test_high_kill_without_reason_escalates_with_marker():
     outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
     assert outcome["killed"] == []
     assert outcome["escalated"][0]["escalation_reason"] == REROUTE_MARKER
+
+
+def test_high_kill_with_cited_diff_quote_still_reroutes_to_escalated():
+    payload = {
+        "verified": [],
+        "killed": [
+            {
+                "candidate_id": "correctness:0",
+                "kill_reason": "`new_value = 2` is a no-op",
+            }
+        ],
+        "escalated": [],
+    }
+    outcome, events = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert outcome["killed"] == []
+    assert len(outcome["escalated"]) == 1
+    escalated = outcome["escalated"][0]
+    assert escalated["severity"] == "HIGH"
+    assert escalated["escalation_reason"] == "`new_value = 2` is a no-op"
+    done = failed_events(events, "verification_done")[0]
+    assert (done["survived_n"], done["killed_n"], done["escalated_n"]) == (0, 0, 1)
+
+
+def test_high_kill_with_non_diff_backtick_reroutes():
+    payload = {
+        "verified": [],
+        "killed": [
+            {"candidate_id": "correctness:0", "kill_reason": "`unrelated quote` refutes it"}
+        ],
+        "escalated": [],
+    }
+    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert outcome["killed"] == []
+    assert len(outcome["escalated"]) == 1
+    assert outcome["escalated"][0]["escalation_reason"] == "`unrelated quote` refutes it"
+
+
+# --- policy: verified items need a cited diff quote ---------------------------------
+
+
+def test_verified_without_diff_quote_reroutes_to_escalated():
+    source = verified_item("correctness:0", verification_note="reproduced offline")
+    payload = {
+        "verified": [source],
+        "killed": [],
+        "escalated": [],
+    }
+    outcome, events = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert outcome["verified"] == []
+    assert len(outcome["escalated"]) == 1
+    escalated = outcome["escalated"][0]
+    expected = {
+        **(source | {"escalation_reason": UNVERIFIED_REROUTE_NOTE}),
+    }
+    del expected["verification_note"]
+    assert escalated == expected
+    assert set(escalated) == {
+        "candidate_id",
+        "file_path",
+        "line_start",
+        "line_end",
+        "title",
+        "description",
+        "suggested_fix",
+        "severity",
+        "category",
+        "escalation_reason",
+    }
+    done = failed_events(events, "verification_done")[0]
+    assert (done["survived_n"], done["escalated_n"]) == (0, 1)
+
+
+def test_verified_with_backtick_not_in_diff_reroutes():
+    payload = {
+        "verified": [
+            verified_item("correctness:0", verification_note="`not in the diff` proved it")
+        ],
+        "killed": [],
+        "escalated": [],
+    }
+    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
+    assert outcome["verified"] == []
+    assert outcome["escalated"][0]["escalation_reason"] == UNVERIFIED_REROUTE_NOTE
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "confirmed: `new_value = 2`",  # quote does not OPEN the note
+        "confirmed: `a`",  # trivial one-char token
+        "`+`",  # bare marker token
+        "`diff --git a/foo.py b/foo.py`",  # diff metadata header
+        "`index 1234567..89abcde 100644`",  # index header
+        "`--- a/foo.py`",  # old-file header
+        "`+++ b/foo.py`",  # new-file header
+        "`@@ -1,3 +1,4 @@`",  # hunk header
+        "`old_value = 1`",  # removed line
+        "`et`",  # < 4 non-space chars, not a full line
+        "`unrelated quote`",  # absent from diff
+        "no backticks at all",
+        "``",  # unclosed fence
+    ],
+)
+def test_cites_diff_quote_rejects_non_evidence(note):
+    assert fanout_mod._cites_diff_quote(note, DIFF_TEXT) is False
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "`new_value = 2` reproduces it",  # added line, exact
+        "`+new_value = 2` reproduces it",  # added line with diff marker
+        "`context = 3` is unchanged",  # context line, exact
+        "`new_value` reproduces it",  # meaningful substring, >= 4 chars
+        "``new_value = 2`` reproduces it",  # double-backtick code span
+        "  `new_value = 2` reproduces it",  # leading whitespace before quote
+        "`new_value = 2`",
+    ],
+)
+def test_cites_diff_quote_accepts_added_context_line_quotes(note):
+    assert fanout_mod._cites_diff_quote(note, DIFF_TEXT) is True
+
+
+def test_cites_diff_quote_rejects_short_partial_substring():
+    diff = "+alpha\n+beta\n"
+    assert fanout_mod._cites_diff_quote("`et` cites a token", diff) is False
+    assert fanout_mod._cites_diff_quote("`alpha` proves it", diff) is True
+
+
+def test_cites_diff_quote_accepts_added_line_starting_with_double_plus():
+    diff = (
+        "diff --git a/foo.py b/foo.py\n"
+        "--- a/foo.py\n"
+        "+++ b/foo.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        "+++ foo\n"
+        " context = 3\n"
+    )
+    assert fanout_mod._cites_diff_quote("`++ foo` is added", diff) is True
+    assert fanout_mod._cites_diff_quote("`+++ foo` is added", diff) is True
+    # The `+++ b/foo.py` file header stays metadata outside the hunk.
+    assert fanout_mod._cites_diff_quote("`+++ b/foo.py` is a header", diff) is False
+
+
+def test_cites_diff_quote_accepts_content_starting_with_plus():
+    diff = (
+        "diff --git a/foo.py b/foo.py\n"
+        "--- a/foo.py\n"
+        "+++ b/foo.py\n"
+        "@@ -1,2 +1,4 @@\n"
+        "+    + total = a + b\n"
+        "++ p\n"
+    )
+    # Content line `+ total = a + b` and short `+ p` are quoted verbatim.
+    assert fanout_mod._cites_diff_quote("`+ total = a + b` proves it", diff) is True
+    assert fanout_mod._cites_diff_quote("`+ p` proves it", diff) is True
+    # A quote carrying the raw diff marker still matches via fallback.
+    assert fanout_mod._cites_diff_quote("`++ total = a + b` is added", diff) is True
+    assert fanout_mod._cites_diff_quote("`++ p` is added", diff) is True
+    # Metadata/headers and hunk headers remain rejected.
+    assert fanout_mod._cites_diff_quote("`+++ b/foo.py` is a header", diff) is False
+    assert fanout_mod._cites_diff_quote("`--- a/foo.py` is a header", diff) is False
+    assert fanout_mod._cites_diff_quote("`diff --git a/foo.py b/foo.py`", diff) is False
+    assert fanout_mod._cites_diff_quote("`@@ -1,2 +1,4 @@`", diff) is False
+
+
+def test_cites_diff_quote_multifile_diff_metadata_and_second_hunk():
+    diff = (
+        "diff --git a/one.py b/one.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/one.py\n"
+        "+++ b/one.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-old_one = 1\n"
+        "+new_one = 2\n"
+        "diff --git a/two.py b/two.py\n"
+        "similarity index 90%\n"
+        "rename from old_two.py\n"
+        "rename to two.py\n"
+        "Binary files a/two.png and b/two.png differ\n"
+        "--- a/two.py\n"
+        "+++ b/two.py\n"
+        "@@ -3,2 +3,3 @@\n"
+        " context_two = 3\n"
+        "+added_two = 4\n"
+    )
+    # Second-file metadata/headers are rejected after the hunk transition.
+    assert fanout_mod._cites_diff_quote("`+++ b/two.py` is a header", diff) is False
+    assert fanout_mod._cites_diff_quote("`--- a/two.py` is a header", diff) is False
+    assert fanout_mod._cites_diff_quote("`similarity index 90%` is metadata", diff) is False
+    assert fanout_mod._cites_diff_quote("`rename from old_two.py` is metadata", diff) is False
+    assert fanout_mod._cites_diff_quote("`rename to two.py` is metadata", diff) is False
+    assert (
+        fanout_mod._cites_diff_quote("`Binary files a/two.png and b/two.png differ`", diff) is False
+    )
+    # Second-file hunk content lines are accepted.
+    assert fanout_mod._cites_diff_quote("`added_two = 4` is added", diff) is True
+    assert fanout_mod._cites_diff_quote("`context_two = 3` is context", diff) is True
+    assert fanout_mod._cites_diff_quote("`new_one = 2` is from file one", diff) is True
+
+
+def test_mixed_source_escalated_order_model_then_rerouted_verified_then_kill():
+    mixed_candidates = [
+        candidate("model:0", severity="HIGH", category="correctness"),
+        candidate("ver:0", severity="LOW", category="tests"),
+        candidate("kill:0", severity="HIGH", category="security"),
+    ]
+    payload = {
+        "verified": [
+            verified_item(
+                "ver:0",
+                severity="LOW",
+                category="tests",
+                verification_note="no diff quote here",
+            )
+        ],
+        "killed": [{"candidate_id": "kill:0", "kill_reason": "no mechanism"}],
+        "escalated": [{**mixed_candidates[0], "escalation_reason": "model asked for human review"}],
+    }
+    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=mixed_candidates)
+    assert [item["candidate_id"] for item in outcome["escalated"]] == [
+        "model:0",
+        "ver:0",
+        "kill:0",
+    ]
+    assert outcome["escalated"][0]["escalation_reason"] == "model asked for human review"
+    assert outcome["escalated"][1]["escalation_reason"] == UNVERIFIED_REROUTE_NOTE
+    assert outcome["escalated"][2]["escalation_reason"] == "no mechanism"
 
 
 # --- policy: MEDIUM/LOW kills need cited reasons -----------------------------------
@@ -490,7 +734,7 @@ def test_single_llm_call_per_invocation():
     assert len(call.calls) == 1
     assert call.calls[0]["thinking_enabled"] is True
     assert call.calls[0]["system_prompt"] == V_PROMPT
-    assert call.calls[0]["diff_text"] == DIFF_TEXT
+    assert call.calls[0]["diff_text"] == ""
     assert call.calls[0]["extra_kwargs"] == {}
     assert len(outcome["verified"]) == 1
     assert failed_events(events, "verification_done")[0]["tokens_in"] == 200

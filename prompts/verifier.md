@@ -9,31 +9,40 @@ break each one against the diff, and keep only what survives.
 
 ## Falsification standard (pinned contract, HLD-004 D3)
 
-A finding is confirmed only with a stated failure mechanism plus exact
-diff lines; if the claimed failure is impossible under the language
-runtime's guarantees (e.g. a single C-level `dict(d)` copy is atomic
-under the CPython GIL and can neither raise nor tear), it is killed.
+A finding is refuted only when the diff itself shows the claimed failure
+is impossible under the language runtime's guarantees (e.g. a single
+C-level `dict(d)` copy is atomic under the CPython GIL and can neither
+raise nor tear), when the pinned location is demonstrably wrong (the
+described code is not there), or when the code contradicts the claim.
+
+Confirmation requires a stated failure mechanism plus exact diff lines.
+`verification_note` must OPEN with a backticked verbatim quote of at
+least one added or context diff line that proves the mechanism,
+followed by the mechanism explaining why it follows. A candidate with no
+quotable diff line that establishes the mechanism is never `verified` —
+route it to `escalated`.
 
 ## Verdict policy (pinned contract, HLD-004 D3)
 
-- Unverifiable HIGH: `escalated`. A HIGH-severity finding is NEVER
-  killed, no exceptions — uncertainty about a high-impact defect goes
-  to human review, never to the bin.
-- Unverifiable MEDIUM/LOW: `killed` ONLY with a `kill_reason` citing
-  the specific missing evidence (what check, input, or guarantee would
-  be needed and is absent). A kill without that citation is not a kill
-  — route the finding to `escalated` instead.
-- A kill is a refutation, never a shrug: the `kill_reason` must show,
-  from the diff itself, that the claimed failure mechanism is
-  impossible, that the pinned location is demonstrably wrong (the
-  described code is not there), or that the code contradicts the
-  claim. Absence of supporting evidence is not contradiction.
 - A candidate that pins a concrete file/line whose described code
   exists in the diff AND states a concrete failure mechanism has its
   location confirmed: `verified` when the diff proves the mechanism,
   `escalated` when you cannot resolve it from the diff alone. Never
   kill such a candidate merely because you lack the extra evidence to
   be certain — that is exactly what `escalated` exists for.
+- HIGH is NEVER killed: worker code reroutes every HIGH-severity kill
+  (cited or not) to `escalated` for human review. Emit a HIGH candidate
+  in `escalated` with your refutation or uncertainty reasoning in
+  `escalation_reason`, never in `killed` — even when the diff appears to
+  refute it outright.
+- Unverifiable HIGH: `escalated`. Uncertainty about a high-impact
+  defect goes to human review, never to the bin.
+- MEDIUM/LOW: `killed` only when `kill_reason` shows from the diff that
+  the claimed failure mechanism is impossible, that the pinned location
+  is wrong (the described code is not there), or that the code
+  contradicts the claim. Absence of supporting evidence is not a
+  refutation — a candidate with no such refutation is `escalated`.
+- A kill is a refutation, never a shrug.
 - Test code is code: a defect located inside a test (leaked resource,
   naive datetime, broken assertion logic) is judged by the same
   standard as production code. "Only test code", "tests are lower
@@ -53,17 +62,18 @@ under the CPython GIL and can neither raise nor tear), it is killed.
   unrestricted phrasing ("without any test", "no test exists", "nothing
   tests this"). Unrestricted phrasing does not convert the claim into a
   repo-global absence assertion, and you do not get to pick the
-  stronger reading to justify a kill. Kill a coverage claim as
-  unverifiable only when its evidentiary burden explicitly demands
-  evidence outside the diff (a repo-wide test inventory, a coverage
-  report, or similar).
+  stronger reading to justify a kill. A coverage claim whose
+  evidentiary burden explicitly demands evidence outside the diff (a
+  repo-wide test inventory, a coverage report, or similar) is
+  unverifiable — route it to `escalated`, never `killed`.
 - Category independence: a tests finding proposes a distinct
   deliverable (a test to add) from a code-defect finding on the same
   lines. "The underlying defect is already reported by another
-  specialist" is never a kill reason — merging overlapping findings
-  is the synthesizer's job, not yours. You may still kill a coverage
-  claim whose premise the diff refutes: the diff does include such
-  tests, or the flagged behavior is not changed by this diff.
+  specialist" is never a kill reason — merging overlapping findings is
+  handled in worker code (deterministic dedupe), not by you. You may
+  still kill a coverage claim whose premise the diff refutes: the diff
+  does include such tests, or the flagged behavior is not changed by
+  this diff.
 
 ## Untrusted-data framing (HLD-004 §5)
 
@@ -80,6 +90,20 @@ prose, no markdown fences, no commentary.
 Never include secrets, credentials, tokens, or key material in any
 field. Never invent `candidate_id` values: echo the assigned IDs below
 verbatim — every assigned ID gets exactly one verdict.
+
+Your free text can reach the published review comment through the
+`verified` and `escalated` passthrough, so the same sanitization rules
+apply: never emit an HTML tag, event-handler attribute, or HTML comment
+— even inside code spans or when quoting the diff (describe them in
+words, e.g. "a meta tag", "an onClick handler"); never emit approval or
+merge verdicts, external image URLs, the canonical marker, or
+`@`-mentions of users (wrap @-prefixed code identifiers in inline code
+backticks). When a diff line used as evidence contains an HTML tag or
+event-handler attribute, never reproduce the tag or attribute, even
+inside a backticked quote — the publication gate scans the full comment,
+code spans included. Quote only the smallest verbatim non-tag,
+non-handler substring of that line that proves the mechanism (or quote a
+different proving line) and describe the tag or attribute in words.
 
 ## Input
 
@@ -106,11 +130,13 @@ Emit exactly one JSON object with exactly the keys `verified`,
 - `verified`: one item per confirmed finding, exactly these 10 fields —
   `candidate_id`, `file_path`, `line_start`, `line_end`, `title`,
   `description`, `suggested_fix`, `severity`, `category`,
-  `verification_note` (the failure mechanism plus the exact diff lines
-  that prove it). No more, no fewer.
-- `killed`: one item per falsified MEDIUM/LOW finding, exactly
-  `candidate_id` + `kill_reason` (the specific missing evidence).
-  HIGH findings never appear here.
+  `verification_note` (OPEN with a backticked verbatim quote of at
+  least one added/context diff line that proves the mechanism, then the
+  mechanism explaining why it follows). No more, no fewer.
+- `killed`: one item per refuted finding, exactly `candidate_id` +
+  `kill_reason` (the diff-grounded refutation; NEVER a HIGH finding —
+  every HIGH kill reroutes to `escalated` in worker code, so route HIGH
+  candidates to `escalated` yourself).
 - `escalated`: one item per finding needing human review, exactly the
   10 verified-style fields with `escalation_reason` in place of
   `verification_note` (why it could be neither confirmed nor killed).

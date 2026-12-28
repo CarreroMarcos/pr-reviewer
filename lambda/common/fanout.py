@@ -11,12 +11,15 @@ Sections, kept separable:
    on the loop thread, ≥2-survivor rule with `FanoutDegraded` fallback.
 3. Verifier stage: one falsification leg over the same pool/loop
    machinery, closed-schema validation of the model verdict, policy
-   routing (HIGH never killed; kills need cited reasons), post-image
+   routing (evidence gate on verified notes; HIGH killed only with a
+   cited diff quote; MEDIUM/LOW kills need cited reasons), post-image
    re-anchor counting onto `verification_done`.
 4. Synthesizer stage: deterministic four-condition
    duplicate merge over verifier survivors (STOPWORDS title similarity,
-   highest severity wins, adjacent ordering), exact `## Findings`
-   rendering, one comment leg over the same pool/loop machinery.
+   highest severity wins, adjacent ordering), deterministic finding cap,
+   code-owned exact `## Findings` rendering, one comment leg over the same
+   pool/loop machinery emitting only `## Summary` + `## Risk Notes` (code
+   splices the rendered Findings section between them).
 
 5. Sequencer assembly (`run_fanout`): cumulative budget gate first
    (re-sampled per stage boundary), wave → post-wave candidate_id
@@ -24,7 +27,7 @@ Sections, kept separable:
    the stages' own `agent_completed` events → verifier → synthesizer.
    `run_fanout` is the nonce authority (all nonces originate in this
    module's `assemble_*` composition during the call); it emits no events
-   of its own and returns the synthesizer comment body.
+   of its own and returns the code-assembled canonical comment body.
 
 Pure stdlib, no I/O, no logging. Event emission here is each stage's
 own events; downstream stages emit theirs.
@@ -45,7 +48,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from common import llm
-from common.assemble import render_diff_text
+from common.assemble import _backtick_prose_at_tokens, render_diff_text
 from common.config import MultiAgentConfig
 from common.diff import DiffResult
 from common.events import (
@@ -65,6 +68,12 @@ from common.findings import (
     parse_candidate_findings,
 )
 from common.llm import LlmError, ReviewResult
+from common.sanitize import sanitize
+from common.validate import (
+    _CONTROL_DIRECTIVE_RES,
+    _EVENT_HANDLER_RE,
+    DEFAULT_MAX_FINDINGS,
+)
 
 _MS_PER_S = 1000
 
@@ -178,7 +187,9 @@ async def _specialist_coro(
                 model=model,
                 endpoint=endpoint,
                 system_prompt=system_prompt,
-                diff_text=diff_text,
+                # The specialist template embeds the fenced-verbatim
+                # diff; the user message carries no duplicate copy.
+                diff_text="",
                 thinking_enabled=True,
                 reasoning_effort=effort,
                 read_timeout_s=read_timeout_s,
@@ -422,6 +433,112 @@ def run_wave(
 # for kills the policy refuses (HIGH, or reasonless) — the downstream
 # synthesizer renders it beside [Requires Verification].
 _POLICY_REROUTE_NOTE = "rerouted by policy: kill lacked evidence citation"
+# Verified-item evidence gate failure marker: fixed system provenance
+# for items whose verification_note cited no verbatim diff quote.
+_UNVERIFIED_REROUTE_NOTE = "rerouted by policy: verification note cited no diff evidence"
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_DIFF_META_RE = re.compile(
+    r"^(?:diff --git |index |@@|---(?:\s|$)|\+\+\+(?:\s|$)|new file mode "
+    r"|deleted file mode |similarity index |dissimilarity index "
+    r"|rename from |rename to |old mode |new mode |Binary files "
+    r"|\\ No newline)"
+)
+
+
+def _diff_content_lines(diff_text: str) -> list[str]:
+    """Whitespace-normalized added/context content lines from a unified
+    diff. Diff metadata (`diff --git`, `index`, `---`/`+++`, hunk
+    headers, mode/rename/binary lines), removed (`-`) lines, and
+    backslash-no-newline markers are excluded. Added and context lines
+    lose their single leading `+`/space marker.
+
+    Metadata `---`/`+++` headers are only recognized OUTSIDE a hunk:
+    inside a hunk an added line whose content starts with `++ ` renders
+    as `+++ ` in the raw diff and must stay a valid content line."""
+    lines: list[str] = []
+    in_hunk = False
+    for raw in diff_text.splitlines():
+        if raw.startswith("@@"):
+            in_hunk = True
+            continue
+        if raw.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if in_hunk:
+            if raw.startswith("\\ No newline"):
+                continue
+            if raw.startswith("+") or raw.startswith(" "):
+                content = _WHITESPACE_RE.sub(" ", raw[1:]).strip()
+                if content:
+                    lines.append(content)
+            continue
+        if _DIFF_META_RE.match(raw):
+            continue
+        if raw.startswith("+") or raw.startswith(" "):
+            content = _WHITESPACE_RE.sub(" ", raw[1:]).strip()
+            if content:
+                lines.append(content)
+    return lines
+
+
+def _leading_code_span(text: str) -> str | None:
+    """Content of the balanced Markdown code span that OPENS `text`
+    (after leading whitespace), or None when `text` does not open with a
+    closed backtick span. Supports 1+ backtick fences (``x``)."""
+    stripped = text.lstrip()
+    if not stripped.startswith("`"):
+        return None
+    run = _BACKTICK_RUN_RE.match(stripped)
+    if run is None:
+        return None
+    fence = run.group(0)
+    rest = stripped[len(fence) :]
+    close = re.search(rf"(?<!`)`{{{len(fence)}}}(?!`)", rest)
+    if close is None:
+        return None
+    return rest[: close.start()]
+
+
+def _quote_matches_lines(quote: str, lines: list[str]) -> bool:
+    if quote in lines:
+        return True
+    if len(_WHITESPACE_RE.sub("", quote)) < 4:
+        return False
+    return any(quote in line for line in lines)
+
+
+def _cites_diff_quote_in_lines(text: str, lines: list[str]) -> bool:
+    """Evidence-gate predicate over precomputed diff content lines (see
+    `_cites_diff_quote` for the matching contract)."""
+    span = _leading_code_span(text)
+    if span is None:
+        return False
+    quote = _WHITESPACE_RE.sub(" ", span).strip()
+    if not quote:
+        return False
+    if _quote_matches_lines(quote, lines):
+        return True
+    if quote.startswith("+"):
+        stripped = _WHITESPACE_RE.sub(" ", quote[1:]).strip()
+        if stripped and _quote_matches_lines(stripped, lines):
+            return True
+    return False
+
+
+def _cites_diff_quote(text: str, diff_text: str) -> bool:
+    """True iff `text` OPENS (first non-whitespace content) with a
+    balanced backticked code span whose whitespace-normalized content
+    matches an added or context diff content line, or is a meaningful
+    substring (>= 4 non-space chars) of such a line. The verbatim span
+    is tried FIRST (so content that itself starts with `+` matches
+    exactly); only when the verbatim form matches nothing is a single
+    leading `+` diff marker stripped and retried. Diff metadata, hunk
+    headers, removed (`-`) lines and trivial tokens never satisfy the
+    gate."""
+    return _cites_diff_quote_in_lines(text, _diff_content_lines(diff_text))
+
 
 _VERIFIED_FIELDS = frozenset(
     {
@@ -596,33 +713,76 @@ def _validate_verifier_output(
     return validated
 
 
+def _escalated_from_verified(item: dict[str, Any], note: str) -> dict[str, Any]:
+    # Rebuild an escalated item from a verified item's fields, replacing
+    # verification_note with escalation_reason (exact _ESCALATED_FIELDS).
+    return {
+        "candidate_id": item["candidate_id"],
+        "file_path": item["file_path"],
+        "line_start": item["line_start"],
+        "line_end": item["line_end"],
+        "title": item["title"],
+        "description": item["description"],
+        "suggested_fix": item["suggested_fix"],
+        "severity": item["severity"],
+        "category": item["category"],
+        "escalation_reason": note,
+    }
+
+
 def _route_verdict(
     validated: dict[str, list[dict[str, Any]]],
     by_id: Mapping[str, dict[str, Any]],
+    diff_text: str,
 ) -> tuple[dict[str, list[dict[str, Any]]], int]:
-    """Apply the kill policy + count re-anchors.
+    """Apply the evidence gate + kill policy + count re-anchors.
 
-    HIGH-severity kills reroute to escalated (never killed, no
-    exceptions); MEDIUM/LOW kills stand ONLY with a non-blank
-    kill_reason (whitespace cites nothing; the evidence-citation
-    substance is prompt contract) —
-    reasonless kills reroute to escalated, never fail. Rerouted items
-    are rebuilt from the trusted candidate coordinates (killed items
-    carry none) with the model's reason preserved, or the fixed policy
-    marker when there is none. Returns (verdict, reanchored_n) where
-    reanchored_n counts verified/escalated items whose coordinates
-    differ from the assigned candidate's.
+    Evidence gate: a `verified` item stands ONLY when its
+    verification_note OPENS with a backticked quote of an added or
+    context diff content line (see `_cites_diff_quote`); otherwise it
+    reroutes to escalated with the fixed policy marker — never a stack
+    failure.
+
+    Kill policy: NO HIGH-severity kill ever stands in code — every HIGH
+    kill reroutes to escalated regardless of any quote (the diff is
+    attacker-controlled, so a cited quote is not a safety boundary for
+    HIGH). MEDIUM/LOW kills stand ONLY with a non-blank kill_reason
+    (whitespace cites nothing) — reasonless kills reroute to escalated,
+    never fail. Rerouted verified items keep their model-supplied fields
+    (including model-reanchored coordinates) with `verification_note`
+    replaced by the fixed policy marker; rerouted kills are rebuilt from
+    the trusted candidate coordinates (killed items carry none) with the
+    model's reason preserved, or the fixed policy marker when there is
+    none. No candidate_id is dropped, reordered or duplicated: verified
+    stays in model order; escalated keeps its model order followed by
+    rerouted verified items then rerouted kills.
+    Returns (verdict, reanchored_n) where reanchored_n counts
+    verified/escalated items whose coordinates differ from the assigned
+    candidate's.
     """
     verdict = {
-        "verified": list(validated["verified"]),
+        "verified": [],
         "killed": [],
         "escalated": list(validated["escalated"]),
     }
+    content_lines = _diff_content_lines(diff_text)
+    for item in validated["verified"]:
+        if _cites_diff_quote_in_lines(item["verification_note"], content_lines):
+            verdict["verified"].append(item)
+        else:
+            verdict["escalated"].append(_escalated_from_verified(item, _UNVERIFIED_REROUTE_NOTE))
     for item in validated["killed"]:
         cid = item["candidate_id"]
         candidate = by_id[cid]
         cited = item["kill_reason"].strip()
-        if candidate.get("severity") == "HIGH" or not cited:
+        is_high = candidate.get("severity") == "HIGH"
+        if is_high:
+            # Hard safety boundary: the diff is attacker-controlled, so no
+            # quote can authorize killing a HIGH finding. Always escalate.
+            reroute = True
+        else:
+            reroute = not cited
+        if reroute:
             verdict["escalated"].append(
                 {
                     "candidate_id": cid,
@@ -760,7 +920,9 @@ async def _verify_async(
                 model=model,
                 endpoint=endpoint,
                 verifier_prompt=verifier_prompt,
-                diff_text=diff_text,
+                # The verifier template embeds the fenced-verbatim diff;
+                # the user message carries no duplicate copy.
+                diff_text="",
                 read_timeout_s=read_timeout_s,
                 effort=effort,
                 allowed_hosts=allowed_hosts,
@@ -809,7 +971,7 @@ async def _verify_async(
         break
     if validated is None:  # pragma: no cover — attempt 2 always raises or breaks
         raise RuntimeError("verifier attempts exhausted without a verdict")
-    verdict, reanchored_n = _route_verdict(validated, by_id)
+    verdict, reanchored_n = _route_verdict(validated, by_id, diff_text)
     events.append(
         verification_done(
             survived_n=len(verdict["verified"]),
@@ -1173,6 +1335,29 @@ def dedupe_findings(
     return merged
 
 
+def cap_findings(
+    merged: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Cap merged survivors at `DEFAULT_MAX_FINDINGS` (mirrors the
+    validate gate's bullet bound, imported from `common.validate`).
+
+    Deterministic selection: severity descending (HIGH, MEDIUM, LOW;
+    unknown severities rank 0), stable ties keeping `dedupe_findings`'
+    location-major order. Returns (kept, omitted_n) where `kept` keeps the
+    dedupe input order (the event/eval-truth list) and contains exactly
+    the top-`DEFAULT_MAX_FINDINGS` items by that ranking; `omitted_n` is
+    the count of lower-severity items dropped (0 when nothing truncates).
+    """
+    if len(merged) <= DEFAULT_MAX_FINDINGS:
+        return list(merged), 0
+    ranked = sorted(
+        range(len(merged)), key=lambda index: -_severity_rank(merged[index]["severity"])
+    )
+    keep = set(ranked[:DEFAULT_MAX_FINDINGS])
+    kept = [item for index, item in enumerate(merged) if index in keep]
+    return kept, len(merged) - len(kept)
+
+
 def _one_line(text: Any) -> str:
     # Single-line bullets: the scorer counts wrapped continuations as
     # unparsable, so collapse all whitespace runs (titles, descriptions
@@ -1180,7 +1365,7 @@ def _one_line(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text)).strip()
 
 
-def render_findings_section(merged: list[dict[str, Any]]) -> str:
+def render_findings_section(merged: list[dict[str, Any]], *, omitted_n: int = 0) -> str:
     """Render the exact `## Findings` section.
 
     One `- [SEVERITY] \\`path:line\\` — title. Description. Fix: …`
@@ -1192,17 +1377,23 @@ def render_findings_section(merged: list[dict[str, Any]]) -> str:
     for the bullet) and keeps the marker (the flag never drops).
     Empty input renders the
     single-pass sentinel sentence (the scorer skips it: zero findings,
-    zero unparsable).
+    zero unparsable). When `omitted_n > 0` (post-`cap_findings`
+    truncation), one code-owned NON-BULLET note line records how many
+    additional findings were omitted (never matches validate's
+    `^\\s*[-*]\\s+\\S` bullet regex, never carries verification markers).
+    The note says "additional", never "lower-severity": stable ties at
+    the cap can drop a same-severity item, so "lower-severity" would be
+    false.
 
     Publication order (2026-10-23): severity descending (HIGH, MEDIUM,
     LOW). The sort is stable and keyed on severity rank alone, so ties
     keep the input order — which for every production caller is
-    `dedupe_findings`' location-major order (path, then line), giving
-    severity-major with a location tiebreak. Unknown severities rank
-    0 (`_severity_rank`) and render after every known severity, in
-    their original relative order. This reorders ONLY the rendered
-    bullets: `merged` itself (the event/eval-truth list) keeps
-    dedupe's location-major order and is not mutated.
+    `cap_findings`' kept list (dedupe's location-major order, path then
+    line), giving severity-major with a location tiebreak. Unknown
+    severities rank 0 (`_severity_rank`) and render after every known
+    severity, in their original relative order. This reorders ONLY the
+    rendered bullets: `merged` itself (the event/eval-truth list) is
+    not mutated.
     """
     if not merged:
         return "## Findings\n\nNo significant issues found.\n"
@@ -1215,14 +1406,19 @@ def render_findings_section(merged: list[dict[str, Any]]) -> str:
             f" — {marker}{_one_line(item['title'])}. {_one_line(item['description'])}"
             f" Fix: {_one_line(item['suggested_fix'])}."
         )
+    if omitted_n > 0:
+        noun = "finding" if omitted_n == 1 else "findings"
+        lines.append(f"Note: {omitted_n} additional {noun} omitted from this comment.")
     return "\n".join(lines) + "\n"
 
 
 @dataclass(frozen=True)
 class SynthResult:
-    """Synthesizer outcome: the model-rendered canonical comment, the
-    deterministic merged findings JSON (event + eval truth), and the
-    duplicate-drop count (`survivors − bullets`)."""
+    """Synthesizer outcome: the code-assembled canonical comment (the
+    model's Summary + Risk Notes spliced around the code-rendered
+    `## Findings` section), the deterministic capped merged findings JSON
+    (event + eval truth), and the duplicate-drop count (`survivors −
+    deduped`, independent of the finding cap)."""
 
     comment: str
     merged: list[dict[str, Any]]
@@ -1270,11 +1466,13 @@ async def _synth_coro(
     endpoint: str,
     allowed_hosts: frozenset[str] | None,
 ) -> tuple[str, int, int]:
-    """One comment-render leg — same authorship discipline as the wave:
+    """One synthesizer leg — same authorship discipline as the wave:
     the sync provider call dispatches to the pool while this coroutine,
-    on the loop thread, awaits it. Returns (comment, tokens_in,
-    tokens_out). Raises `_SynthFailure`; cancellation propagates for
-    the collector to record."""
+    on the loop thread, awaits it. Returns (model reply carrying only
+    `## Summary` + `## Risk Notes`, tokens_in, tokens_out); the collector
+    parses and splices the code-rendered Findings section. Raises
+    `_SynthFailure`; cancellation propagates for the collector to
+    record."""
     start = time.monotonic()
     try:
         result = await loop.run_in_executor(
@@ -1285,9 +1483,10 @@ async def _synth_coro(
                 model=model,
                 endpoint=endpoint,
                 system_prompt=prompt,
-                # The synthesizer has no diff access (the flow feeds
-                # it findings + residuals only) — empty user content is the
-                # faithful argument; review_diff requires diff_text.
+                # The synthesizer has no diff access (the prompt feeds it
+                # the rendered findings section + residuals only; the
+                # model emits Summary/Risk Notes) — empty user content is
+                # the faithful argument; review_diff requires diff_text.
                 diff_text="",
                 thinking_enabled=True,
                 reasoning_effort=effort,
@@ -1304,6 +1503,126 @@ async def _synth_coro(
     return result.content, result.prompt_tokens, result.completion_tokens
 
 
+_SYNTH_HEADING_RE = re.compile(r"^[ \t]{0,3}##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
+# Any CommonMark ATX heading line (1-6 #'s, optional <=3 leading spaces/
+# tabs, optional blockquote prefix) — used to reject headings beyond the
+# two contract headings (`# Evil`, `### Sub`, ` ## Findings`, `> # x`).
+_SYNTH_ANY_HEADING_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*#{1,6}(?:[ \t].*)?$", re.MULTILINE)
+# Backtick or tilde CommonMark fence line (optionally blockquote-prefixed).
+_SYNTH_FENCE_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)*(?:`{3,}|~{3,})", re.MULTILINE)
+# CommonMark setext heading underline (`===` / `---`) on its own line,
+# optionally blockquote-prefixed (`> --------`, nested `> > ---`); up to
+# 4 spaces/tabs after each `>` are tolerated at any depth (`>  --------`,
+# `> \t--------`) since the blockquote content may itself be indented.
+# Rejected when it immediately follows non-blank (quoted or unquoted)
+# content, so `Findings\n---`, `Title\n===`, or `> Findings\n> ---` can
+# never render as a heading in the published comment.
+_SYNTH_BLOCKQUOTE_PREFIX_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]{0,4})*")
+_SYNTH_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]{0,4})*(?:=+|-+)[ \t]*$")
+
+
+def _has_setext_underline(content: str) -> bool:
+    previous_non_blank = False
+    for line in content.splitlines():
+        if previous_non_blank and _SYNTH_SETEXT_UNDERLINE_RE.match(line):
+            return True
+        without_quote_prefix = _SYNTH_BLOCKQUOTE_PREFIX_RE.sub("", line)
+        previous_non_blank = bool(without_quote_prefix.strip())
+    return False
+
+
+def _parse_synth_sections(content: str) -> tuple[str, str] | None:
+    """Split a synthesizer reply into (summary, risk_notes).
+
+    Contract: the model emits ONLY `## Summary` and `## Risk Notes` (code
+    owns `## Findings`), never wrapping them in a markdown fence. Returns
+    None when a fence line appears anywhere (backtick or tilde, optionally
+    indented/blockquote-prefixed — leading fence wrapping the reply or a
+    closing fence that would otherwise leak into Risk Notes), when a
+    setext heading underline follows any non-blank line, when either
+    heading is missing, out of order, empty-bodied, or when any other
+    CommonMark ATX heading line appears anywhere (indented headings and
+    `#`/`###` headings included; a stale model still echoing a
+    `## Findings` section is unparseable under this contract — degrade,
+    never splice duplicate findings)."""
+    if not isinstance(content, str):
+        return None
+    if _SYNTH_FENCE_RE.search(content):
+        return None
+    if _has_setext_underline(content):
+        return None
+    headings = list(_SYNTH_HEADING_RE.finditer(content))
+    atx_headings = list(_SYNTH_ANY_HEADING_RE.finditer(content))
+    if len(headings) != 2 or len(atx_headings) != 2:
+        return None
+    if [(m.start(), m.end()) for m in atx_headings] != [(m.start(), m.end()) for m in headings]:
+        return None
+    summary_head, risk_head = headings
+    if summary_head.group(1).strip() != "Summary":
+        return None
+    if risk_head.group(1).strip() != "Risk Notes":
+        return None
+    summary = content[summary_head.end() : risk_head.start()].strip()
+    risk_notes = content[risk_head.end() :].strip()
+    if not summary or not risk_notes:
+        return None
+    return summary, risk_notes
+
+
+_SANITIZE_HTML_TAG_RE = re.compile(
+    r"</?(?:script|iframe|object|embed|form|link|meta|style|img)\b", re.IGNORECASE
+)
+_SANITIZE_HTML_COMMENT_RE = re.compile(r"<!--|-->")
+
+
+def _neutralize_section(section: str) -> str:
+    """Deterministically sanitize one composed comment section.
+
+    Section text (model Summary/Risk Notes and code-rendered Findings
+    fields) can carry untrusted model/verifier payloads, so run the
+    shared span-preserving sanitizer (images/links/autolinks neutralized;
+    emails, canary, >=16-hex runs redacted) and then neutralize the
+    code-enforced forbidden shapes with typed placeholders: HTML tags,
+    HTML comments, event-handler attributes, and control directives
+    matching `validate_comment`'s patterns."""
+    text = sanitize(section)
+    text = _SANITIZE_HTML_COMMENT_RE.sub("[redacted:html-comment]", text)
+    text = _SANITIZE_HTML_TAG_RE.sub("[redacted:html-tag]", text)
+    text = _EVENT_HANDLER_RE.sub("[redacted:event-handler]", text)
+    for pattern in _CONTROL_DIRECTIVE_RES:
+        text = pattern.sub("[redacted:control-directive]", text)
+    # Bare prose @tokens would trip validate_comment's mention gate: wrap
+    # them in inline code spans (same rule as build_comment).
+    return _backtick_prose_at_tokens(text)
+
+
+def _compose_canonical_comment(summary: str, findings_section: str, risk_notes: str) -> str:
+    """Code-owned canonical comment: sanitized model Summary, Findings,
+    and Risk Notes — exactly the three sections in the order
+    `validate_comment` requires."""
+    safe_summary = _neutralize_section(summary)
+    safe_findings = _neutralize_section(findings_section)
+    safe_risk_notes = _neutralize_section(risk_notes)
+    return (
+        f"## Summary\n\n{safe_summary}\n\n{safe_findings.rstrip()}\n\n"
+        f"## Risk Notes\n\n{safe_risk_notes}\n"
+    )
+
+
+def _prepare_findings(
+    verified: list[dict[str, Any]], escalated: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], str, int]:
+    """Deterministic findings pipeline: dedupe → cap → render.
+    Returns (merged, findings_section, dropped_as_duplicate_n) where
+    `merged` is the capped truth list consistent with the rendered
+    bullets."""
+    deduped = dedupe_findings(verified, escalated)
+    dropped_as_duplicate_n = (len(verified) + len(escalated)) - len(deduped)
+    merged, omitted_n = cap_findings(deduped)
+    section = render_findings_section(merged, omitted_n=omitted_n)
+    return merged, section, dropped_as_duplicate_n
+
+
 async def _synth_async(
     *,
     run_id: str,
@@ -1311,6 +1630,7 @@ async def _synth_async(
     pool: ThreadPoolExecutor,
     fn: Callable[..., ReviewResult],
     prompt: str,
+    findings_section: str,
     merged: list[dict[str, Any]],
     dropped_as_duplicate_n: int,
     read_timeout_s: int,
@@ -1349,7 +1669,7 @@ async def _synth_async(
         )
         raise FanoutDegraded("timeout", "synthesizer")
     try:
-        comment, tokens_in, tokens_out = task.result()
+        model_comment, tokens_in, tokens_out = task.result()
     except _SynthFailure as exc:
         events.append(
             synthesizer_failed(
@@ -1357,11 +1677,20 @@ async def _synth_async(
             )
         )
         raise FanoutDegraded(exc.error_class, "synthesizer") from None
-    # Trust boundary: the comment's ## Findings fidelity to `merged`
-    # is prompt-contract (verbatim-copy instruction) and eval-measured
-    # (ARCHITECTURE.md §5.4, synthesizer-fidelity gate) — never
-    # runtime-rejected. A paraphrasing model degrades eval scores, not
-    # this stage: the event always carries the deterministic code truth.
+    # Contract parse: the model owns Summary + Risk Notes only; code
+    # owns Findings. An unparseable reply is a typed stage failure so the
+    # worker falls back to single-pass (never a silently malformed
+    # canonical comment).
+    parsed = _parse_synth_sections(model_comment)
+    if parsed is None:
+        events.append(
+            synthesizer_failed(
+                error_class="invalid_response", latency_ms=_latency_ms(start), run_id=run_id
+            )
+        )
+        raise FanoutDegraded("invalid_response", "synthesizer")
+    summary, risk_notes = parsed
+    comment = _compose_canonical_comment(summary, findings_section, risk_notes)
     events.append(
         review_synthesized(
             findings_merged_n=len(merged),
@@ -1393,28 +1722,31 @@ def run_synthesizer(
     allowed_hosts: frozenset[str] | None = None,
     events: list[dict[str, Any]],
 ) -> SynthResult:
-    """Run the synthesis stage: deterministic duplicate merge, exact
-    ## Findings rendering into the prompt (verbatim-copy block), one
-    comment leg, `review_synthesized` event with code-exact counts.
+    """Run the synthesis stage: deterministic duplicate merge + finding
+    cap, exact code-owned `## Findings` rendering into the prompt (model
+    input for Summary/Risk Notes), one comment leg, code-spliced
+    canonical comment, `review_synthesized` event with code-exact counts.
 
     `verified`/`escalated` are the verifier's finding-shaped items;
     `residuals` are accepted-residual lines (the flow feeds them to the
     synthesizer — raw lines here, never the loader). `synth_prompt` is the
     template carrying `{{FINDINGS_SECTION}}` + `{{ACCEPTED_RESIDUALS}}`
     slots (NO `{{DIFF}}` — the flow feeds the synthesizer no diff; the
-    summary derives solely from the findings). Empty survivors still
-    run the leg (uniform behavior): merged is empty, the section is the
-    sentinel, counts zeroed.
+    summary derives solely from the findings). The model emits ONLY
+    `## Summary` and `## Risk Notes`; code splices the rendered Findings
+    section between them. Empty survivors still run the leg (uniform
+    behavior): merged is empty, the section is the sentinel, counts
+    zeroed.
 
-    Returns `SynthResult`; any leg failure emits `synthesizer_failed`
-    and raises `FanoutDegraded` for the review closure to catch.
+    Returns `SynthResult`; any leg failure or unparseable model reply
+    emits `synthesizer_failed` and raises `FanoutDegraded` for the review
+    closure to catch.
     """
-    merged = dedupe_findings(verified, escalated)
-    dropped_as_duplicate_n = (len(verified) + len(escalated)) - len(merged)
+    merged, findings_section, dropped_as_duplicate_n = _prepare_findings(verified, escalated)
     prompt = _fill_prompt(
         synth_prompt,
         {
-            "FINDINGS_SECTION": render_findings_section(merged),
+            "FINDINGS_SECTION": findings_section,
             "ACCEPTED_RESIDUALS": _render_residuals(residuals or []),
         },
     )
@@ -1438,6 +1770,7 @@ def run_synthesizer(
                 pool=pool,
                 fn=fn,
                 prompt=prompt,
+                findings_section=findings_section,
                 merged=merged,
                 dropped_as_duplicate_n=dropped_as_duplicate_n,
                 read_timeout_s=read_timeout_s,
@@ -1461,8 +1794,9 @@ def run_synthesizer(
 # Nonce freshness: one fresh nonce per model-visible prompt string (no
 # cross-string reuse ever); within a string each nonced block binds its
 # OWN nonce so every nonce appears EXACTLY TWICE (its own open/close
-# tags). A verifier prompt therefore carries two nonces (candidates +
-# reasoning), a synthesizer prompt one, specialist prompts none.
+# tags). A verifier prompt therefore carries one nonce (candidates only;
+# specialist reasoning excerpts are never sent to the verifier), a
+# synthesizer prompt one (reasoning), specialist prompts none.
 # Collision re-rolls are deliberately absent: at 2^-64 per string the
 # check would be theater, and boundary-break DETECTION belongs to the
 # sequencer (which owns the nonce and the content together), never to
@@ -1498,8 +1832,9 @@ def reasoning_block(*, excerpts: list[tuple[str, str | None]], nonce: str) -> st
     """Wrap specialist reasoning excerpts (ARCHITECTURE.md §5.2 tags).
     Present excerpts only (absent reasoning emits no entry — reasoning
     renders when present); the block itself is ALWAYS emitted (uniform shape —
-    every verifier/synthesizer prompt carries exactly one reasoning
-    block even with an empty body). Excerpt bytes ride verbatim."""
+    the synthesizer prompt carries exactly one reasoning block even with
+    an empty body; the verifier never receives excerpts). Excerpt bytes
+    ride verbatim."""
     body = "\n".join(f"[{specialty}]\n{excerpt}" for specialty, excerpt in excerpts if excerpt)
     return (
         f'<<<SPECIALIST_REASONING nonce="{nonce}">>>\n'
@@ -1536,15 +1871,15 @@ def assemble_verifier_prompt(
     *,
     template: str,
     candidates: list[dict[str, Any]],
-    excerpts: list[tuple[str, str | None]],
     diff_text: str,
 ) -> str:
-    """Fill a verifier template (nonced candidates block + fenced diff),
-    then append the nonced reasoning block (the template carries no
-    reasoning slot — instructions precede untrusted blocks). Two fresh
-    nonces, never shared across strings. No residuals: the flow does
-    not feed the verifier residuals."""
-    filled = _fill_prompt(
+    """Fill a verifier template (nonced candidates block + fenced diff).
+    One fresh nonce, never shared across strings. Specialist reasoning
+    excerpts are NEVER sent to the verifier (blindness: it checks the
+    candidates against the diff alone, not specialist narration), so no
+    reasoning block is appended. No residuals: the flow does not feed
+    the verifier residuals."""
+    return _fill_prompt(
         template,
         {
             "CANDIDATE_FINDINGS": candidate_findings_block(
@@ -1553,7 +1888,6 @@ def assemble_verifier_prompt(
             "DIFF": _fenced_verbatim(diff_text),
         },
     )
-    return filled + "\n" + reasoning_block(excerpts=excerpts, nonce=new_nonce())
 
 
 def assemble_synth_prompt(
@@ -1563,7 +1897,8 @@ def assemble_synth_prompt(
     residuals: list[str] | None = None,
     excerpts: list[tuple[str, str | None]],
 ) -> str:
-    """Fill a synthesizer template (rendered section + residuals), then
+    """Fill a synthesizer template (rendered `## Findings` section the
+    model reads to write `## Summary`/`## Risk Notes`, + residuals), then
     append the nonced reasoning block. One fresh nonce. (Run_synth fills
     the same two slots internally for its leg; this assembly adds the
     reasoning block the stage signature cannot carry — the sequencer
@@ -1650,13 +1985,12 @@ def run_fanout(
     `{specialty}:{index}` ID assignment (index = position in that
     specialist's findings array) + location sort (deterministic chain
     order) → budget gate (verifier + synth + margin) → verifier
-    (`assemble_verifier_prompt`: two fresh nonces) → budget gate (synth
-    + margin) → synthesizer (deterministic `dedupe_findings` +
-    `render_findings_section` pre-render composed via
-    `assemble_synth_prompt`: one fresh nonce; the stage's internal slot
-    fill's template is the pre-filled prompt, so payload-embedded slot
-    markers CAN be re-scanned there — prompt duplication only; verdict/
-    event truth rides params, never the prompt).
+    (`assemble_verifier_prompt`: one fresh nonce, no specialist reasoning)
+    → budget gate (synth + margin) → synthesizer (deterministic
+    `dedupe_findings` + `cap_findings` + `render_findings_section`
+    pre-render composed via `assemble_synth_prompt`: one fresh nonce; the
+    model writes only `## Summary`/`## Risk Notes` and code splices the
+    rendered `## Findings` between them).
 
     Nonce authority: every nonce in the pipeline originates in this
     module's `assemble_*` composition during this call — fresh per
@@ -1673,8 +2007,9 @@ def run_fanout(
 
     Clamp posture: specialist coordinates are clamped post-wave;
     verifier output is ACCEPTED WITH DOCUMENTATION (clamping is pinned
-    for specialist coordinates only; synthesizer fidelity is
-    prompt-contract + eval-measured, never runtime-rejected).
+    for specialist coordinates only; `## Findings` fidelity is now
+    code-owned — spliced by `_compose_canonical_comment` from the
+    rendered section, never model-rendered).
     """
     lengths = dict(file_lengths) if file_lengths else {}
     diff_text = render_diff_text(diff_result)
@@ -1733,7 +2068,6 @@ def run_fanout(
     verifier_prompt = assemble_verifier_prompt(
         template=verifier_template,
         candidates=candidates,
-        excerpts=excerpts,
         diff_text=diff_text,
     )
     verdict = run_verifier(
@@ -1754,10 +2088,12 @@ def run_fanout(
     remaining = _remaining_ms(context)
     if remaining is None or not synthesizer_budget_ok(remaining, cfg):
         raise FanoutDegraded("insufficient_budget", "synthesizer")
-    merged = dedupe_findings(verdict["verified"], verdict["escalated"])
+    _merged, findings_section, _dropped = _prepare_findings(
+        verdict["verified"], verdict["escalated"]
+    )
     synth_prompt = assemble_synth_prompt(
         template=synth_template,
-        findings_section=render_findings_section(merged),
+        findings_section=findings_section,
         residuals=residuals,
         excerpts=excerpts,
     )
