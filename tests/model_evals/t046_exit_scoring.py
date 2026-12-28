@@ -560,7 +560,6 @@ def build_result(
     clean_ids = _clean_case_ids(cases)
     clean_report = mas.clean_case_report(
         runs=kill_runs,
-        manifests=manifests,
         clean_ids=clean_ids,
         comments=comments,
         vectors=vectors,

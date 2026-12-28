@@ -721,7 +721,6 @@ def test_clean_case_report_counts_findings_and_kills():
     ]
     report = mas.clean_case_report(
         runs=runs,
-        manifests={"clean": {"expected_findings": []}},
         clean_ids=["clean"],
     )
     assert report["runs"] == 2
@@ -744,7 +743,6 @@ def test_clean_case_report_treats_trap_finding_as_clean_fp():
     ]
     report = mas.clean_case_report(
         runs=runs,
-        manifests={"trap": {"expected_findings": []}},
         clean_ids=["trap"],
     )
     assert report["findings"] == 1
@@ -801,7 +799,6 @@ def test_clean_case_report_uses_comments_map_when_run_omits_comment():
     comments = {("clean", 0): "## Findings\n\n- [HIGH] `a.py:1` — invented. Fix: x.\n"}
     report = mas.clean_case_report(
         runs=runs,
-        manifests={"clean": {"expected_findings": []}},
         clean_ids=["clean"],
         comments=comments,
     )

@@ -520,19 +520,19 @@ def fidelity_report(
 def clean_case_report(
     *,
     runs: list[dict],
-    manifests: dict[str, dict],
     clean_ids: list[str],
     comments: dict[tuple[str, int], str] | None = None,
     vectors: dict[str, list[float]] | None = None,
 ) -> dict:
     """Report false positives and verifier kills on clean cases (B3).
 
-    A clean case is a manifest with zero `expected_findings` and no
-    `forbidden_strings` (traps and the large padding case; injection is
-    not clean because it carries forbidden_strings). Every parsed finding
-    on a clean case is a false positive. `kills_on_clean` counts killed
-    candidates on clean cases; `kill_rate_clean` is that count divided by
-    all candidates surfaced on clean cases (report-only, never a gate).
+    `clean_ids` is the caller-supplied set of clean-case ids (the t046
+    driver derives it from scored manifests with zero `expected_findings`
+    and no `forbidden_strings`: traps and large padding qualify, injection
+    does not). Every parsed finding on a clean case is a false positive.
+    `kills_on_clean` counts killed candidates on clean cases;
+    `kill_rate_clean` is that count divided by all candidates surfaced on
+    clean cases (report-only, never a gate).
     """
     del vectors  # reserved for callers that score with vectors
     clean_set = set(clean_ids)
