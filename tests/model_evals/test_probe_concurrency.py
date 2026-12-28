@@ -165,15 +165,50 @@ def test_raising_leg_captured_as_error_with_evidence(tmp_path):
     assert payload["meta"]["mode"] == "stub"
 
 
-def test_live_probe_fn_classifies_rate_limit():
-    """The production leg caller maps `rate_limit` → throttled (structure
-    pin without network: drive the classifier arms directly)."""
-    assert probe.summarize(
-        [
-            {"index": 0, "status": "ok", "error_class": None, "latency_ms": 1},
-            {"index": 1, "status": "throttled", "error_class": "rate_limit", "latency_ms": 2},
-        ]
-    ) == {
+def test_live_probe_fn_classifies_rate_limit(monkeypatch):
+    """The production leg caller maps `review_diff` failures:
+    `LlmError('rate_limit')` → throttled, other `LlmError` classes →
+    error, and a clean return → ok (classifier driven via monkeypatched
+    `common.llm.review_diff`; no network)."""
+    import common.llm as llm
+
+    def _probe_fn():
+        # `_live_probe_fn` binds `review_diff` at call time: build a fresh
+        # one per stubbed behavior so each arm drives the current stub.
+        return probe._live_probe_fn("stub-key", "stub-model", "https://stub.example.test/v1", 10)
+
+    def _raise(error_class):
+        def _review_diff(**kwargs):
+            raise llm.LlmError(error_class)
+
+        return _review_diff
+
+    monkeypatch.setattr(llm, "review_diff", _raise("rate_limit"))
+    throttled = _probe_fn()(0)
+    assert throttled["status"] == "throttled"
+    assert throttled["error_class"] == "rate_limit"
+    assert set(throttled) == {"index", "status", "error_class", "latency_ms"}
+
+    monkeypatch.setattr(llm, "review_diff", _raise("timeout"))
+    errored = _probe_fn()(1)
+    assert errored["status"] == "error"
+    assert errored["error_class"] == "timeout"
+
+    seen: dict = {}
+
+    def _ok(**kwargs):
+        seen.update(kwargs)
+        return llm.ReviewResult(content="ok", prompt_tokens=1, completion_tokens=1, total_tokens=2)
+
+    monkeypatch.setattr(llm, "review_diff", _ok)
+    ok = _probe_fn()(2)
+    assert ok["status"] == "ok"
+    assert ok["error_class"] is None
+    assert seen["thinking_enabled"] is True
+    assert seen["read_timeout_s"] == 10
+    assert seen["allowed_hosts"] is None
+
+    assert probe.summarize([throttled, ok]) == {
         "n_calls": 2,
         "ok": 1,
         "throttled": 1,

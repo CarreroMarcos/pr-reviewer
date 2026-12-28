@@ -39,32 +39,17 @@ RESULTS_DIR = EVAL_DIR / "results"
 sys.path.insert(0, str(LAMBDA_DIR))
 sys.path.insert(0, str(EVAL_DIR))
 
+from harness_creds import read_ssm as _read_ssm  # noqa: E402
+
 # `common.llm` is imported lazily inside the live path
 # (`_live_probe_fn`) — stub tests and offline tooling must never require
 # the provider modules at import time.
 
-REGION = "us-west-2"
 N_CALLS = 4
 PROBE_TIMEOUT_S = 600
 PROBE_SYSTEM_PROMPT = "Concurrency probe. Reply with exactly: ok"
 PROBE_DIFF_TEXT = "ok"
 PROBE_EFFORT = "low"
-
-
-def _read_ssm() -> tuple[str, str, str]:
-    """Read endpoint, API key, and model from SSM (single call each)."""
-    import boto3
-
-    ssm = boto3.client("ssm", region_name=REGION)
-
-    def get(name: str) -> str:
-        return ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"]
-
-    return (
-        get("/pr-reviewer/glm-endpoint"),
-        get("/pr-reviewer/glm-api-key"),
-        get("/pr-reviewer/glm-model"),
-    )
 
 
 def _live_probe_fn(api_key: str, model: str, endpoint: str, timeout_s: int):

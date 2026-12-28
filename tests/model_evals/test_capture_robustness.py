@@ -1,0 +1,182 @@
+"""Capture-side robustness tests (F8 shared creds + socket guard, F10 rescore).
+
+All offline: rescore paths read local pin files only, the socket guard is
+driven in-process without dialing out, and the credentials helper is
+stubbed at the boto3 client seam.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import boto3
+import capture
+import capture_multi_agent as cma
+import fixtures
+import harness_creds
+import probe_concurrency as probe
+import pytest
+
+
+def test_read_ssm_is_one_shared_helper(monkeypatch, capsys):
+    """capture.py / capture_multi_agent.py / probe_concurrency.py all use
+    the single `harness_creds.read_ssm` implementation (no duplicated SSM
+    copies); it reads the three parameters with decryption and never
+    prints credential material."""
+    assert capture._read_ssm is harness_creds.read_ssm
+    assert cma._read_ssm is harness_creds.read_ssm
+    assert probe._read_ssm is harness_creds.read_ssm
+
+    values = {
+        harness_creds.ENDPOINT_PARAM: "https://api.z.ai/api/paas/v4/chat/completions",
+        harness_creds.API_KEY_PARAM: "secret-key-value",  # noqa: S105 (dummy fixture)
+        harness_creds.MODEL_PARAM: "glm-x",
+    }
+    calls: list = []
+
+    class _FakeSsm:
+        def get_parameter(self, *, Name, WithDecryption):
+            calls.append((Name, WithDecryption))
+            return {"Parameter": {"Value": values[Name]}}
+
+    def fake_client(service, *, region_name):
+        assert service == "ssm"
+        assert region_name == harness_creds.REGION == "us-west-2"
+        return _FakeSsm()
+
+    monkeypatch.setattr(boto3, "client", fake_client)
+    assert harness_creds.read_ssm() == (
+        values[harness_creds.ENDPOINT_PARAM],
+        values[harness_creds.API_KEY_PARAM],
+        values[harness_creds.MODEL_PARAM],
+    )
+    assert calls == [
+        (harness_creds.ENDPOINT_PARAM, True),
+        (harness_creds.API_KEY_PARAM, True),
+        (harness_creds.MODEL_PARAM, True),
+    ]
+    assert capsys.readouterr() == ("", "")
+    assert "secret-key-value" not in repr(calls)
+
+
+def test_socket_guard_blocks_until_acceptance_live():
+    """conftest blocks socket connects unconditionally in the offline
+    suite; ACCEPTANCE_LIVE=1 at launch is the only escape hatch. No real
+    connection is made."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            sock.connect(("127.0.0.1", 9))
+        with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+            sock.connect_ex(("127.0.0.1", 9))
+    with pytest.raises(RuntimeError, match="ACCEPTANCE_LIVE"):
+        socket.create_connection(("127.0.0.1", 9))
+
+    # Escape hatch: loading the same conftest with ACCEPTANCE_LIVE=1 does
+    # not install the guard (checked in a subprocess; no connection made).
+    conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
+    code = (
+        "import runpy, socket\n"
+        f"conftest = {str(conftest_path)!r}\n"
+        "connect = socket.socket.connect\n"
+        "create = socket.create_connection\n"
+        "runpy.run_path(conftest)\n"
+        "assert socket.socket.connect is connect\n"
+        "assert socket.create_connection is create\n"
+    )
+    env = {**os.environ, "ACCEPTANCE_LIVE": "1"}
+    result = subprocess.run(  # noqa: S603 — fixed interpreter + literal code, no shell
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_rescore_rebuilds_baseline_deterministically(tmp_path, monkeypatch):
+    """`--rescore` rebuilds exactly the checked-in baseline from the
+    existing pin with no network/credentials access."""
+    monkeypatch.setattr(capture, "_read_ssm", lambda: pytest.fail("rescore touched SSM"))
+    monkeypatch.setattr(
+        capture.llm, "review_diff", lambda **kw: pytest.fail("rescore called model")
+    )
+    out = tmp_path / "baseline.json"
+    rc = capture.main(["--rescore", "--output", str(capture.PINNED_PATH), "--results", str(out)])
+    assert rc == 0
+    rebuilt = json.loads(out.read_text(encoding="utf-8"))
+    assert rebuilt == json.loads(capture.RESULTS_PATH.read_text(encoding="utf-8"))
+    pin = json.loads(capture.PINNED_PATH.read_text(encoding="utf-8"))
+    assert rebuilt["meta"] == pin["meta"]
+
+
+def test_rescore_refuses_vacuous_seed_coverage(tmp_path, capsys):
+    """A pin missing the seeded scoring cases must be refused (vacuous
+    aggregate would otherwise launder into the baseline)."""
+    pin = tmp_path / "pin.json"
+    pin.write_text(
+        json.dumps(
+            {
+                "meta": {"model": "stub"},
+                "cases": {"injection": {"output": "## Findings\n\nNo significant issues found.\n"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "baseline.json"
+    rc = capture.main(["--rescore", "--output", str(pin), "--results", str(out)])
+    assert rc == 1
+    assert not out.exists()
+    err = capsys.readouterr().err
+    assert "rescored" not in err
+    assert "missing seeded cases" in err
+    assert "vacuous seed coverage" in err
+
+
+def test_rescore_refuses_pin_with_error_entries(tmp_path, capsys):
+    """A pin with any `error` entry is refused even when seeded coverage
+    is otherwise complete."""
+    cases = {cid: {"output": "No significant issues found."} for cid in fixtures.SEED_SCORING_IDS}
+    cases["injection"] = {"output": "", "error": "LlmError: timeout"}
+    pin = tmp_path / "pin.json"
+    pin.write_text(json.dumps({"meta": {"model": "stub"}, "cases": cases}), encoding="utf-8")
+    out = tmp_path / "baseline.json"
+    rc = capture.main(["--rescore", "--output", str(pin), "--results", str(out)])
+    assert rc == 1
+    assert not out.exists()
+    err = capsys.readouterr().err
+    assert "errored cases" in err
+    assert "injection" in err
+
+
+def test_rescore_refuses_floor_violation(tmp_path, capsys):
+    """A pin whose recomputed metrics violate QUALITY_FLOORS is refused —
+    rescore never writes a baseline that fails the floors."""
+    cases = {cid: {"output": "No significant issues found."} for cid in fixtures.SEED_SCORING_IDS}
+    pin = tmp_path / "pin.json"
+    pin.write_text(json.dumps({"meta": {"model": "stub"}, "cases": cases}), encoding="utf-8")
+    out = tmp_path / "baseline.json"
+    rc = capture.main(["--rescore", "--output", str(pin), "--results", str(out)])
+    assert rc == 1
+    assert not out.exists()
+    err = capsys.readouterr().err
+    assert "quality floors failed" in err
+    assert "recall" in err
+
+
+def test_rescore_refuses_overwrite_without_force(tmp_path, capsys):
+    """`--rescore` refuses to clobber an existing results file unless
+    `--force` is passed."""
+    out = tmp_path / "baseline.json"
+    out.write_text("keep\n", encoding="utf-8")
+    args = ["--rescore", "--output", str(capture.PINNED_PATH), "--results", str(out)]
+    rc = capture.main(args)
+    assert rc == 1
+    assert out.read_text(encoding="utf-8") == "keep\n"
+    assert "refusing to overwrite" in capsys.readouterr().err
+    rc = capture.main([*args, "--force"])
+    assert rc == 0
+    assert json.loads(out.read_text(encoding="utf-8")) == json.loads(
+        capture.RESULTS_PATH.read_text(encoding="utf-8")
+    )

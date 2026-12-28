@@ -7,7 +7,7 @@ verifier verdict, stage events, latencies, and embedding vectors
 to `pinned_multi_agent.json` for the offline scorer.
 
 Never in any request-serving path: this module is imported only by its
-own smoke tests (stub-injected) and run by humans out-of-band.
+own smoke/stub tests and run by humans out-of-band.
 CI makes zero external calls. Runtime surface is stdlib + boto3 only
 (no numpy/torch; cosine lives in the scorer).
 
@@ -76,6 +76,7 @@ sys.path.insert(0, str(LAMBDA_DIR))
 sys.path.insert(0, str(EVAL_DIR))
 
 import fixtures  # noqa: E402
+from harness_creds import read_ssm as _read_ssm  # noqa: E402
 
 from common.config import multi_agent_config  # noqa: E402
 from common.diff import DiffFile, DiffResult  # noqa: E402
@@ -83,7 +84,6 @@ from common.fanout import FanoutDegraded, run_fanout  # noqa: E402
 from common.llm import review_diff  # noqa: E402
 from common.sanitize import SanitizeError, sanitize  # noqa: E402
 
-REGION = "us-west-2"
 OLLAMA_URL = "http://localhost:11434"
 OLLAMA_MODEL = "nomic-embed-text"
 EXPECTED_EMBED_DIM = 768  # nomic-embed-text; a wrong-dim vector means a misconfigured endpoint
@@ -102,10 +102,13 @@ _END_CANDIDATE_MARKER = "<<<END_CANDIDATE_FINDINGS"
 # (live and smoke alike) — the pre-flight scan warns, never aborts.
 _DELIMITER_LITERALS = (_CANDIDATE_MARKER, _END_CANDIDATE_MARKER)
 
+# Canonical prompt-key vocabulary matching `fixtures._PROMPT_SHAS`
+# (H1): canonical keys prevent duplicate hashes under a second table when
+# the vetting record and the pin meta are compared.
 _PROMPT_FILES = {
-    "correctness": "specialist_correctness.md",
-    "security": "specialist_security.md",
-    "tests": "specialist_tests.md",
+    "specialist_correctness": "specialist_correctness.md",
+    "specialist_security": "specialist_security.md",
+    "specialist_tests": "specialist_tests.md",
     "verifier": "verifier.md",
     "synthesizer": "synthesizer.md",
 }
@@ -199,7 +202,8 @@ def load_templates(prompts_dir: Path = PROMPTS_DIR) -> dict[str, str]:
 
 
 def prompt_shas(prompts_dir: Path = PROMPTS_DIR) -> dict[str, str]:
-    """sha256 of each template file (drift detection in the pin meta)."""
+    """sha256 of each template file keyed by the canonical vocabulary
+    (`fixtures._PROMPT_SHAS` keys) — drift detection in the pin meta."""
     return {
         key: hashlib.sha256((prompts_dir / filename).read_bytes()).hexdigest()
         for key, filename in _PROMPT_FILES.items()
@@ -370,7 +374,7 @@ def run_case(
             endpoint=endpoint,
             events=events,
             specialist_templates={
-                specialty: templates[specialty]
+                specialty: templates[f"specialist_{specialty}"]
                 for specialty in ("correctness", "security", "tests")
             },
             verifier_template=templates["verifier"],
@@ -551,22 +555,6 @@ def execute(
             "runs": runs,
         }
     return cases_out, stats
-
-
-def _read_ssm() -> tuple[str, str, str]:
-    """Read endpoint, API key, and model from SSM (single call each)."""
-    import boto3
-
-    ssm = boto3.client("ssm", region_name=REGION)
-
-    def get(name: str) -> str:
-        return ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"]
-
-    return (
-        get("/pr-reviewer/glm-endpoint"),
-        get("/pr-reviewer/glm-api-key"),
-        get("/pr-reviewer/glm-model"),
-    )
 
 
 def _live_review_fn(api_key: str, model: str, endpoint: str):
