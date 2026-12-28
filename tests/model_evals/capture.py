@@ -149,6 +149,29 @@ def _select_cases(selector: str) -> list[str]:
     return [selector]
 
 
+def _scorable_case_ids(case_ids: Iterable[str], selector: str | None) -> list[str]:
+    """Case ids scored for a capture/baseline under a `--cases` selector.
+
+    Default `all`/`seeded` captures keep the frozen seeded vocabulary
+    (`SEED_SCORING_IDS`), preserving the historical baseline contract.
+    Explicit non-default selections (e.g. `holdout` or one case id) score
+    the selected captured cases that carry ground-truth expectations, so a
+    holdout capture is gated on its own recall instead of passing vacuously
+    with zero scored cases.
+    """
+    if selector in (None, "all", "seeded"):
+        return list(fixtures.SEED_SCORING_IDS)
+    scored: list[str] = []
+    for case_id in case_ids:
+        if case_id in fixtures.SEED_SCORING_IDS:
+            scored.append(case_id)
+            continue
+        _diff, manifest, _meta = _resolve_case(case_id)()
+        if manifest.get("expected_findings"):
+            scored.append(case_id)
+    return scored
+
+
 def _corpus_fingerprint(case_ids: Iterable[str]) -> str:
     """`fixtures.corpus_fingerprint`, with the stub-corpus seam fallback.
 
@@ -197,13 +220,14 @@ def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
     """Deterministically rebuild the scored baseline from an existing pin.
 
     No network/model access: pure `scoring.score_output`/`aggregate` over
-    the pin's seeded outputs plus fixture manifests, meta copied verbatim
-    so the offline drift guard (`baseline["meta"] == pinned["meta"]`)
-    still holds. Returns `(baseline, [])` or `(None, problems)` — refuses
+    the pin's outputs plus fixture manifests, meta copied verbatim so the
+    offline drift guard (`baseline["meta"] == pinned["meta"]`) still
+    holds. Returns `(baseline, [])` or `(None, problems)` — refuses
     non-object pin roots, pins with any `error` entry, malformed entries,
-    vacuous seed coverage (a `SEED_SCORING_IDS` case missing), or
-    recomputed metrics that violate `QUALITY_FLOORS` (rescore must never
-    launder a bad pin).
+    vacuous coverage of the selected scoring cases (the frozen seeded set
+    for default pins; the scorable selected cases for explicit non-default
+    selections such as holdout), or recomputed metrics that violate
+    `QUALITY_FLOORS` (rescore must never launder a bad pin).
     """
     if not isinstance(pin, Mapping):
         return None, ["pin root is not a JSON object"]
@@ -213,6 +237,20 @@ def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
     problems: list[str] = []
     if "meta" not in pin:
         problems.append("pin has no 'meta'")
+    pin_meta = pin.get("meta")
+    payload = pin_meta.get("payload") if isinstance(pin_meta, Mapping) else None
+    selector = payload.get("cases") if isinstance(payload, Mapping) else None
+    if selector is not None and not isinstance(selector, str):
+        return None, [f"pin meta payload.cases is not a string selector: {selector!r}"]
+    default_selection = selector in (None, "all", "seeded")
+    if default_selection:
+        scored_ids = list(fixtures.SEED_SCORING_IDS)
+    else:
+        try:
+            selected_ids = _select_cases(selector)
+        except SystemExit:
+            return None, [f"pin meta payload.cases is not a resolvable selector: {selector!r}"]
+        scored_ids = _scorable_case_ids(selected_ids, selector)
     errored = sorted(
         name for name, entry in cases.items() if isinstance(entry, dict) and "error" in entry
     )
@@ -225,18 +263,22 @@ def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
     )
     if malformed:
         problems.append(f"pin entries lack a string output: {malformed}")
-    missing_seeds = [cid for cid in fixtures.SEED_SCORING_IDS if cid not in cases]
-    if missing_seeds:
-        problems.append(f"pin is missing seeded cases: {missing_seeds} (vacuous seed coverage)")
+    missing_ids = [cid for cid in scored_ids if cid not in cases]
+    if default_selection:
+        if missing_ids:
+            problems.append(f"pin is missing seeded cases: {missing_ids} (vacuous seed coverage)")
+    elif not scored_ids:
+        problems.append(f"pin selection {selector!r} has no scorable cases (vacuous selection)")
+    elif missing_ids:
+        problems.append(f"pin is missing selected cases: {missing_ids}")
     if problems:
         return None, problems
     scored_metrics = [
         scoring.score_output(cid, cases[cid]["output"], _resolve_case(cid)()[1])
-        for cid in fixtures.SEED_SCORING_IDS
+        for cid in scored_ids
     ]
     aggregate = scoring.aggregate(scored_metrics)
     violations = floor_violations(aggregate)
-    pin_meta = pin.get("meta")
     if isinstance(pin_meta, Mapping) and pin_meta.get("floors_passed") is False:
         violations.append("pin records floors_passed=false")
     if violations:
@@ -272,7 +314,7 @@ def _rescore_main(parser: argparse.ArgumentParser, args) -> int:
         return 1
     results_path.parent.mkdir(parents=True, exist_ok=True)
     results_path.write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
-    print(f"rescored {len(baseline['per_case'])} seeded cases -> {results_path}")
+    print(f"rescored {len(baseline['per_case'])} cases -> {results_path}")
     return 0
 
 
@@ -418,7 +460,11 @@ def main(argv: list[str] | None = None) -> int:
     if variant:
         scored = [name for name in wanted if "output" in cases.get(name, {})]
     else:
-        scored = [name for name in fixtures.SEED_SCORING_IDS if "output" in cases.get(name, {})]
+        scored = [
+            name
+            for name in _scorable_case_ids(wanted, args.cases)
+            if "output" in cases.get(name, {})
+        ]
     scored_metrics = [
         scoring.score_output(name, cases[name]["output"], manifests[name]) for name in scored
     ]
@@ -441,6 +487,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     lat_values = [latencies[name] for name in wanted]
     violations = floor_violations(aggregate)
+    if not variant and args.cases not in ("all", "seeded") and not scored:
+        violations.append("no scorable captured cases")
     meta = {
         "prompt_version": PROMPT_VERSION,
         "prompt_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),

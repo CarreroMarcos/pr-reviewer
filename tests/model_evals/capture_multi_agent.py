@@ -19,9 +19,12 @@ Usage (after `aws login` + exported creds)::
 Run large corpora in per-batch `--cases` invocations; checkpoint/resume
 is per-case (each case's runs checkpoint independently). `--resume`
 refuses when prior pin provenance (`prompt_shas`, `model`,
-`fanout_concurrency`, `runs_per_case` shrink/missing) differs or is
-missing; a mixed `--effort` resume is allowed because every
-`meta.invocations` entry records full provenance.
+`fanout_concurrency`, `runs_per_case` shrink/missing,
+`corpus_fingerprint`, `request_shape_fingerprint`, `read_timeout_s`)
+differs or is missing; a mixed `--effort` resume is allowed because every
+`meta.invocations` entry records full provenance. Additive per-batch
+case top-ups stay allowed: corpus provenance is validated against the
+prior invocation/meta case ids under current fixture bytes.
 
 Design notes (all load-bearing, all pinned by the smoke tests):
 
@@ -243,8 +246,14 @@ def _assert_resume_compatible(prior, current: dict) -> None:
     """Refuse `--resume` unless prior pin provenance matches the current run.
 
     Checks `prompt_shas` (accepting legacy short keys), `model`,
-    `fanout_concurrency`, and `runs_per_case`; missing keys are refused via
-    `.get()` (None != current, never KeyError). `runs_per_case` must be a
+    `fanout_concurrency`, `corpus_fingerprint`,
+    `request_shape_fingerprint`, `read_timeout_s`, and `runs_per_case`;
+    missing keys are refused via `.get()` (None != current, never
+    KeyError). Corpus provenance compares the current case-set fingerprint
+    when the case set is unchanged; for an additive batch top-up (different
+    `--cases`) it instead re-fingerprints the prior meta/invocation case
+    ids under current fixture bytes, so corpus-byte drift is still refused
+    without blocking new-case batches. `runs_per_case` must be a
     positive int (prior and current), and shrink is refused (a prior
     3-run pin would keep 3 rows while meta claims fewer), while
     non-shrinking top-up (prior 1 → requested 2) stays allowed to preserve
@@ -294,6 +303,76 @@ def _assert_resume_compatible(prior, current: dict) -> None:
             "refusing --resume: fanout_concurrency changed since prior pin "
             f"(prior={prior_fanout!r}, current={current_fanout!r}) — start a new pin instead"
         )
+    prior_corpus = prior_meta.get("corpus_fingerprint")
+    current_corpus = current.get("corpus_fingerprint")
+    if not isinstance(prior_corpus, str) or not isinstance(current_corpus, str):
+        raise SystemExit(
+            "refusing --resume: corpus_fingerprint missing since prior pin "
+            f"(prior={prior_corpus!r}, current={current_corpus!r}) — start a new pin instead"
+        )
+    prior_meta_cases = prior_meta.get("cases")
+    current_meta_cases = current.get("cases")
+    if (
+        isinstance(prior_meta_cases, list)
+        and isinstance(current_meta_cases, list)
+        and set(prior_meta_cases) != set(current_meta_cases)
+    ):
+        # Additive batch top-up: validate the prior fingerprint over the
+        # prior case ids against current fixture bytes instead of comparing
+        # two different case-set digests.
+        expected_prior_corpus = fixtures.corpus_fingerprint(prior_meta_cases)
+        if prior_corpus != expected_prior_corpus:
+            raise SystemExit(
+                "refusing --resume: corpus_fingerprint changed since prior pin "
+                f"(prior={prior_corpus!r}, current={expected_prior_corpus!r}) — "
+                "start a new pin instead"
+            )
+    elif prior_corpus != current_corpus:
+        raise SystemExit(
+            "refusing --resume: corpus_fingerprint changed since prior pin "
+            f"(prior={prior_corpus!r}, current={current_corpus!r}) — start a new pin instead"
+        )
+    prior_timeout = prior_meta.get("read_timeout_s")
+    current_timeout = current.get("read_timeout_s")
+    if (
+        not isinstance(prior_timeout, int)
+        or isinstance(prior_timeout, bool)
+        or not isinstance(current_timeout, int)
+        or isinstance(current_timeout, bool)
+        or prior_timeout != current_timeout
+    ):
+        raise SystemExit(
+            "refusing --resume: read_timeout_s changed or missing since prior pin "
+            f"(prior={prior_timeout!r}, current={current_timeout!r}) — start a new pin instead"
+        )
+    prior_request = prior_meta.get("request_shape_fingerprint")
+    current_request = current.get("request_shape_fingerprint")
+    if not isinstance(prior_request, str) or prior_request != current_request:
+        raise SystemExit(
+            "refusing --resume: request_shape_fingerprint changed or missing since prior pin "
+            f"(prior={prior_request!r}, current={current_request!r}) — start a new pin instead"
+        )
+    for index, invocation in enumerate(prior_invocations):
+        if not isinstance(invocation, Mapping):
+            raise SystemExit(
+                "refusing --resume: prior pin meta.invocations entry "
+                f"{index} is not a mapping — start a new pin instead"
+            )
+        invocation_cases = invocation.get("cases")
+        invocation_corpus = invocation.get("corpus_fingerprint")
+        if not isinstance(invocation_cases, list) or not isinstance(invocation_corpus, str):
+            raise SystemExit(
+                "refusing --resume: prior pin invocation "
+                f"{index} is missing corpus_fingerprint/cases provenance — "
+                "start a new pin instead"
+            )
+        expected_invocation_corpus = fixtures.corpus_fingerprint(invocation_cases)
+        if invocation_corpus != expected_invocation_corpus:
+            raise SystemExit(
+                "refusing --resume: corpus_fingerprint changed since prior pin "
+                f"invocation {index} (prior={invocation_corpus!r}, "
+                f"current={expected_invocation_corpus!r}) — start a new pin instead"
+            )
     prior_runs = prior_meta.get("runs_per_case")
     current_runs = current.get("runs_per_case")
     if (
@@ -796,6 +875,11 @@ def main(
         endpoint, api_key, model = _read_ssm()
         model_label = model
     current_prompt_shas = prompt_shas()
+    read_timeout_s = llm._read_timeout_s()
+    corpus_fp = fixtures.corpus_fingerprint(case_ids)
+    request_fp = capture.request_shape_fingerprint(
+        model=model_label, thinking="enabled", timeout_s=read_timeout_s
+    )
     if args.resume and output_path.exists():
         prior = json.loads(output_path.read_text(encoding="utf-8"))
         _assert_resume_compatible(
@@ -806,6 +890,9 @@ def main(
                 "fanout_concurrency": cfg.fanout_concurrency,
                 "runs_per_case": args.runs,
                 "cases": case_ids,
+                "corpus_fingerprint": corpus_fp,
+                "request_shape_fingerprint": request_fp,
+                "read_timeout_s": read_timeout_s,
             },
         )
         if checkpoint_path.exists():
@@ -856,11 +943,6 @@ def main(
     # (prompt_shas/fanout_concurrency/model/effort) so a multi-invocation
     # pin never misattributes earlier cases to the latest effort/wall
     # numbers — and a mixed-effort resume stays attributable.
-    read_timeout_s = llm._read_timeout_s()
-    corpus_fp = fixtures.corpus_fingerprint(case_ids)
-    request_fp = capture.request_shape_fingerprint(
-        model=model_label, thinking="enabled", timeout_s=read_timeout_s
-    )
     invocation = {
         "effort": args.effort,
         "cases": case_ids,

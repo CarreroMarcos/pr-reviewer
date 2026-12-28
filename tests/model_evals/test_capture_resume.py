@@ -2,7 +2,8 @@
 
 F4 (as amended by the orchestrator ruling + hunt F2 + verify F2a/F2b):
 `--resume` refuses when prior pin provenance disagrees on `prompt_shas`
-(legacy short keys normalized), `model`, `fanout_concurrency`, or
+(legacy short keys normalized), `model`, `fanout_concurrency`,
+`corpus_fingerprint`, `request_shape_fingerprint`, `read_timeout_s`, or
 `runs_per_case` (shrink, missing/non-numeric, or non-positive; fresh
 `--runs` must be a positive int too), or when prior/meta is not a mapping.
 Non-shrinking same-case top-up is allowed to preserve the authoritative
@@ -35,11 +36,17 @@ _CURRENT_SHAS = {
     "verifier": "sha-verifier",
     "synthesizer": "sha-synthesizer",
 }
+_PROVENANCE = {
+    "corpus_fingerprint": "fp-corpus",
+    "request_shape_fingerprint": "fp-request",
+    "read_timeout_s": 240,
+}
 _CURRENT = {
     "prompt_shas": _CURRENT_SHAS,
     "model": "glm-x",
     "fanout_concurrency": 3,
     "runs_per_case": 3,
+    **_PROVENANCE,
 }
 _LEGACY_SHAS = {
     "correctness": "sha-correctness",
@@ -60,6 +67,7 @@ def _meta(**overrides):
         "model": "glm-x",
         "fanout_concurrency": 3,
         "runs_per_case": 3,
+        **_PROVENANCE,
         "effort": "low",
     }
     for key, value in overrides.items():
@@ -128,6 +136,36 @@ def _pin(meta):
             _pin(_meta(fanout_concurrency=_MISSING)),
             "fanout_concurrency",
             id="fanout-missing",
+        ),
+        pytest.param(
+            _pin(_meta(corpus_fingerprint="fp-other")),
+            "corpus_fingerprint",
+            id="corpus-fingerprint-mismatch",
+        ),
+        pytest.param(
+            _pin(_meta(corpus_fingerprint=_MISSING)),
+            "corpus_fingerprint",
+            id="corpus-fingerprint-missing",
+        ),
+        pytest.param(
+            _pin(_meta(read_timeout_s=300)),
+            "read_timeout_s",
+            id="read-timeout-mismatch",
+        ),
+        pytest.param(
+            _pin(_meta(read_timeout_s=_MISSING)),
+            "read_timeout_s",
+            id="read-timeout-missing",
+        ),
+        pytest.param(
+            _pin(_meta(request_shape_fingerprint="fp-other")),
+            "request_shape_fingerprint",
+            id="request-shape-fingerprint-mismatch",
+        ),
+        pytest.param(
+            _pin(_meta(request_shape_fingerprint=_MISSING)),
+            "request_shape_fingerprint",
+            id="request-shape-fingerprint-missing",
         ),
         pytest.param(
             _pin(_meta(runs_per_case=4)),  # prior 4 -> requested 3 shrink refused
@@ -428,3 +466,61 @@ def test_resume_main_refuses_non_list_invocations_without_char_concatenation(tmp
             _embed_fn=lambda texts: [[1.0, 2.0] for _ in texts],
         )
     assert json.loads(output.read_text(encoding="utf-8")) == prior
+
+
+def test_resume_allows_additive_case_batch_on_same_corpus():
+    """A batch top-up with a different `--cases` set stays allowed when the
+    prior recorded corpus fingerprint still matches the prior case ids under
+    the current fixture bytes."""
+    prior_meta = _meta(
+        cases=["representative"],
+        corpus_fingerprint=fixtures.corpus_fingerprint(["representative"]),
+    )
+    current = {
+        **_CURRENT,
+        "cases": ["path_traversal"],
+        "corpus_fingerprint": fixtures.corpus_fingerprint(["path_traversal"]),
+    }
+    cma._assert_resume_compatible(_pin(prior_meta), current)
+
+
+def test_resume_refuses_corpus_drift_on_additive_case_batch():
+    """Additive top-ups still refuse when prior cases' corpus bytes changed
+    (prior fingerprint no longer matches re-fingerprinted prior case ids)."""
+    prior_meta = _meta(
+        cases=["representative"],
+        corpus_fingerprint="stale-fingerprint",
+    )
+    current = {
+        **_CURRENT,
+        "cases": ["path_traversal"],
+        "corpus_fingerprint": fixtures.corpus_fingerprint(["path_traversal"]),
+    }
+    with pytest.raises(SystemExit, match="corpus_fingerprint"):
+        cma._assert_resume_compatible(_pin(prior_meta), current)
+
+
+def test_resume_refuses_prior_invocation_corpus_drift_and_missing_provenance():
+    """Every prior `meta.invocations[]` record is also checked, so an older
+    batch's corpus-byte drift or missing corpus provenance refuses resume."""
+    drifted = _meta(
+        invocations=[
+            {
+                "effort": "low",
+                "cases": ["representative"],
+                "corpus_fingerprint": "stale-fingerprint",
+            }
+        ]
+    )
+    with pytest.raises(SystemExit, match="corpus_fingerprint"):
+        cma._assert_resume_compatible(_pin(drifted), _CURRENT)
+    missing = _meta(
+        invocations=[
+            {
+                "effort": "low",
+                "cases": ["representative"],
+            }
+        ]
+    )
+    with pytest.raises(SystemExit, match="missing corpus_fingerprint"):
+        cma._assert_resume_compatible(_pin(missing), _CURRENT)

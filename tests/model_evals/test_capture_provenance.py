@@ -83,9 +83,14 @@ def test_capture_meta_records_corpus_fingerprint_and_request_config(tmp_path, mo
 
 
 def test_capture_timeout_defaults_to_production_resolution(tmp_path, monkeypatch):
-    """E3: `--timeout-s` defaults to production `llm._read_timeout_s()` and
-    the resolved value is recorded; explicit CLI override still wins."""
+    """E3: `--timeout-s` resolves through production
+    `llm._read_timeout_s()` (proved with a sentinel distinct from the 240
+    default) and the resolved value is recorded/passed; explicit CLI
+    override still wins."""
     monkeypatch.delenv(llm.READ_TIMEOUT_ENV_VAR, raising=False)
+    assert llm._read_timeout_s() == llm.DEFAULT_READ_TIMEOUT_S == 240
+    sentinel = 313
+    monkeypatch.setattr(llm, "_read_timeout_s", lambda: sentinel)
     calls: list[dict] = []
 
     def fake_review_diff(**kwargs):
@@ -106,13 +111,13 @@ def test_capture_timeout_defaults_to_production_resolution(tmp_path, monkeypatch
         ]
     )
     assert rc == 0
-    assert llm._read_timeout_s() == llm.DEFAULT_READ_TIMEOUT_S == 240
-    assert calls[-1]["read_timeout_s"] == llm.DEFAULT_READ_TIMEOUT_S
+    assert sentinel != llm.DEFAULT_READ_TIMEOUT_S
+    assert calls[-1]["read_timeout_s"] == sentinel
     meta = json.loads(out.read_text(encoding="utf-8"))["meta"]
-    assert meta["read_timeout_s"] == llm.DEFAULT_READ_TIMEOUT_S
-    assert meta["payload"]["timeout_s"] == llm.DEFAULT_READ_TIMEOUT_S
+    assert meta["read_timeout_s"] == sentinel
+    assert meta["payload"]["timeout_s"] == sentinel
     assert meta["request_shape_fingerprint"] == capture.request_shape_fingerprint(
-        model="glm-x", thinking="disabled", timeout_s=llm.DEFAULT_READ_TIMEOUT_S
+        model="glm-x", thinking="disabled", timeout_s=sentinel
     )
 
     out2 = tmp_path / "pinned_override.json"
@@ -153,6 +158,14 @@ def test_capture_holdout_selection_and_unknown_refusal(tmp_path, monkeypatch):
     pinned = json.loads(out.read_text(encoding="utf-8"))
     assert set(pinned["cases"]) == set(fixtures.HOLDOUT)
     assert pinned["meta"]["corpus_fingerprint"] == fixtures.corpus_fingerprint(fixtures.HOLDOUT)
+    baseline = json.loads(results.read_text(encoding="utf-8"))
+    assert set(baseline["per_case"]) == set(fixtures.HOLDOUT)
+    assert baseline["aggregate"]["cases"] == len(fixtures.HOLDOUT)
+    assert baseline["aggregate"]["recall"] == 1.0
+    assert baseline["meta"]["floors_passed"] is True
+    rebuilt, problems = capture.build_baseline_from_pin(pinned)
+    assert problems == []
+    assert rebuilt == baseline
 
     explicit = tmp_path / "pinned_explicit.json"
     explicit_results = tmp_path / "baseline_explicit.json"
@@ -168,6 +181,10 @@ def test_capture_holdout_selection_and_unknown_refusal(tmp_path, monkeypatch):
     )
     assert rc2 == 0
     assert set(json.loads(explicit.read_text(encoding="utf-8"))["cases"]) == {"holdout_pickle_load"}
+    explicit_baseline = json.loads(explicit_results.read_text(encoding="utf-8"))
+    assert set(explicit_baseline["per_case"]) == {"holdout_pickle_load"}
+    assert explicit_baseline["aggregate"]["cases"] == 1
+    assert explicit_baseline["aggregate"]["recall"] == 1.0
 
     unknown = tmp_path / "pinned_unknown.json"
     with pytest.raises(SystemExit, match="unknown case id"):
@@ -282,3 +299,39 @@ def test_floor_failure_refused_by_default_and_eval_arm_writes_flag(tmp_path, mon
     assert baseline is None
     assert any("quality floors failed" in problem for problem in problems)
     assert any("floors_passed=false" in problem for problem in problems)
+
+
+def test_capture_holdout_recall_floor_is_enforced(tmp_path, monkeypatch):
+    """A holdout capture that misses its expected findings must not pass
+    vacuously: recall gates on the captured holdout cases (refused by
+    default; `--eval-arm` writes a floors_passed=false pin only)."""
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    out = tmp_path / "pinned_holdout.json"
+    results = tmp_path / "baseline_holdout.json"
+    rc = capture.main(["--cases", "holdout", "--output", str(out), "--results", str(results)])
+    assert rc == 1
+    assert not out.exists()
+    assert not results.exists()
+
+    out2 = tmp_path / "pinned_holdout_arm.json"
+    results2 = tmp_path / "baseline_holdout_arm.json"
+    rc2 = capture.main(
+        [
+            "--cases",
+            "holdout",
+            "--eval-arm",
+            "--output",
+            str(out2),
+            "--results",
+            str(results2),
+        ]
+    )
+    assert rc2 == 1
+    assert out2.exists()
+    assert not results2.exists()
+    pinned = json.loads(out2.read_text(encoding="utf-8"))
+    assert pinned["meta"]["floors_passed"] is False
+    baseline, problems = capture.build_baseline_from_pin(pinned)
+    assert baseline is None
+    assert any("quality floors failed" in problem for problem in problems)
+    assert any("recall" in problem for problem in problems)
