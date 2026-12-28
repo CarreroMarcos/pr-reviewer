@@ -140,6 +140,30 @@ def test_rescore_rebuilds_baseline_deterministically(tmp_path, monkeypatch):
     assert rebuilt["meta"] == pin["meta"]
 
 
+@pytest.mark.parametrize(
+    "raw",
+    ["[]", "null", '"x"', "5"],
+    ids=["list", "null", "string", "number"],
+)
+def test_rescore_refuses_non_object_pin_root(tmp_path, capsys, raw):
+    """Valid JSON whose root is not an object is refused cleanly with a
+    deterministic non-zero exit and no baseline written (never an
+    uncaught AttributeError)."""
+    pin = tmp_path / "pin.json"
+    pin.write_text(raw, encoding="utf-8")
+    out = tmp_path / "baseline.json"
+    rc = capture.main(["--rescore", "--output", str(pin), "--results", str(out)])
+    assert rc == 1
+    assert not out.exists()
+    err = capsys.readouterr().err
+    assert "rescore refused: pin root is not a JSON object" in err
+    assert "Traceback" not in err
+    assert capture.build_baseline_from_pin(json.loads(raw)) == (
+        None,
+        ["pin root is not a JSON object"],
+    )
+
+
 def test_rescore_refuses_vacuous_seed_coverage(tmp_path, capsys):
     """A pin missing the seeded scoring cases must be refused (vacuous
     aggregate would otherwise launder into the baseline)."""

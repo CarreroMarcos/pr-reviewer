@@ -125,10 +125,13 @@ def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
     the pin's seeded outputs plus fixture manifests, meta copied verbatim
     so the offline drift guard (`baseline["meta"] == pinned["meta"]`)
     still holds. Returns `(baseline, [])` or `(None, problems)` — refuses
-    pins with any `error` entry, malformed entries, vacuous seed coverage
-    (a `SEED_SCORING_IDS` case missing), or recomputed metrics that
-    violate `QUALITY_FLOORS` (rescore must never launder a bad pin).
+    non-object pin roots, pins with any `error` entry, malformed entries,
+    vacuous seed coverage (a `SEED_SCORING_IDS` case missing), or
+    recomputed metrics that violate `QUALITY_FLOORS` (rescore must never
+    launder a bad pin).
     """
+    if not isinstance(pin, Mapping):
+        return None, ["pin root is not a JSON object"]
     cases = pin.get("cases")
     if not isinstance(cases, dict):
         return None, ["pin has no 'cases' mapping"]
