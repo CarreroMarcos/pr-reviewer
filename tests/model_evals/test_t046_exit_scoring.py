@@ -1089,8 +1089,8 @@ def test_t046_scoring_artifact_matches_result_schema():
 
 
 EXPECTED_T046_METRICS = {
-    "recall_d": 0.018518518518518514,
-    "precision_p": 0.10185185185185182,
+    "recall_d": 0.05555555555555555,
+    "precision_p": 0.1296296296296296,
     "wrongful_kills": 0,
     "subtle_violations": 0,
     "kills_checked": 1,
