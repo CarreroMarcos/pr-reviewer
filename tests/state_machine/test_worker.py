@@ -8,7 +8,7 @@ and GitHub collaborators arrive as injected fakes — no live external calls.
 
 Mapping (pipeline stage → test):
 
-* envelope → `test_malformed_body_completes`, `test_schema_invalid_envelope_completes`
+* envelope → `test_invalid_envelope_completes`
 * hydrate → `test_config_error_completes`
 * establish → diff → LLM → assemble+gate → claim → fence → publish →
   finalize → `test_first_delivery_posts_and_finalizes`
@@ -29,12 +29,9 @@ Mapping (pipeline stage → test):
   `test_fence_mismatch_discards_stale`,
   `test_finalize_conflict_completes_without_retry`,
   `test_finalize_loser_claim_aborts_without_clearing_newer_lease`
-* worker SQS client cache →
-  `test_sqs_client_cached_across_warm_invocations`,
-  `test_reset_sqs_cache_forces_rebuild`
+* worker SQS client cache → `test_sqs_client_cache`
 * worker system-prompt cache →
-  `test_system_prompt_cached_across_warm_invocations`,
-  `test_reset_prompt_cache_forces_reload`,
+  `test_system_prompt_cache`,
   `test_injected_system_prompt_bypasses_cache`
 * boundary table → `test_is_retryable_table` plus one behavior test per
   row (`test_assemble_refused_completes`, `test_llm_timeout_raises…`,
@@ -417,9 +414,10 @@ def _seed(table, *, head, seen=None, gen=0, owner=GUID_1, until=NOW + 100, comme
 # --- happy path: establish → diff → LLM → gate → claim → fence → publish → finalize ---
 
 
-def test_first_delivery_posts_and_finalizes():
+def test_first_delivery_posts_and_finalizes(monkeypatch):
     """Empty table → reconcile: GET list (empty) → creation lease → POST →
     persist → re-check → ACTIVE with the new id."""
+    monkeypatch.delenv("MULTI_AGENT", raising=False)
     h = Harness(meta=[(200, SHA_B)])
     result = h.run(envelope(sha=SHA_B))
     assert result == {"ok": True, "results": ["published"]}
@@ -440,16 +438,6 @@ def test_first_delivery_posts_and_finalizes():
 
 
 # --- token_usage rollup: multi-agent stages must reach the emitted log ---
-
-
-def test_pure_single_pass_reports_its_tokens(monkeypatch):
-    monkeypatch.delenv("MULTI_AGENT", raising=False)
-    h = Harness(meta=[(200, SHA_B)])
-    result = h.run(envelope(sha=SHA_B))
-    assert result == {"ok": True, "results": ["published"]}
-    (line,) = h.log_lines()
-    assert line["pipeline"] == "single_pass"
-    assert line["token_usage"] == 15
 
 
 def test_multi_agent_publish_reports_fanout_stage_tokens(monkeypatch):
@@ -541,36 +529,29 @@ def test_fanout_rollup_excludes_preexisting_events(monkeypatch):
     assert line["token_usage"] == 890
 
 
-def test_unknown_failed_stage_reraises_with_partial_tokens_reported(monkeypatch):
+@pytest.mark.parametrize(
+    ("behavior", "expected_exc", "error_class"),
+    [
+        (FanoutDegraded("boom", "bogus_stage"), FanoutDegraded, "fanout_boom_bogus_stage"),
+        (LlmError("timeout"), LlmError, "timeout"),
+    ],
+    ids=["unknown-stage", "unexpected-fault"],
+)
+def test_fanout_fault_reports_partial_tokens(monkeypatch, behavior, expected_exc, error_class):
     monkeypatch.setenv("MULTI_AGENT", "1")
     stub = ScriptedFanout(
-        behavior=FanoutDegraded("boom", "bogus_stage"),
+        behavior=behavior,
         events_factory=_partial_wave_events,
     )
     monkeypatch.setattr(worker_handler, "run_fanout", stub)
     h = Harness(meta=[(200, SHA_B)])
-    with pytest.raises(FanoutDegraded) as exc_info:
+    with pytest.raises(expected_exc) as exc_info:
         h.run(envelope(sha=SHA_B))
-    assert exc_info.value.failed_stage == "bogus_stage"
+    if isinstance(behavior, FanoutDegraded):
+        assert exc_info.value.failed_stage == behavior.failed_stage
     (line,) = h.log_lines()
     assert line["status"] == "retry_queued"
-    assert line["error_class"] == "fanout_boom_bogus_stage"
-    assert line["token_usage"] == 300
-
-
-def test_unexpected_fanout_fault_still_reports_partial_tokens(monkeypatch):
-    monkeypatch.setenv("MULTI_AGENT", "1")
-    stub = ScriptedFanout(
-        behavior=LlmError("timeout"),
-        events_factory=_partial_wave_events,
-    )
-    monkeypatch.setattr(worker_handler, "run_fanout", stub)
-    h = Harness(meta=[(200, SHA_B)])
-    with pytest.raises(LlmError):
-        h.run(envelope(sha=SHA_B))
-    (line,) = h.log_lines()
-    assert line["status"] == "retry_queued"
-    assert line["error_class"] == "timeout"
+    assert line["error_class"] == error_class
     assert line["token_usage"] == 300
 
 
@@ -762,8 +743,14 @@ def _wireless_run(h):
     )
 
 
-def test_sqs_client_cached_across_warm_invocations(monkeypatch):
-    # Given the uninjected production SQS path Then one client serves both invocations
+@pytest.mark.parametrize(
+    ("reset_between", "expected_calls"),
+    [(False, ["sqs"]), (True, ["sqs", "sqs"])],
+    ids=["cached-across-invocations", "reset-forces-rebuild"],
+)
+def test_sqs_client_cache(monkeypatch, reset_between, expected_calls):
+    # Given the uninjected production SQS path Then one client serves both
+    # invocations unless the cache is reset between them
     import boto3
 
     worker_handler.reset_sqs_cache()
@@ -779,31 +766,10 @@ def test_sqs_client_cached_across_warm_invocations(monkeypatch):
         monkeypatch.setattr(boto3, "client", fake_client)
         h = Harness(meta=[(200, SHA_B)])
         assert _wireless_run(h) == {"ok": True, "results": []}
+        if reset_between:
+            worker_handler.reset_sqs_cache()
         assert _wireless_run(h) == {"ok": True, "results": []}
-        assert calls == ["sqs"]  # built once, cache hit on the second run
-    finally:
-        worker_handler.reset_sqs_cache()
-
-
-def test_reset_sqs_cache_forces_rebuild(monkeypatch):
-    # Given a warm SQS cache Then reset forces the next run to build again
-    import boto3
-
-    worker_handler.reset_sqs_cache()
-    try:
-        calls = []
-
-        def fake_client(service, *args, **kwargs):
-            assert service == "sqs", service
-            calls.append(service)
-            return object()
-
-        monkeypatch.setattr(boto3, "client", fake_client)
-        h = Harness(meta=[(200, SHA_B)])
-        assert _wireless_run(h) == {"ok": True, "results": []}
-        worker_handler.reset_sqs_cache()
-        assert _wireless_run(h) == {"ok": True, "results": []}
-        assert calls == ["sqs", "sqs"]
+        assert calls == expected_calls
     finally:
         worker_handler.reset_sqs_cache()
 
@@ -825,8 +791,14 @@ def _uncached_run(h):
     )
 
 
-def test_system_prompt_cached_across_warm_invocations(monkeypatch):
+@pytest.mark.parametrize(
+    ("reset_between", "expected_calls"),
+    [(False, [1]), (True, [1, 1])],
+    ids=["cached-across-invocations", "reset-forces-reload"],
+)
+def test_system_prompt_cache(monkeypatch, reset_between, expected_calls):
     # Given the uninjected production prompt path Then disk is hit once
+    # unless the cache is reset between runs
     worker_handler.reset_prompt_cache()
     try:
         calls = []
@@ -838,28 +810,10 @@ def test_system_prompt_cached_across_warm_invocations(monkeypatch):
         monkeypatch.setattr(worker_handler, "_load_system_prompt", counting_load)
         h = Harness(meta=[(200, SHA_B)])
         assert _uncached_run(h) == {"ok": True, "results": []}
+        if reset_between:
+            worker_handler.reset_prompt_cache()
         assert _uncached_run(h) == {"ok": True, "results": []}
-        assert calls == [1]  # loaded once, cache hit on the second run
-    finally:
-        worker_handler.reset_prompt_cache()
-
-
-def test_reset_prompt_cache_forces_reload(monkeypatch):
-    # Given a warm prompt cache Then reset forces the next run to load again
-    worker_handler.reset_prompt_cache()
-    try:
-        calls = []
-
-        def counting_load():
-            calls.append(1)
-            return "CACHED-PROMPT"
-
-        monkeypatch.setattr(worker_handler, "_load_system_prompt", counting_load)
-        h = Harness(meta=[(200, SHA_B)])
-        assert _uncached_run(h) == {"ok": True, "results": []}
-        worker_handler.reset_prompt_cache()
-        assert _uncached_run(h) == {"ok": True, "results": []}
-        assert calls == [1, 1]
+        assert calls == expected_calls
     finally:
         worker_handler.reset_prompt_cache()
 
@@ -884,33 +838,16 @@ def test_injected_system_prompt_bypasses_cache(monkeypatch):
 # --- envelope boundary: untrusted SQS input completes, never raises ---
 
 
-def test_malformed_body_completes():
-    """Non-JSON body → invalid envelope → complete; no hydration, no work."""
+@pytest.mark.parametrize(
+    "body",
+    ["not json{", {**envelope(), "head_sha": "zz"}],
+    ids=["non-json-body", "schema-invalid-envelope"],
+)
+def test_invalid_envelope_completes(body):
+    """Non-JSON or schema-violating envelope → complete; no hydration, no
+    work, nothing enqueued downstream."""
     h = Harness(meta=[(200, SHA_B)])
-    result = handler(
-        {"Records": [{"body": "not json{", "messageId": "m1"}]},
-        None,
-        _table=h.table,
-        _config_provider=h.provider,
-        _now=lambda: NOW,
-        _diff_transport=h.diff,
-        _llm_factory=h._factory,
-        _github_transport=h.github,
-        _sink=h.sink.append,
-        _system_prompt="SYSTEM-PROMPT",
-    )
-    assert result == {"ok": True, "results": ["discarded_invalid_envelope"]}
-    assert h.ssm.calls == []
-    assert h.table.items == {}
-    assert h.github.calls == []
-
-
-def test_schema_invalid_envelope_completes():
-    """Schema-violating envelope (bad SHA) → complete, nothing enqueued downstream."""
-    h = Harness(meta=[(200, SHA_B)])
-    bad = envelope()
-    bad["head_sha"] = "zz"
-    result = h.run(bad)
+    result = h.run(body)
     assert result == {"ok": True, "results": ["discarded_invalid_envelope"]}
     assert h.ssm.calls == []
     assert h.table.items == {}
@@ -1262,24 +1199,24 @@ def test_log_event_carries_fixed_fields_only():
         assert forbidden not in raw
 
 
-def test_load_system_prompt_resolves_zip_layout(tmp_path, monkeypatch):
-    """The Lambda archive ships prompts/ beside the handler; the loader
-    must read the contract file there."""
+@pytest.mark.parametrize(
+    ("handler_relpath", "prompt_relpath", "expected"),
+    [
+        ("task/worker_handler.py", "task/prompts", "zip prompt"),
+        ("repo/lambda/worker_handler.py", "repo/prompts", "repo prompt"),
+    ],
+    ids=["zip-layout", "repo-layout"],
+)
+def test_load_system_prompt_resolves_layout(
+    tmp_path, monkeypatch, handler_relpath, prompt_relpath, expected
+):
+    """The Lambda archive ships prompts/ beside the handler; a repo
+    checkout keeps prompts/ one level above lambda/ — the loader reads the
+    contract file from whichever layout exists."""
     monkeypatch.delenv("SYSTEM_PROMPT", raising=False)
-    task = tmp_path / "task"
-    (task / "prompts").mkdir(parents=True)
-    (task / "prompts" / "system_prompt.md").write_text("zip prompt", encoding="utf-8")
-    monkeypatch.setattr(worker_handler, "__file__", str(task / "worker_handler.py"))
-    assert worker_handler._load_system_prompt() == "zip prompt"
-
-
-def test_load_system_prompt_falls_back_to_repo_layout(tmp_path, monkeypatch):
-    """A repo checkout keeps prompts/ one level above lambda/; when the
-    zip layout is absent the loader walks up (dev parity)."""
-    monkeypatch.delenv("SYSTEM_PROMPT", raising=False)
-    repo = tmp_path / "repo"
-    (repo / "lambda").mkdir(parents=True)
-    (repo / "prompts").mkdir()
-    (repo / "prompts" / "system_prompt.md").write_text("repo prompt", encoding="utf-8")
-    monkeypatch.setattr(worker_handler, "__file__", str(repo / "lambda" / "worker_handler.py"))
-    assert worker_handler._load_system_prompt() == "repo prompt"
+    handler_path = tmp_path / handler_relpath
+    handler_path.parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / prompt_relpath).mkdir(parents=True, exist_ok=True)
+    (tmp_path / prompt_relpath / "system_prompt.md").write_text(expected, encoding="utf-8")
+    monkeypatch.setattr(worker_handler, "__file__", str(handler_path))
+    assert worker_handler._load_system_prompt() == expected

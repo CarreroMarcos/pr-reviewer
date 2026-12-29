@@ -29,6 +29,7 @@ the (already published) review.
 import json
 import logging
 
+import pytest
 from dynamodb_stub import InMemoryTable
 
 import worker_handler
@@ -366,9 +367,10 @@ def live_cfg():
 # --- flag precedence ---------------------------------------------------------------
 
 
-def test_ma1_ignores_phase0_entirely(monkeypatch):
-    """`MULTI_AGENT=1` + `MULTI_AGENT_PHASE0=1`: fan-out attempted, the
-    wave primitive never invoked directly (no shadow)."""
+@pytest.mark.parametrize("phase0", ["0", "1"])
+def test_ma1_ignores_phase0_entirely(monkeypatch, phase0):
+    """`MULTI_AGENT=1` ignores `MULTI_AGENT_PHASE0` (0 or 1): fan-out
+    attempted, the wave primitive never invoked directly (no shadow)."""
     boom_calls = []
 
     def _boom(*args, **kwargs):
@@ -380,44 +382,6 @@ def test_ma1_ignores_phase0_entirely(monkeypatch):
     table = InMemoryTable(log=shared)
     s3 = FakeS3(log=shared)
     events: list = []
-    log: list = []
-    github = FakeGitHub(log)
-    provider, _ = make_provider()
-    monkeypatch.setenv("MULTI_AGENT", "1")
-    monkeypatch.setenv("MULTI_AGENT_PHASE0", "1")
-    stub = FanoutStub(REVIEW_BODY)
-    monkeypatch.setattr(worker_handler, "run_fanout", stub)
-    status = _process_record(
-        {"body": json.dumps(envelope_dict())},
-        table=table,
-        provider=provider,
-        clock=lambda: NOW,
-        diff_transport=FakeDiffTransport(meta=[(200, SHA_B)]),
-        llm_factory=lambda host, port, *, timeout: FakeLLMConnection([]),
-        github_transport=github,
-        sink=lambda line: None,
-        system_prompt="SYSTEM-PROMPT",
-        remaining_time_ms=lambda: 900_000,
-        events=events,
-        s3=s3,
-        archive_bucket=BUCKET,
-        shadow_review_fn=shadow_leg(log),
-    )
-    assert status == "published"
-    assert len(stub.calls) == 1
-    assert boom_calls == []
-
-
-def test_ma1_without_phase0_no_shadow(monkeypatch):
-    monkeypatch.setattr(
-        worker_handler,
-        "run_wave",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no shadow wave expected")),
-    )
-    shared: list = []
-    table = InMemoryTable(log=shared)
-    s3 = FakeS3(log=shared)
-    events: list = []
     status, stub, _ = drive(
         table=table,
         s3=s3,
@@ -425,10 +389,11 @@ def test_ma1_without_phase0_no_shadow(monkeypatch):
         log=[],
         monkeypatch=monkeypatch,
         multi_agent="1",
-        phase0="0",
+        phase0=phase0,
     )
     assert status == "published"
     assert len(stub.calls) == 1
+    assert boom_calls == []
 
 
 def test_legacy_both_zero_event_purity(monkeypatch):
@@ -558,28 +523,6 @@ def test_conflict_publishes_and_participates_in_shadow(monkeypatch):
     meta = json.loads(next(c["Body"] for c in s3.calls if c["Key"] == meta_key).decode())
     assert (meta["pipeline"], meta["status"]) == ("phase0_shadow", "published")
     assert table.get_item(f"archive:{meta['run_id']}") is not None
-
-
-def test_shadow_budget_boundary_runs(monkeypatch):
-    """remaining == WAVE_WAIT_FOR_S + BUDGET_MARGIN_S (360_000ms) still
-    runs the shadow (>=, fail-closed only below)."""
-    shared: list = []
-    table = InMemoryTable(log=shared)
-    s3 = FakeS3(log=shared)
-    events: list = []
-    log: list = []
-    status, _, _ = drive(
-        table=table,
-        s3=s3,
-        events=events,
-        log=log,
-        monkeypatch=monkeypatch,
-        multi_agent="0",
-        phase0="1",
-        remaining=360_000,
-    )
-    assert status == "published"
-    assert ("shadow-leg",) in log
 
 
 def test_shadow_skip_no_budget(monkeypatch, caplog):
@@ -821,38 +764,19 @@ def test_failed_run_no_shadow(monkeypatch):
 # --- helper-direct rows: budget math ---------------------------------------------------------
 
 
-def test_helper_none_remaining_skips(monkeypatch):
-    """Unreadable clock fails closed: False, wave never invoked."""
-    monkeypatch.setattr(
-        worker_handler,
-        "run_wave",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("wave must not run without budget")),
-    )
-    assert (
-        _run_phase0_shadow(
-            diff_result=make_diff(),
-            ma_cfg=live_cfg(),
-            api_key="k",
-            model="m",
-            endpoint="https://llm.example.test/v1/chat/completions",
-            allowed_hosts=frozenset({"llm.example.test"}),
-            run_id=RUN_ID,
-            events=[],
-            remaining_ms=None,
-            residuals=[],
-            review_fn=shadow_leg([]),
-        )
-        is False
-    )
-
-
-def test_helper_exact_boundary_runs(monkeypatch):
-    """remaining == gate total proceeds; the wave runs with exactly one
+@pytest.mark.parametrize(
+    ("remaining_ms", "expected"),
+    [(None, False), (360_000, True)],
+    ids=["unknown-clock", "exact-boundary"],
+)
+def test_helper_budget_gate(monkeypatch, remaining_ms, expected):
+    """Unreadable clock fails closed (False, wave never invoked);
+    remaining == gate total (360_000ms) proceeds with exactly one
     `correctness` specialty."""
-    seen = {}
+    seen = []
 
     def _spy(**kwargs):
-        seen.update(kwargs)
+        seen.append(kwargs)
         return []
 
     monkeypatch.setattr(worker_handler, "run_wave", _spy)
@@ -866,14 +790,17 @@ def test_helper_exact_boundary_runs(monkeypatch):
             allowed_hosts=frozenset({"llm.example.test"}),
             run_id=RUN_ID,
             events=[],
-            remaining_ms=360_000,
+            remaining_ms=remaining_ms,
             residuals=[],
             review_fn=shadow_leg([]),
         )
-        is True
+        is expected
     )
-    assert seen["specialties"] == ("correctness",)
-    assert list(seen["system_prompts"]) == ["correctness"]
+    if expected:
+        assert seen and seen[0]["specialties"] == ("correctness",)
+        assert list(seen[0]["system_prompts"]) == ["correctness"]
+    else:
+        assert seen == []
 
 
 def test_helper_signature_isolated():

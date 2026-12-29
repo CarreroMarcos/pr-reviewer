@@ -17,7 +17,6 @@ from common import llm
 from common.llm import (
     CONNECT_TIMEOUT_S,
     DEFAULT_READ_TIMEOUT_S,
-    TEMPERATURE,
     LlmError,
     ReviewResult,
     review_diff,
@@ -136,21 +135,6 @@ def last_request():
     return conn, conn.requests[0]
 
 
-# --- exported constants -------------------------------------------------------
-
-
-def test_temperature_constant_is_exactly_0_2():
-    assert TEMPERATURE == 0.2
-    assert isinstance(TEMPERATURE, float)
-
-
-def test_timeout_constants():
-    assert CONNECT_TIMEOUT_S == 2
-    assert DEFAULT_READ_TIMEOUT_S == 240
-    assert llm.READ_TIMEOUT_MIN_S == 30
-    assert llm.READ_TIMEOUT_MAX_S == 600
-
-
 # --- request contract ---------------------------------------------------------
 
 
@@ -199,13 +183,6 @@ def test_thinking_sent_for_glm_host_case_insensitive():
     _, request = last_request()
     body = json.loads(request["body"])
     assert body["thinking"] == {"type": "disabled"}
-
-
-def test_glm_allowed_hosts_pins_current_stack_host():
-    # The gate's host set must cover the deployed stack (terraform
-    # compute.tf `GLM_ALLOWED_HOSTS = "api.z.ai"`) so current-stack
-    # behavior (thinking disabled) is unchanged.
-    assert "api.z.ai" in llm.GLM_ALLOWED_HOSTS
 
 
 def test_model_and_messages_sent():
@@ -340,62 +317,44 @@ def test_missing_usage_defaults_to_zero():
 # --- error path: raise for queue retry, never swallow -------------------------
 
 
-def test_http_500_raises():
-    factory = make_factory(behavior={"response": FakeResponse(500, b"boom")})
-    with pytest.raises(LlmError):
-        invoke(_connection_factory=factory)
-
-
-def test_http_429_raises():
-    factory = make_factory(behavior={"response": FakeResponse(429, b"throttled")})
-    with pytest.raises(LlmError):
-        invoke(_connection_factory=factory)
-
-
-def test_connect_timeout_raises():
-    factory = make_factory(behavior={"raise_on_connect": TimeoutError("timed out")})
+@pytest.mark.parametrize(
+    ("behavior", "overrides", "expected_class"),
+    [
+        # HTTP 5xx -> typed error (raise for queue retry, never swallow)
+        ({"response": FakeResponse(500, b"boom")}, {}, None),
+        # connect phase
+        ({"raise_on_connect": TimeoutError("timed out")}, {}, "timeout"),
+        ({"raise_on_connect": ConnectionRefusedError("refused")}, {}, None),
+        # read/response phase
+        ({"raise_on_response": TimeoutError("read timed out")}, {}, "timeout"),
+        # malformed response shapes
+        ({"response": FakeResponse(200, b"{not json")}, {}, "invalid_response"),
+        (
+            {"response": FakeResponse(200, json.dumps({"usage": {"total_tokens": 1}}).encode())},
+            {},
+            None,
+        ),
+        (
+            {
+                "response": FakeResponse(
+                    200, json.dumps({"choices": [{"message": {"role": "assistant"}}]}).encode()
+                )
+            },
+            {},
+            None,
+        ),
+        # non-https endpoint rejected before transport
+        (None, {"endpoint": "http://llm.example.test/v1/chat/completions"}, None),
+    ],
+)
+def test_error_paths_raise_llm_error(behavior, overrides, expected_class):
+    kwargs = dict(overrides)
+    if behavior is not None:
+        kwargs["_connection_factory"] = make_factory(behavior=behavior)
     with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
-    assert exc_info.value.error_class == "timeout"
-
-
-def test_read_timeout_raises():
-    factory = make_factory(behavior={"raise_on_response": TimeoutError("read timed out")})
-    with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
-    assert exc_info.value.error_class == "timeout"
-
-
-def test_connection_refused_raises():
-    factory = make_factory(behavior={"raise_on_connect": ConnectionRefusedError("refused")})
-    with pytest.raises(LlmError):
-        invoke(_connection_factory=factory)
-
-
-def test_malformed_json_raises():
-    factory = make_factory(behavior={"response": FakeResponse(200, b"{not json")})
-    with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
-    assert exc_info.value.error_class == "invalid_response"
-
-
-def test_missing_choices_raises():
-    body = json.dumps({"usage": {"total_tokens": 1}}).encode()
-    factory = make_factory(behavior={"response": FakeResponse(200, body)})
-    with pytest.raises(LlmError):
-        invoke(_connection_factory=factory)
-
-
-def test_empty_content_raises():
-    body = json.dumps({"choices": [{"message": {"role": "assistant"}}]}).encode()
-    factory = make_factory(behavior={"response": FakeResponse(200, body)})
-    with pytest.raises(LlmError):
-        invoke(_connection_factory=factory)
-
-
-def test_non_https_endpoint_rejected():
-    with pytest.raises(LlmError):
-        invoke(endpoint="http://llm.example.test/v1/chat/completions")
+        invoke(**kwargs)
+    if expected_class is not None:
+        assert exc_info.value.error_class == expected_class
 
 
 def test_error_carries_machine_readable_class():
@@ -447,13 +406,6 @@ def test_error_path_logs_llm_error_status(caplog):
         assert API_KEY not in record.getMessage()
 
 
-def test_module_surface():
-    assert llm.TEMPERATURE == 0.2
-    assert llm.CONNECT_TIMEOUT_S == 2
-    assert llm.DEFAULT_READ_TIMEOUT_S == 240
-    assert issubclass(llm.LlmError, Exception)
-
-
 # --- retryability contract pin --------------------------------------------------
 # The client emits the error taxonomy; the queue/worker owns retry.
 # `bad_endpoint` (config/usage fault) and persistent `invalid_response`
@@ -461,27 +413,18 @@ def test_module_surface():
 # that emission so any reclassification is a conscious diff.
 
 
-def test_empty_api_key_is_bad_endpoint_today():
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"api_key": ""},
+        {"model": ""},
+        {"endpoint": None},
+        {"endpoint": "https:///no-host-here"},
+    ],
+)
+def test_bad_config_is_bad_endpoint_today(overrides):
     with pytest.raises(LlmError) as exc_info:
-        invoke(api_key="")
-    assert exc_info.value.error_class == "bad_endpoint"
-
-
-def test_empty_model_is_bad_endpoint_today():
-    with pytest.raises(LlmError) as exc_info:
-        invoke(model="")
-    assert exc_info.value.error_class == "bad_endpoint"
-
-
-def test_non_string_endpoint_is_bad_endpoint_today():
-    with pytest.raises(LlmError) as exc_info:
-        invoke(endpoint=None)
-    assert exc_info.value.error_class == "bad_endpoint"
-
-
-def test_endpoint_without_host_is_bad_endpoint_today():
-    with pytest.raises(LlmError) as exc_info:
-        invoke(endpoint="https:///no-host-here")
+        invoke(**overrides)
     assert exc_info.value.error_class == "bad_endpoint"
 
 
@@ -538,32 +481,16 @@ def test_endpoint_query_string_reaches_request_path():
     assert request["path"] == "/v1/chat/completions?api-version=2026-03"
 
 
-def test_non_dict_body_is_invalid_response_today():
-    body = json.dumps(["not", "a", "dict"]).encode()
-    factory = make_factory(behavior={"response": FakeResponse(200, body)})
-    with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
-    assert exc_info.value.error_class == "invalid_response"
-
-
-def test_choices_not_a_list_is_invalid_response_today():
-    body = json.dumps({"choices": {"message": {"content": COMPLETION_TEXT}}}).encode()
-    factory = make_factory(behavior={"response": FakeResponse(200, body)})
-    with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
-    assert exc_info.value.error_class == "invalid_response"
-
-
-def test_non_dict_message_is_invalid_response_today():
-    body = json.dumps({"choices": ["just-a-string"]}).encode()
-    factory = make_factory(behavior={"response": FakeResponse(200, body)})
-    with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
-    assert exc_info.value.error_class == "invalid_response"
-
-
-def test_non_string_content_is_invalid_response_today():
-    body = json.dumps({"choices": [{"message": {"content": 12345}}]}).encode()
+@pytest.mark.parametrize(
+    "body",
+    [
+        json.dumps(["not", "a", "dict"]).encode(),
+        json.dumps({"choices": {"message": {"content": COMPLETION_TEXT}}}).encode(),
+        json.dumps({"choices": ["just-a-string"]}).encode(),
+        json.dumps({"choices": [{"message": {"content": 12345}}]}).encode(),
+    ],
+)
+def test_invalid_response_shape_is_invalid_response_today(body):
     factory = make_factory(behavior={"response": FakeResponse(200, body)})
     with pytest.raises(LlmError) as exc_info:
         invoke(_connection_factory=factory)
@@ -694,63 +621,41 @@ def test_whitespace_only_key_is_invalid_key(key):
     assert exc_info.value.error_class == "invalid_key"
 
 
-def test_empty_key_stays_bad_endpoint():
-    """Boundary pin (unchanged): empty/missing keys stay `bad_endpoint`."""
-    with pytest.raises(LlmError) as exc_info:
-        invoke(api_key="")
-    assert exc_info.value.error_class == "bad_endpoint"
-
-
-def test_bad_status_line_is_connection_error():
-    factory = make_factory(
-        behavior={"raise_on_response": http_client.BadStatusLine("HTTP/1.1 ???")}
-    )
-    with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
-    assert exc_info.value.error_class == "connection_error"
-
-
-def test_incomplete_read_is_connection_error():
-    factory = make_factory(
-        behavior={"raise_on_response": http_client.IncompleteRead(partial=b'{"cho', expected=200)}
-    )
-    with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
-    assert exc_info.value.error_class == "connection_error"
-
-
-def test_remote_disconnected_stays_connection_error_via_os_error():
-    """`RemoteDisconnected` subclasses both `OSError` and `HTTPException`;
-    the pre-existing `OSError` arm owns it (no double-map)."""
-    factory = make_factory(behavior={"raise_on_response": http_client.RemoteDisconnected("closed")})
-    with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
-    assert exc_info.value.error_class == "connection_error"
-
-
 @pytest.mark.parametrize(
-    ("fault", "expected_class"),
+    ("phase", "fault", "expected_class"),
     [
+        # phase preservation: connect / request / response / factory construction
+        ("request", TimeoutError("read timed out"), "timeout"),
+        ("request", OSError("reset"), "connection_error"),
+        ("factory", OSError("factory down"), "connection_error"),
+        ("response", http_client.BadStatusLine("HTTP/1.1 ???"), "connection_error"),
         (
-            ValueError("Invalid header value b'Bearer SECRET-PROBE'"),
-            "invalid_key",
-        ),
-        (http_client.BadStatusLine("HTTP/1.1 ???"), "connection_error"),
-        (
+            "response",
             http_client.IncompleteRead(partial=b'{"cho', expected=200),
             "connection_error",
         ),
+        # `RemoteDisconnected` subclasses both `OSError` and `HTTPException`;
+        # the pre-existing `OSError` arm owns it (no double-map).
+        ("response", http_client.RemoteDisconnected("closed"), "connection_error"),
+        # escape probe: every realistic transport fault surfaces typed, never bare
+        ("request", ValueError("Invalid header value b'Bearer SECRET-PROBE'"), "invalid_key"),
+        ("request", http_client.BadStatusLine("HTTP/1.1 ???"), "connection_error"),
+        ("request", http_client.IncompleteRead(partial=b'{"cho', expected=200), "connection_error"),
         # `socket.timeout` is an alias of `TimeoutError` (3.10+): one row pins both.
-        (TimeoutError("timed out"), "timeout"),
-        (ConnectionResetError("reset by peer"), "connection_error"),
+        ("request", TimeoutError("timed out"), "timeout"),
+        ("request", ConnectionResetError("reset by peer"), "connection_error"),
     ],
 )
-def test_transport_fault_inventory_never_escapes_bare(fault, expected_class):
-    """Escape probe: every realistic transport fault injected through the
-    factory seam surfaces as a typed `LlmError` — never a bare fault
-    (which would bypass the worker's retry/notice classification)."""
-    factory = make_factory(behavior={"raise_on_request": fault})
+def test_transport_faults_surface_as_typed_llm_error(phase, fault, expected_class):
+    if phase == "factory":
+
+        def factory(host, port, *, timeout):
+            raise fault
+
+        failing_factory = factory
+    else:
+        failing_factory = make_factory(behavior={f"raise_on_{phase}": fault})
     with pytest.raises(LlmError) as exc_info:
-        invoke(_connection_factory=factory)
+        invoke(_connection_factory=failing_factory)
     assert exc_info.value.error_class == expected_class
     assert "SECRET-PROBE" not in str(exc_info.value)

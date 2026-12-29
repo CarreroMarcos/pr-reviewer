@@ -16,7 +16,7 @@ A small serverless bot that reviews your pull requests for you. No servers to ru
 
 - **224 pull requests** in this repo's history — the bot reviews its own PRs, one canonical review comment per PR, updated in place.
 - **283 commits** on main.
-- **Over 4× more tests than code.** 47,373 lines of tests against 11,704 lines of runtime Python.
+- **Nearly 4× more tests than code.** 45,058 lines of tests against 11,704 lines of runtime Python.
 - **A 24-case pinned model-eval corpus** (18 ground-truth defects plus verifier traps and robustness probes), scored offline in CI; multi-agent gates run out-of-band against captured pins.
 - **$0/mo** — the whole thing fits inside the AWS free tier.
 

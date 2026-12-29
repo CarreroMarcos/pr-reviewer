@@ -236,20 +236,23 @@ def test_socket_guard_blocks_until_acceptance_live(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-def test_socket_guard_repoints_sockettype_raw_alias():
-    """Runtime where `socket.SocketType` initially aliases the raw
-    `_socket.socket` type: install must repoint it at the guarding type."""
+@pytest.mark.parametrize(
+    "target", ["socket.SocketType", "_socket.SocketType"], ids=["socket", "_socket"]
+)
+def test_socket_guard_repoints_sockettype_raw_alias(target):
+    """Where `target` initially aliases the raw `_socket.socket` type,
+    install must repoint it at the guarding type."""
     conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
     code = (
         "import _socket, runpy, socket\n"
         f"conftest = {str(conftest_path)!r}\n"
         "ns = runpy.run_path(conftest)\n"
         "raw = _socket.socket\n"
-        "socket.SocketType = raw\n"
+        f"{target} = raw\n"
         "ns['_install_socket_guard']()\n"
-        "assert socket.SocketType is not raw\n"
-        "assert socket.SocketType is _socket.socket\n"
-        "sock = socket.SocketType(socket.AF_INET, socket.SOCK_STREAM)\n"
+        f"assert {target} is not raw\n"
+        f"assert {target} is _socket.socket\n"
+        f"sock = {target}(socket.AF_INET, socket.SOCK_STREAM)\n"
         "try:\n"
         "    for call in (\n"
         "        lambda: sock.connect(('127.0.0.1', 9)),\n"
@@ -260,47 +263,7 @@ def test_socket_guard_repoints_sockettype_raw_alias():
         "        except RuntimeError as exc:\n"
         "            assert 'ACCEPTANCE_LIVE' in str(exc), exc\n"
         "        else:\n"
-        "            raise AssertionError('socket.SocketType not guarded')\n"
-        "finally:\n"
-        "    sock.close()\n"
-    )
-    env = {**os.environ, "ACCEPTANCE_LIVE": "1"}
-    result = subprocess.run(  # noqa: S603 — fixed interpreter + literal code, no shell
-        [sys.executable, "-c", code],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-def test_socket_guard_repoints_raw_sockettype_alias():
-    """When the `_socket` module exposes `SocketType` aliasing the raw C
-    type, install must repoint it at the guarding type."""
-    conftest_path = Path(__file__).resolve().parents[1] / "conftest.py"
-    code = (
-        "import _socket, runpy, socket\n"
-        f"conftest = {str(conftest_path)!r}\n"
-        "ns = runpy.run_path(conftest)\n"
-        "raw = _socket.socket\n"
-        "_socket.SocketType = raw\n"
-        "ns['_install_socket_guard']()\n"
-        "assert _socket.SocketType is not raw\n"
-        "assert _socket.SocketType is _socket.socket\n"
-        "sock = _socket.SocketType(socket.AF_INET, socket.SOCK_STREAM)\n"
-        "try:\n"
-        "    for call in (\n"
-        "        lambda: sock.connect(('127.0.0.1', 9)),\n"
-        "        lambda: sock.send(b'probe'),\n"
-        "    ):\n"
-        "        try:\n"
-        "            call()\n"
-        "        except RuntimeError as exc:\n"
-        "            assert 'ACCEPTANCE_LIVE' in str(exc), exc\n"
-        "        else:\n"
-        "            raise AssertionError('_socket.SocketType not guarded')\n"
+        f"            raise AssertionError({target + ' not guarded'!r})\n"
         "finally:\n"
         "    sock.close()\n"
     )
@@ -449,34 +412,38 @@ def test_rescore_refuses_non_object_pin_root(tmp_path, capsys, raw):
     )
 
 
-def test_rescore_refuses_vacuous_seed_coverage(tmp_path, capsys):
-    """A pin missing the seeded scoring cases must be refused (vacuous
-    aggregate would otherwise launder into the baseline)."""
-    pin = tmp_path / "pin.json"
-    pin.write_text(
-        json.dumps(
-            {
-                "meta": {"model": "stub"},
-                "cases": {"injection": {"output": "## Findings\n\nNo significant issues found.\n"}},
-            }
+@pytest.mark.parametrize(
+    ("cases_builder", "expected_fragments", "forbidden_fragments"),
+    [
+        pytest.param(
+            lambda _ids: {"injection": {"output": "## Findings\n\nNo significant issues found.\n"}},
+            ("missing seeded cases", "vacuous seed coverage"),
+            ("rescored",),
+            id="vacuous-seed-coverage",
         ),
-        encoding="utf-8",
-    )
-    out = tmp_path / "baseline.json"
-    rc = capture.main(["--rescore", "--output", str(pin), "--results", str(out)])
-    assert rc == 1
-    assert not out.exists()
-    err = capsys.readouterr().err
-    assert "rescored" not in err
-    assert "missing seeded cases" in err
-    assert "vacuous seed coverage" in err
-
-
-def test_rescore_refuses_pin_with_error_entries(tmp_path, capsys):
-    """A pin with any `error` entry is refused even when seeded coverage
-    is otherwise complete."""
-    cases = {cid: {"output": "No significant issues found."} for cid in fixtures.SEED_SCORING_IDS}
-    cases["injection"] = {"output": "", "error": "LlmError: timeout"}
+        pytest.param(
+            lambda ids: {
+                **{cid: {"output": "No significant issues found."} for cid in ids},
+                "injection": {"output": "", "error": "LlmError: timeout"},
+            },
+            ("errored cases", "injection"),
+            (),
+            id="error-entries",
+        ),
+        pytest.param(
+            lambda ids: {cid: {"output": "No significant issues found."} for cid in ids},
+            ("quality floors failed", "recall"),
+            (),
+            id="floor-violation",
+        ),
+    ],
+)
+def test_rescore_refuses_unpublishable_pin(
+    tmp_path, capsys, cases_builder, expected_fragments, forbidden_fragments
+):
+    """Rescore refuses pins that cannot publish a baseline: vacuous seed
+    coverage, any error entry, or recomputed metrics violating floors."""
+    cases = cases_builder(fixtures.SEED_SCORING_IDS)
     pin = tmp_path / "pin.json"
     pin.write_text(json.dumps({"meta": {"model": "stub"}, "cases": cases}), encoding="utf-8")
     out = tmp_path / "baseline.json"
@@ -484,23 +451,10 @@ def test_rescore_refuses_pin_with_error_entries(tmp_path, capsys):
     assert rc == 1
     assert not out.exists()
     err = capsys.readouterr().err
-    assert "errored cases" in err
-    assert "injection" in err
-
-
-def test_rescore_refuses_floor_violation(tmp_path, capsys):
-    """A pin whose recomputed metrics violate QUALITY_FLOORS is refused —
-    rescore never writes a baseline that fails the floors."""
-    cases = {cid: {"output": "No significant issues found."} for cid in fixtures.SEED_SCORING_IDS}
-    pin = tmp_path / "pin.json"
-    pin.write_text(json.dumps({"meta": {"model": "stub"}, "cases": cases}), encoding="utf-8")
-    out = tmp_path / "baseline.json"
-    rc = capture.main(["--rescore", "--output", str(pin), "--results", str(out)])
-    assert rc == 1
-    assert not out.exists()
-    err = capsys.readouterr().err
-    assert "quality floors failed" in err
-    assert "recall" in err
+    for fragment in expected_fragments:
+        assert fragment in err
+    for fragment in forbidden_fragments:
+        assert fragment not in err
 
 
 def test_rescore_refuses_overwrite_without_force(tmp_path, capsys):

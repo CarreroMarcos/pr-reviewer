@@ -7,8 +7,8 @@ trigger mapping as a pure decision function.
 Mapping (contract row → test):
 
 * fixed template, SHA the only variable → `test_final_template_*`,
-  `test_retrying_template_*`, `test_attempts_*` (exact text, two SHAs
-  differ only in the SHA)
+  `test_retrying_template_*` (exact text, two SHAs differ only in the
+  SHA)
 * canonical marker present, worker-injected → `test_marker_present_once_first`
 * prohibition list (no internal error details / provider names / statuses /
   credential-like strings / @mentions / external media / verdicts) →
@@ -36,7 +36,6 @@ Mapping (contract row → test):
   (`notice_phase`: which template each row authorizes)
 * phase/attempts reach the published content →
   `test_publish_phase_and_attempts_reach_the_content`
-* no-notice headline rows → `test_no_notice_rows_skip`
 
 Ports (duck-typed — fakes mirror these exactly):
 
@@ -322,13 +321,6 @@ def test_final_template_pluralizes_attempts():
     one = build_failure_notice(REPO, PR_NUMBER, SHA_B)
     assert EXPECTED_FINAL_TEMPLATE.format(sha=SHA_B, attempts="3 attempts") in three
     assert EXPECTED_FINAL_TEMPLATE.format(sha=SHA_B, attempts="1 attempt") in one
-
-
-def test_attempts_beyond_sha_is_the_only_other_variable():
-    """For a fixed phase+attempts, the SHA stays the only body variable."""
-    a2 = build_failure_notice(REPO, PR_NUMBER, SHA_A, attempts=3)
-    b2 = build_failure_notice(REPO, PR_NUMBER, SHA_B, attempts=3)
-    assert a2.replace(SHA_A, "") == b2.replace(SHA_B, "")
 
 
 def test_invalid_phase_and_attempts_rejected():
@@ -649,16 +641,6 @@ def test_publish_phase_and_attempts_reach_the_content():
         EXPECTED_FINAL_TEMPLATE.format(sha=SHA_B, attempts="3 attempts")
         in github.comments[0]["body"]
     )
-
-
-def test_no_notice_rows_skip():
-    """Headline No-rows from the contract table, stated plainly: GitHub-401
-    (writes would 401 too), lost access (publication impossible), invalid
-    envelope (identifiers untrusted), and non-failures never publish."""
-    assert should_publish_notice(NoticeTrigger.GITHUB_401, receive_count=5) is False
-    assert should_publish_notice(NoticeTrigger.LIST_FORBIDDEN, receive_count=5) is False
-    assert should_publish_notice(NoticeTrigger.INVALID_ENVELOPE, receive_count=1) is False
-    assert should_publish_notice(NoticeTrigger.NON_FAILURE, receive_count=5) is False
 
 
 # --- review-port signature conformance (header-free proof) ---

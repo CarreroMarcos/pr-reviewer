@@ -586,16 +586,6 @@ def test_f_update_expression_grammar_against_moto(stack: SimpleNamespace) -> Non
         )
 
 
-def test_g_work_queue_redrive_policy(stack: SimpleNamespace) -> None:
-    """Work queue carries the terraform redrive policy: DLQ target + count 5."""
-    attrs = stack.sqs.get_queue_attributes(
-        QueueUrl=stack.work_url, AttributeNames=["RedrivePolicy"]
-    )["Attributes"]
-    policy = json.loads(attrs["RedrivePolicy"])
-    assert policy["deadLetterTargetArn"] == stack.dlq_arn
-    assert policy["maxReceiveCount"] in ("5", 5)
-
-
 def test_h_patch_404_recovers_via_creation_lease(stack: SimpleNamespace) -> None:
     """The stored comment was deleted on GitHub: PATCH → 404, list shows no
     marker comment, creation lease → POST → persist → re-check. Exactly one

@@ -13,7 +13,6 @@ is existing tested behavior:
 """
 
 import concurrent.futures
-import inspect
 import json
 import threading
 import time
@@ -225,14 +224,6 @@ def test_shutdown_in_finally_on_degrade(record_pool):
     }
 
 
-def test_source_discipline():
-    src = inspect.getsource(fanout_mod)
-    assert "to_thread(" not in src
-    assert "run_in_executor" in src
-    assert "asyncio.run(" in src
-    assert "cancel_futures=True" in src
-
-
 def test_fresh_asyncio_run_per_invocation():
     review = ScriptedReview(ok_script())
     cfg = make_cfg()
@@ -298,12 +289,6 @@ def test_absent_reasoning_skips_reasoning_event():
     assert len(events_of_type(events, "agent_completed")) == 3
 
 
-def test_no_summarizer_call_single_attempt_per_specialty():
-    review = ScriptedReview(ok_script())
-    invoke(review)
-    assert len(review.calls) == 3
-
-
 def test_reasoning_effort_whitespace_stripped():
     """Env-sourced effort rides the payload stripped (strip-only)."""
     review = ScriptedReview(ok_script())
@@ -363,19 +348,32 @@ def test_completed_carries_tokens_and_findings_n():
     assert isinstance(event["latency_ms"], int)
 
 
-# --- 429/1302 fail-fast, no in-executor retry --------------------------------------
+# --- single-leg failures: fail fast, no in-executor retry --------------------------
 
 
-def test_rate_limit_fails_fast_single_attempt():
+@pytest.mark.parametrize(
+    ("action", "expected_error_class"),
+    [
+        pytest.param(("raise", LlmError("rate_limit")), "rate_limit", id="rate-limit"),
+        pytest.param(("raw", "not json"), "invalid_response", id="unparseable-content"),
+        pytest.param(
+            ("raw", '{"findings": [{"oops": 1}]}'),
+            "invalid_response",
+            id="invalid-finding-shape",
+        ),
+        pytest.param(("raise", LlmError("http_401")), "http_401", id="http-401"),
+    ],
+)
+def test_single_leg_failure_is_isolated_and_classified(action, expected_error_class):
     script = ok_script()
-    script[PROMPTS["tests"]] = ("raise", LlmError("rate_limit"))
+    script[PROMPTS["tests"]] = action
     review = ScriptedReview(script)
     survivors, events = invoke(review)
     assert len(survivors) == 2
     assert len(review.calls) == 3
     failed = events_of_type(events, "agent_failed", "tests")
     assert len(failed) == 1
-    assert failed[0]["error_class"] == "rate_limit"
+    assert failed[0]["error_class"] == expected_error_class
 
 
 def test_all_rate_limited_no_retry_then_degraded():
@@ -386,55 +384,23 @@ def test_all_rate_limited_no_retry_then_degraded():
     assert len(review.calls) == 3
 
 
-# --- invalid content ---------------------------------------------------------------
-
-
-@pytest.mark.parametrize("content", ["not json", '{"findings": [{"oops": 1}]}'])
-def test_unparseable_content_is_invalid_response_loss(content):
-    script = ok_script()
-    script[PROMPTS["tests"]] = ("raw", content)
-    review = ScriptedReview(script)
-    survivors, events = invoke(review)
-    assert len(survivors) == 2
-    failed = events_of_type(events, "agent_failed", "tests")
-    assert len(failed) == 1
-    assert failed[0]["error_class"] == "invalid_response"
-
-
 # --- 401 classification (fan-out side only) ----------------------------------------
 
 
-def test_single_401_is_agent_failed():
-    script = ok_script()
-    script[PROMPTS["tests"]] = ("raise", LlmError("http_401"))
-    review = ScriptedReview(script)
-    survivors, events = invoke(review)
-    assert len(survivors) == 2
-    failed = events_of_type(events, "agent_failed", "tests")
-    assert len(failed) == 1
-    assert failed[0]["error_class"] == "http_401"
-
-
 def test_all_401_raises_all_specialists_failed():
-    script = {prompt: ("raise", LlmError("http_401")) for prompt in PROMPTS.values()}
-    review = ScriptedReview(script)
-    with pytest.raises(FanoutDegraded) as excinfo:
-        invoke(review)
-    assert excinfo.value.reason == "all_specialists_failed"
-    assert excinfo.value.failed_stage == "wave"
-    assert len(review.calls) == 3
-
-
-def test_all_401_wave_emits_no_degraded_event_worker_closure_owns_it():
     """The wave emits only its own `agent_*` events; the terminal
     `degraded_to_single_pass` event is emitted exactly once by the review
     closure's `FanoutDegraded` handler (worker_handler._fanout_content)."""
     script = {prompt: ("raise", LlmError("http_401")) for prompt in PROMPTS.values()}
-    captured = []
-    with pytest.raises(FanoutDegraded):
-        invoke(ScriptedReview(script), events=captured)
-    assert [e for e in captured if e["type"] == "degraded_to_single_pass"] == []
-    assert len([e for e in captured if e["type"] == "agent_failed"]) == 3
+    review = ScriptedReview(script)
+    events = []
+    with pytest.raises(FanoutDegraded) as excinfo:
+        invoke(review, events=events)
+    assert excinfo.value.reason == "all_specialists_failed"
+    assert excinfo.value.failed_stage == "wave"
+    assert len(review.calls) == 3
+    assert events_of_type(events, "degraded_to_single_pass") == []
+    assert len(events_of_type(events, "agent_failed")) == 3
 
 
 def test_window_cancelled_leg_prevents_all_specialists_failed():

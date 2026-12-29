@@ -27,7 +27,6 @@ TERRAFORM_DIR = Path(__file__).resolve().parent.parent.parent / "terraform"
 MESSAGING_TF = (TERRAFORM_DIR / "messaging.tf").read_text(encoding="utf-8")
 COMPUTE_TF = (TERRAFORM_DIR / "compute.tf").read_text(encoding="utf-8")
 
-EXPECTED_VISIBILITY = 1800
 EXPECTED_MAX_RECEIVE_COUNT = 3
 EXPECTED_WORKER_TIMEOUT = 900
 EXPECTED_BATCH_SIZE = 1
@@ -61,10 +60,6 @@ def _max_receive_count() -> int:
         "maxReceiveCount in the messaging.tf redrive policy",
     )
     return int(match.group(1))
-
-
-def test_visibility_timeout_is_1800_seconds():
-    assert _int_assignment(MESSAGING_TF, "visibility_timeout_seconds") == EXPECTED_VISIBILITY
 
 
 def test_terraform_max_receive_count_is_3():

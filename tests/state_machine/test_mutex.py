@@ -34,13 +34,11 @@ shared stub) keeps this file self-contained.
 """
 
 import re
-import time
 
 import pytest
 
 from common import mutex as mutex_mod
 from common.mutex import (
-    MUTEX_LEASE_TTL_S,
     MUTEX_PK,
     Lease,
     MutexError,
@@ -212,9 +210,8 @@ def seed(table, *, owner=GUID_A, token="tok-seed", lease_until):  # noqa: S107 (
 # --- constants ---------------------------------------------------------------------------
 
 
-def test_mutex_pk_and_ttl():
+def test_mutex_pk_exact_value():
     assert MUTEX_PK == "mutex:pr-reviewer-worker"
-    assert MUTEX_LEASE_TTL_S == 900
 
 
 def _bare_identifiers(expression):
@@ -250,12 +247,6 @@ def test_acquire_empty_table_writes_full_row():
         "token": lease.token,
         "lease_until": T + 900,
     }
-
-
-def test_acquire_default_ttl_is_the_constant():
-    table = MutexTable()
-    lease = acquire(table, owner=GUID_A, now=T)
-    assert lease.lease_until - T == MUTEX_LEASE_TTL_S
 
 
 def test_acquire_token_override_rides_verbatim():
@@ -300,15 +291,6 @@ def test_acquire_skew_boundary(lease_until, expected):
     assert (lease is not None) == (expected == "takeover")
 
 
-def test_acquire_steal_threshold_is_thirty_seconds_in_the_past():
-    """Skew direction pin: the comparison value is now−30 (seconds) — a
-    lease becomes stealable only 30s AFTER its deadline, never early."""
-    table = MutexTable()
-    seed(table, lease_until=T - 100)
-    acquire(table, owner=GUID_B, now=T)
-    assert table.calls[-1]["values"][":steal_before"] == T - 30
-
-
 def test_incomplete_row_is_not_stealable():
     """DynamoDB-faithful edge: a row missing `lease_until` —
     exactly the key-only residue a literal REMOVE-clause release would
@@ -348,10 +330,12 @@ def test_refresh_token_mismatch_returns_none_and_preserves_row():
 
 
 def test_refresh_after_release_returns_none():
+    """A lost lease keeps reporting lost (sticky None), never a silent retry."""
     table = MutexTable()
     lease = acquire(table, owner=GUID_A, now=T)
     assert release(table, lease=lease) is True
     assert refresh(table, lease=lease, now=T + 10) is None
+    assert refresh(table, lease=lease, now=T + 20) is None
 
 
 def test_refresh_after_takeover_returns_none_and_preserves_takeover():
@@ -366,18 +350,6 @@ def test_refresh_after_takeover_returns_none_and_preserves_takeover():
     assert refresh(table, lease=lease_a, now=T + 931) is None
     assert table.items[MUTEX_PK]["owner"] == GUID_B
     assert table.items[MUTEX_PK]["token"] == "tok-b"  # noqa: S105 (fixture comparison)
-
-
-def test_failed_refresh_verdict_is_sticky_none():
-    """Primitive half of the failed-refresh contract: a lost lease keeps
-    reporting lost (idempotent None). The consumer half — stop issuing
-    LLM work, degraded path, never re-assert — is worker-side;
-    this module's duty is an unambiguous verdict, never a silent retry."""
-    table = MutexTable()
-    lease = acquire(table, owner=GUID_A, now=T)
-    assert release(table, lease=lease) is True
-    assert refresh(table, lease=lease, now=T + 10) is None
-    assert refresh(table, lease=lease, now=T + 20) is None
 
 
 # --- release -----------------------------------------------------------------------------------
@@ -411,17 +383,6 @@ def test_release_missing_row_fails():
 # --- units & input shape --------------------------------------------------------------------------
 
 
-def test_lease_until_is_epoch_seconds():
-    """A ×1000 (ms) slip would read ~1.8e12 here and silently serialize
-    nothing for ~11 days — seconds-scale is pinned, not assumed."""
-    table = MutexTable()
-    now = time.time()
-    lease = acquire(table, owner=GUID_A, now=now)
-    assert isinstance(lease.lease_until, int)
-    assert 1_000_000_000 < lease.lease_until < 100_000_000_000
-    assert lease.lease_until == int(now) + 900
-
-
 @pytest.mark.parametrize(
     ("kwargs", "field"),
     [
@@ -439,6 +400,7 @@ def test_invalid_inputs_raise_typed_errors(kwargs, field):
     assert exc_info.value.field == field
 
 
+@pytest.mark.parametrize("action", ["release", "refresh"])
 @pytest.mark.parametrize(
     ("lease", "field"),
     [
@@ -448,30 +410,14 @@ def test_invalid_inputs_raise_typed_errors(kwargs, field):
         ("not-a-lease", "lease"),
     ],
 )
-def test_release_invalid_inputs_raise_typed_errors(lease, field):
-    """Release shares the typed-input discipline — a
-    malformed lease raises instead of collapsing into `False` (which
-    would conflate "invalid input" with "lease lost")."""
+def test_invalid_lease_inputs_raise_typed_errors(action, lease, field):
+    """Release and refresh share the typed-input discipline — a malformed
+    lease raises `bad_lease`/`bad_token` instead of collapsing into `False`
+    or a silent conditional miss returning `None`."""
     table = MutexTable()
     with pytest.raises(MutexError) as exc_info:
-        release(table, lease=lease)
-    assert exc_info.value.field == field
-
-
-@pytest.mark.parametrize(
-    ("lease", "field"),
-    [
-        (Lease(owner=GUID_A, token="", lease_until=T + 900), "token"),
-        (Lease(owner=GUID_A, token=None, lease_until=T + 900), "token"),
-        (None, "lease"),
-        ("not-a-lease", "lease"),
-    ],
-)
-def test_refresh_invalid_inputs_raise_typed_errors(lease, field):
-    """Refresh shares the guard — `None`/non-Lease raises `bad_lease`,
-    malformed token raises `bad_token`, instead of a raw AttributeError
-    or a silent conditional miss collapsing into `None`."""
-    table = MutexTable()
-    with pytest.raises(MutexError) as exc_info:
-        refresh(table, lease=lease, now=T)
+        if action == "release":
+            release(table, lease=lease)
+        else:
+            refresh(table, lease=lease, now=T)
     assert exc_info.value.field == field

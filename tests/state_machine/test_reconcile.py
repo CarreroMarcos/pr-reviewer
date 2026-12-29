@@ -327,48 +327,26 @@ def test_creation_lease_race_loser_adopts_winner():
     assert table.items[PK]["claim_owner"] == GUID_A  # A's lease untouched
 
 
-def test_unparseable_comment_entry_is_non_retryable():
-    """A comment entry missing `body` poisons the whole listing: the
-    unparseable list is the list-unreadable row — non-retryable."""
+@pytest.mark.parametrize(
+    "listing",
+    [
+        [{"id": 1}],  # comment entry missing `body`
+        [{"message": "oops"}],  # 200 body is not a comment array
+        [_comment(True)],  # comment id of the wrong shape (bool)
+    ],
+    ids=["missing-body", "non-list-payload", "non-integer-id"],
+)
+def test_unparseable_listing_is_non_retryable(listing):
+    """An unparseable listing is the list-unreadable row — non-retryable,
+    never silently skipped."""
     table = FakeTable()
     _seed(table, owner=GUID_A, until=NOW + 100)
-    ports = ScriptedPorts(list_rounds=[[{"id": 1}]])
-    try:
+    ports = ScriptedPorts(list_rounds=[listing])
+    with pytest.raises(ReconcileError) as exc_info:
         _run(table, ports)
-    except ReconcileError as exc:
-        assert exc.error_class == "list_unreadable"
-    else:  # noqa: RET505 (assert-raises style would hide the error_class pin)
-        raise AssertionError("expected ReconcileError")
+    assert exc_info.value.error_class == "list_unreadable"
     assert ports.created == []
     assert ports.updated == []
-
-
-def test_non_list_payload_is_non_retryable():
-    """A 200 whose body is not a comment array (e.g. an error dict) is
-    likewise list-unreadable, never retried."""
-    table = FakeTable()
-    _seed(table, owner=GUID_A, until=NOW + 100)
-    ports = ScriptedPorts(list_rounds=[[{"message": "oops"}]])
-    try:
-        _run(table, ports)
-    except ReconcileError as exc:
-        assert exc.error_class == "list_unreadable"
-    else:
-        raise AssertionError("expected ReconcileError")
-
-
-def test_non_integer_comment_id_is_non_retryable():
-    """A comment id of the wrong shape (bool/string) is unparseable —
-    never silently skipped, never retried."""
-    table = FakeTable()
-    _seed(table, owner=GUID_A, until=NOW + 100)
-    ports = ScriptedPorts(list_rounds=[[_comment(True)]])
-    try:
-        _run(table, ports)
-    except ReconcileError as exc:
-        assert exc.error_class == "list_unreadable"
-    else:
-        raise AssertionError("expected ReconcileError")
 
 
 # --- issue 2: dead stored comment_id recovery ---
@@ -473,60 +451,37 @@ def test_list_all_on_full_max_pages_returns_partial_without_raising():
     assert ports.list_calls == list(range(1, MAX_PAGES + 1))
 
 
-def test_truncated_listing_with_live_marker_beyond_cap_fails_closed():
-    """>1000 comments: MAX_PAGES full pages with the live canonical comment on
-    the next page (stored comment_id 2041). The truncated listing must NOT be
-    mistaken for proof of death: fail closed with `list_truncated`, never
-    clear the stored id, never POST a second canonical comment, never retry
-    the loop."""
+@pytest.mark.parametrize(
+    ("stored_comment", "beyond_cap"),
+    [
+        (2041, [_comment(2041)]),  # live canonical marker sits beyond MAX_PAGES
+        (None, [_comment(2041)]),  # absent record
+        (555, []),  # dead stored id, listing ends full at cap
+    ],
+    ids=["live-marker-beyond-cap", "absent-record", "dead-stored-id"],
+)
+def test_truncated_listing_without_marker_fails_closed(stored_comment, beyond_cap):
+    """A truncated listing with no marker in the first MAX_PAGES pages must
+    NOT be mistaken for proof of death (or absence): fail closed with
+    `list_truncated`, never clear a stored id, never POST, never retry."""
     table = FakeTable()
-    _seed(table, owner=GUID_A, until=NOW + 100, comment=2041)
-    table.items[PK]["status"] = "ACTIVE"
+    if stored_comment is not None:
+        _seed(table, owner=GUID_A, until=NOW + 100, comment=stored_comment)
+        table.items[PK]["status"] = "ACTIVE"
     pages = _full_pages(MAX_PAGES)
-    beyond_cap = [_comment(2041)]  # live canonical marker sits beyond MAX_PAGES
-    ports = ScriptedPorts(list_rounds=[*pages, beyond_cap], post_id=9000)
+    ports = ScriptedPorts(list_rounds=[*pages, *beyond_cap], post_id=9000)
     with pytest.raises(ReconcileError) as exc_info:
         _run(table, ports)
     assert exc_info.value.error_class == "list_truncated"
     assert table.updates == []  # no REMOVE / lease / persist
-    assert ports.created == []  # no duplicate canonical POST
+    assert ports.created == []
     assert ports.updated == []
     assert ports.deleted == []
-    assert table.items[PK]["comment_id"] == 2041  # stored live id untouched
-    assert ports.list_calls == list(range(1, MAX_PAGES + 1))  # stopped at cap
-
-
-def test_truncated_listing_with_absent_record_never_posts():
-    """Truncated listing with no stored record still fails closed: direct
-    POST is forbidden when absence of a marker is unproven."""
-    table = FakeTable()
-    pages = _full_pages(MAX_PAGES)
-    ports = ScriptedPorts(list_rounds=[*pages, [_comment(2041)]], post_id=9000)
-    with pytest.raises(ReconcileError) as exc_info:
-        _run(table, ports)
-    assert exc_info.value.error_class == "list_truncated"
-    assert table.updates == []
-    assert ports.created == []
     assert ports.list_calls == list(range(1, MAX_PAGES + 1))
-    assert PK not in table.items
-
-
-def test_max_pages_full_with_dead_stored_id_fails_closed():
-    """A full final page with no marker and a stored dead id means the
-    listing is incomplete — clear+POST must not run (the marker could sit on
-    the next page), fail closed instead."""
-    table = FakeTable()
-    _seed(table, owner=GUID_A, until=NOW - 5, comment=555)
-    table.items[PK]["status"] = "ACTIVE"
-    ports = ScriptedPorts(list_rounds=_full_pages(MAX_PAGES), post_id=100)
-    with pytest.raises(ReconcileError) as exc_info:
-        _run(table, ports)
-    assert exc_info.value.error_class == "list_truncated"
-    assert table.updates == []
-    assert ports.created == []
-    assert ports.updated == []
-    assert table.items[PK]["comment_id"] == 555  # dead id not cleared
-    assert ports.list_calls == list(range(1, MAX_PAGES + 1))
+    if stored_comment is None:
+        assert PK not in table.items
+    else:
+        assert table.items[PK]["comment_id"] == stored_comment  # stored id untouched
 
 
 def test_truncated_listing_on_retry_round_fails_closed_before_clear_or_post():
@@ -729,57 +684,36 @@ class _RecordingTable:
         return {}
 
 
-@pytest.mark.parametrize("bad_item", [[], "not-a-dict", ["record"], None])
-def test_clear_dead_comment_id_non_dict_record_returns_false_no_update(bad_item):
-    table = _RecordingTable(bad_item)
-    assert _clear_dead_comment_id(table, PK) is False
-    assert table.updates == []
-
-
 @pytest.mark.parametrize(
-    "item",
+    ("item", "expected"),
     [
-        {"comment_id": 555, "generation": 2},  # missing head_sha
-        {"comment_id": 555, "head_sha": 123, "generation": 2},  # non-str head_sha
-        {"comment_id": 555, "head_sha": None, "generation": 2},  # absent-ish
+        ([], False),
+        ("not-a-dict", False),
+        (["record"], False),
+        (None, False),
+        ({"comment_id": 555, "generation": 2}, False),  # missing head_sha
+        ({"comment_id": 555, "head_sha": 123, "generation": 2}, False),  # non-str head_sha
+        ({"comment_id": 555, "head_sha": None, "generation": 2}, False),  # absent-ish
+        ({"comment_id": 555, "head_sha": SHA_B, "generation": "2"}, False),
+        ({"comment_id": 555, "head_sha": SHA_B, "generation": True}, False),
+        ({"comment_id": 555, "head_sha": SHA_B, "generation": None}, False),
+        ({"comment_id": 555, "head_sha": SHA_B, "generation": 2, "claim_owner": None}, False),
+        ({"comment_id": 555, "head_sha": SHA_B, "generation": 2, "claim_owner": 123}, False),
+        (
+            {"comment_id": 555, "head_sha": SHA_B, "generation": 2, "claim_owner": ["owner"]},
+            False,
+        ),
+        (
+            {"comment_id": True, "head_sha": SHA_B, "generation": 2, "claim_owner": GUID_A},
+            True,
+        ),
+        (
+            {"comment_id": 0, "head_sha": SHA_B, "generation": 2, "claim_owner": GUID_A},
+            True,
+        ),
     ],
 )
-def test_clear_dead_comment_id_bad_head_sha_returns_false_no_update(item):
+def test_clear_dead_comment_id_validation(item, expected):
     table = _RecordingTable(item)
-    assert _clear_dead_comment_id(table, PK) is False
-    assert table.updates == []
-
-
-@pytest.mark.parametrize("bad_generation", ["2", True, None])
-def test_clear_dead_comment_id_bad_generation_returns_false_no_update(bad_generation):
-    table = _RecordingTable({"comment_id": 555, "head_sha": SHA_B, "generation": bad_generation})
-    assert _clear_dead_comment_id(table, PK) is False
-    assert table.updates == []
-
-
-@pytest.mark.parametrize("bad_claim_owner", [None, 123, ["owner"]])
-def test_clear_dead_comment_id_non_str_claim_owner_returns_false_no_update(bad_claim_owner):
-    table = _RecordingTable(
-        {
-            "comment_id": 555,
-            "head_sha": SHA_B,
-            "generation": 2,
-            "claim_owner": bad_claim_owner,
-        }
-    )
-    assert _clear_dead_comment_id(table, PK) is False
-    assert table.updates == []
-
-
-@pytest.mark.parametrize("bad_comment_id", [True, 0])
-def test_clear_dead_comment_id_non_positive_or_bool_returns_true_no_update(bad_comment_id):
-    table = _RecordingTable(
-        {
-            "comment_id": bad_comment_id,
-            "head_sha": SHA_B,
-            "generation": 2,
-            "claim_owner": GUID_A,
-        }
-    )
-    assert _clear_dead_comment_id(table, PK) is True
+    assert _clear_dead_comment_id(table, PK) is expected
     assert table.updates == []

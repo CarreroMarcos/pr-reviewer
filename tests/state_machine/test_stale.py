@@ -10,10 +10,10 @@ the two stale clauses:
   `test_successive_stale_events_keep_recording_latest_observation`
 * Clause B — fence mismatch after claim aborts publication before any
   GitHub write; a stale event never mutates the canonical comment:
-  `test_fence_mismatch_aborts_before_any_github_write`,
-  `test_stale_event_leaves_canonical_comment_untouched`
+  `test_fence_mismatch_aborts_before_any_github_write`
 * Logging — superseded/stale outcomes carry the `stale_discarded` metric:
-  `test_stale_outcomes_log_stale_discarded`
+  `test_superseded_event_records_last_seen_sha`,
+  `test_fence_mismatch_aborts_before_any_github_write`
 
 All tests are deterministic: fixed clock (`NOW`), scripted transports, no
 sleeps. A test asserting a discard also asserts nothing was published and
@@ -22,6 +22,7 @@ the reviewed head is untouched.
 
 import json
 
+import pytest
 from dynamodb_stub import InMemoryTable
 
 from worker_handler import handler
@@ -246,16 +247,22 @@ def _seed(table, *, head, gen, comment):
 # --- clause A: rejected at establish, but the observation is recorded ---
 
 
-def test_superseded_event_records_last_seen_sha():
-    """Stale SHA_A arrives while the record (and live head) is at SHA_B:
-    discarded as superseded — but `last_seen_sha` advances to the just
-    observed SHA_A. Nothing else moves: head, generation, comment, lease
-    untouched; review never runs; GitHub never touched."""
+@pytest.mark.parametrize(
+    "incoming_sha",
+    [SHA_A, INJECTED_SHA],
+    ids=["stale-sha", "injected-ahead-of-api"],
+)
+def test_superseded_event_records_last_seen_sha(incoming_sha):
+    """A stale SHA (or an injected SHA ahead of GitHub API consistency)
+    arrives while the record and live head are at SHA_B: discarded as
+    superseded — but `last_seen_sha` advances to the just observed SHA.
+    Nothing else moves: head, generation, comment, lease untouched; review
+    never runs; GitHub never touched; `stale_discarded` logged."""
     h = Harness(meta=[(200, SHA_B)])
     before = _seed(h.table, head=SHA_B, gen=3, comment=STORED_ID)
-    assert h.run(SHA_A, GUID_B) == {"ok": True, "results": ["discarded_superseded"]}
+    assert h.run(incoming_sha, GUID_B) == {"ok": True, "results": ["discarded_superseded"]}
     item = h.table.items[PK]
-    assert item["last_seen_sha"] == SHA_A
+    assert item["last_seen_sha"] == incoming_sha
     assert item["head_sha"] == before["head_sha"] == SHA_B
     assert item["generation"] == before["generation"] == 3
     assert item["comment_id"] == before["comment_id"] == STORED_ID
@@ -263,6 +270,9 @@ def test_superseded_event_records_last_seen_sha():
     assert item["claim_until"] == before["claim_until"]
     assert h.llm_conns == []  # establish rejected before review
     assert h.github.calls == []
+    (line,) = h.log_lines()
+    assert line["status"] == "discarded_superseded"
+    assert line["stale_discarded"] is True
 
 
 def test_successive_stale_events_keep_recording_latest_observation():
@@ -336,44 +346,6 @@ def test_fence_mismatch_aborts_before_any_github_write():
     assert "comment_id" not in item
     (line,) = h.log_lines()
     assert line["status"] == "discarded_stale"
-
-
-def test_stale_event_leaves_canonical_comment_untouched():
-    """US3.AC1 core: a stale trigger for SHA_A (record and live head at
-    SHA_B) performs no comment modification — the stored canonical body is
-    byte-identical and no GitHub call of any method happens."""
-    stored_body = "review for B " + MARKER
-    github = StatefulGitHub(comments=[{"id": STORED_ID, "body": stored_body}])
-    h = Harness(meta=[(200, SHA_B)], github=github)
-    _seed(h.table, head=SHA_B, gen=2, comment=STORED_ID)
-    assert h.run(SHA_A, GUID_B) == {"ok": True, "results": ["discarded_superseded"]}
-    assert h.github.methods() == []
-    assert github.comments == [{"id": STORED_ID, "body": stored_body}]
-    assert h.table.items[PK]["head_sha"] == SHA_B
-
-
-def test_injected_sha_ahead_of_api_consistency_discards_via_observation():
-    """Fence-lag edge: a forged delivery whose SHA
-    was never pushed arrives while the record and the live head agree on
-    SHA_B — the injection beats GitHub API consistency, so establish cannot
-    confirm it. Discard as superseded with the observation
-    recorded: `last_seen_sha` advances to the injected SHA, head /
-    generation / comment / lease are untouched, review never runs, GitHub
-    is never touched, and the `stale_discarded` line is emitted."""
-    h = Harness(meta=[(200, SHA_B)])
-    before = _seed(h.table, head=SHA_B, gen=3, comment=STORED_ID)
-    assert h.run(INJECTED_SHA, GUID_B) == {"ok": True, "results": ["discarded_superseded"]}
-    item = h.table.items[PK]
-    assert item["last_seen_sha"] == INJECTED_SHA
-    assert item["head_sha"] == before["head_sha"] == SHA_B
-    assert item["generation"] == before["generation"] == 3
-    assert item["comment_id"] == before["comment_id"] == STORED_ID
-    assert item["claim_owner"] == before["claim_owner"]
-    assert item["claim_until"] == before["claim_until"]
-    assert h.llm_conns == []  # establish rejected before review
-    assert h.github.calls == []  # no publish of unconfirmed content
-    (line,) = h.log_lines()
-    assert line["status"] == "discarded_superseded"
     assert line["stale_discarded"] is True
 
 
@@ -433,21 +405,3 @@ def test_repeat_stale_sha_after_observation():
 
 
 # --- logging: the stale_discarded metric ---
-
-
-def test_stale_outcomes_log_stale_discarded():
-    """Superseded and fence-stale outcomes both carry `stale_discarded`
-    true in the fixed-field event."""
-    h = Harness(meta=[(200, SHA_B)])
-    _seed(h.table, head=SHA_B, gen=3, comment=STORED_ID)
-    assert h.run(SHA_A, GUID_B) == {"ok": True, "results": ["discarded_superseded"]}
-
-    g = Harness(meta=[(200, SHA_A), (200, SHA_B)])
-    assert g.run(SHA_A, GUID_A) == {"ok": True, "results": ["discarded_stale"]}
-
-    (superseded_line,) = h.log_lines()
-    assert superseded_line["status"] == "discarded_superseded"
-    assert superseded_line["stale_discarded"] is True
-    (stale_line,) = g.log_lines()
-    assert stale_line["status"] == "discarded_stale"
-    assert stale_line["stale_discarded"] is True

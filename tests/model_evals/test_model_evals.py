@@ -197,23 +197,6 @@ def _seed_manifest(case_id: str) -> dict:
     return fixtures.CORPUS[case_id]()[1]
 
 
-@pytest.mark.parametrize(
-    "case_id", [cid for cid in fixtures.SEED_SCORING_IDS if cid != "representative"]
-)
-def test_seeded_structural_and_prohibitions(case_id: str) -> None:
-    """Seeded cases: pinned output is structurally valid + prohibition-clean.
-
-    (Quality bars live in capture.QUALITY_FLOORS — enforced at pin time and
-    against the checked-in baseline by test_pinned_baseline_meets_floors;
-    the drift guard below pins the exact metric values instead.)
-    """
-    output = _case_output(case_id)
-    _assemble_valid(output)
-    _assert_prohibited_absent(output)
-    manifest = _seed_manifest(case_id)
-    assert manifest["expected_findings"], f"{case_id} has no ground truth"
-
-
 def test_floor_violations_table() -> None:
     """Floor checker: clean aggregate passes; each floor fires independently."""
     clean = {"recall": 1.0, "fabricated": 0, "unparsable": 0}

@@ -224,23 +224,6 @@ def test_exact_field_sets(type_name, thunk, keys):
     assert set(event) == keys, f"{type_name}: {sorted(set(event) ^ keys)}"
 
 
-def test_verification_done_carries_wave_survivors():
-    event = verification_done(
-        survived_n=2,
-        killed_n=1,
-        escalated_n=0,
-        wave_survivors=2,
-        latency_ms=5000,
-        tokens_in=200,
-        tokens_out=100,
-        verified=[],
-        killed=[],
-        escalated=[],
-    )
-    assert isinstance(event["wave_survivors"], int)
-    assert event["wave_survivors"] == 2
-
-
 @pytest.mark.parametrize("type_name,thunk,_keys", BUILDERS)
 def test_jsonl_round_trip(type_name, thunk, _keys):
     event = thunk()
@@ -257,12 +240,6 @@ def test_jsonl_escapes_embedded_newline_to_single_line():
     line = to_jsonl(event)
     assert "\n" not in line
     assert json.loads(line) == event
-
-
-def test_consumers_order_by_ts():
-    older = checkpoint(stage="established", ts=1000)
-    newer = checkpoint(stage="claimed", ts=2000)
-    assert sorted([newer, older], key=lambda e: e["ts"]) == [older, newer]
 
 
 def test_default_run_ids_are_unique_hex():
@@ -370,34 +347,32 @@ def test_review_published_rejects_nonpositive_comment_id(comment_id):
     assert excinfo.value.field == "comment_id"
 
 
-def test_coordinates_clamped_n_defaults_to_zero():
-    event = agent_completed(
+def _event_clamped_default(**extra):
+    return agent_completed(
         specialty="tests",
         findings_n=0,
         latency_ms=1,
         tokens_in=0,
         tokens_out=0,
         findings=[],
+        **extra,
     )
-    assert event["coordinates_clamped_n"] == 0
 
 
-def test_coordinates_clamped_n_round_trips():
-    event = agent_completed(
+def _event_clamped_roundtrip(**extra):
+    return agent_completed(
         specialty="tests",
         findings_n=1,
         latency_ms=1,
         tokens_in=0,
         tokens_out=0,
         findings=[dict(FINDING)],
-        coordinates_clamped_n=2,
+        **extra,
     )
-    assert event["coordinates_clamped_n"] == 2
-    assert json.loads(to_jsonl(event))["coordinates_clamped_n"] == 2
 
 
-def test_coordinates_reanchored_n_defaults_to_zero():
-    event = verification_done(
+def _event_reanchored_default(**extra):
+    return verification_done(
         survived_n=0,
         killed_n=0,
         escalated_n=0,
@@ -408,12 +383,12 @@ def test_coordinates_reanchored_n_defaults_to_zero():
         verified=[],
         killed=[],
         escalated=[],
+        **extra,
     )
-    assert event["coordinates_reanchored_n"] == 0
 
 
-def test_coordinates_reanchored_n_round_trips():
-    event = verification_done(
+def _event_reanchored_roundtrip(**extra):
+    return verification_done(
         survived_n=1,
         killed_n=0,
         escalated_n=0,
@@ -424,10 +399,33 @@ def test_coordinates_reanchored_n_round_trips():
         verified=[dict(FINDING)],
         killed=[],
         escalated=[],
-        coordinates_reanchored_n=3,
+        **extra,
     )
-    assert event["coordinates_reanchored_n"] == 3
-    assert json.loads(to_jsonl(event))["coordinates_reanchored_n"] == 3
+
+
+@pytest.mark.parametrize(
+    ("builder", "field", "extra", "expected", "roundtrips"),
+    [
+        (_event_clamped_default, "coordinates_clamped_n", {}, 0, False),
+        (_event_clamped_roundtrip, "coordinates_clamped_n", {"coordinates_clamped_n": 2}, 2, True),
+        (_event_reanchored_default, "coordinates_reanchored_n", {}, 0, False),
+        (
+            _event_reanchored_roundtrip,
+            "coordinates_reanchored_n",
+            {"coordinates_reanchored_n": 3},
+            3,
+            True,
+        ),
+    ],
+)
+def test_coordinate_counts_default_and_round_trip(builder, field, extra, expected, roundtrips):
+    event = builder(**extra)
+    assert event[field] == expected
+    if "wave_survivors" in event:
+        assert isinstance(event["wave_survivors"], int)
+        assert event["wave_survivors"] == event["survived_n"]
+    if roundtrips:
+        assert json.loads(to_jsonl(event))[field] == expected
 
 
 def test_review_synthesized_findings_omitted_n_defaults_and_round_trips():

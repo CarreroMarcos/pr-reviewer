@@ -10,8 +10,7 @@ import json
 import threading
 
 import probe_concurrency as probe
-
-from common.llm import LlmError
+import pytest
 
 STUB_CREDS = ("https://stub.example.test/v1", "stub-key", "stub-model")  # noqa: S105 (dummy)
 
@@ -55,48 +54,47 @@ def test_all_200_recorded_with_timestamped_evidence(tmp_path):
     assert payload["summary"]["all_200"] is True
 
 
-def test_throttled_recorded_as_trip():
-    def _throttled(index):
-        raise LlmError("rate_limit")
-
-    def _call(index):
-        try:
-            return _throttled(index)
-        except LlmError as exc:
-            return {
-                "index": index,
-                "status": "throttled" if exc.error_class == "rate_limit" else "error",
-                "error_class": exc.error_class,
-                "latency_ms": 0,
-            }
-
-    records = probe.run_probe(_call)
+@pytest.mark.parametrize(
+    ("records", "expected_summary", "expected_exit"),
+    [
+        pytest.param(
+            [
+                {
+                    "index": index,
+                    "status": "throttled",
+                    "error_class": "rate_limit",
+                    "latency_ms": 0,
+                }
+                for index in range(4)
+            ],
+            {"n_calls": 4, "ok": 0, "throttled": 4, "errors": 0, "all_200": False, "tripped": True},
+            1,
+            id="four-throttled",
+        ),
+        pytest.param(
+            [
+                {"index": 0, "status": "throttled", "error_class": "rate_limit", "latency_ms": 0},
+                {"index": 1, "status": "ok", "error_class": None, "latency_ms": 0},
+            ],
+            {"n_calls": 2, "ok": 1, "throttled": 1, "errors": 0, "all_200": False, "tripped": True},
+            1,
+            id="throttled-and-ok",
+        ),
+        pytest.param(
+            [
+                {"index": index, "status": "ok", "error_class": None, "latency_ms": 0}
+                for index in range(4)
+            ],
+            {"n_calls": 4, "ok": 4, "throttled": 0, "errors": 0, "all_200": True, "tripped": False},
+            0,
+            id="all-ok",
+        ),
+    ],
+)
+def test_summarize_and_exit_code_table(records, expected_summary, expected_exit):
     summary = probe.summarize(records)
-    assert summary["throttled"] == 4
-    assert summary["all_200"] is False
-    assert summary["tripped"] is True
-    assert all(r["error_class"] == "rate_limit" for r in records)
-
-
-def test_error_is_not_a_trip():
-    def _call(index):
-        raise RuntimeError("boom")
-
-    def _guarded(index):
-        try:
-            return _call(index)
-        except Exception as exc:  # noqa: BLE001 (recording seam, mirrors probe)
-            return {
-                "index": index,
-                "status": "error",
-                "error_class": type(exc).__name__,
-                "latency_ms": 0,
-            }
-
-    summary = probe.summarize(probe.run_probe(_guarded))
-    assert summary["errors"] == 4
-    assert summary["tripped"] is False
-    assert summary["all_200"] is False
+    assert summary == expected_summary
+    assert probe.exit_code_for(summary) == expected_exit
 
 
 def test_four_legs_simultaneously_in_flight():
@@ -149,6 +147,8 @@ def test_raising_leg_captured_as_error_with_evidence(tmp_path):
     assert crashed["latency_ms"] == 0
     summary = probe.summarize(records)
     assert summary["errors"] == 1
+    assert summary["all_200"] is False
+    assert summary["tripped"] is False
     assert probe.exit_code_for(summary) == 2
     probed_at = datetime.datetime(2026, 9, 27, 12, 0, 0)
     out = tmp_path / "n4-probe-20260927T120000.json"
@@ -165,54 +165,47 @@ def test_raising_leg_captured_as_error_with_evidence(tmp_path):
     assert payload["meta"]["mode"] == "stub"
 
 
-def test_live_probe_fn_classifies_rate_limit(monkeypatch):
+@pytest.mark.parametrize(
+    ("error_class", "expected_status", "expected_error_class"),
+    [
+        pytest.param("rate_limit", "throttled", "rate_limit", id="rate-limit-throttled"),
+        pytest.param("timeout", "error", "timeout", id="timeout-error"),
+        pytest.param(None, "ok", None, id="clean-ok"),
+    ],
+)
+def test_live_probe_fn_classifies_review_outcomes(
+    monkeypatch, error_class, expected_status, expected_error_class
+):
     """The production leg caller maps `review_diff` failures:
     `LlmError('rate_limit')` → throttled, other `LlmError` classes →
     error, and a clean return → ok (classifier driven via monkeypatched
     `common.llm.review_diff`; no network)."""
     import common.llm as llm
 
-    def _probe_fn():
-        # `_live_probe_fn` binds `review_diff` at call time: build a fresh
-        # one per stubbed behavior so each arm drives the current stub.
-        return probe._live_probe_fn("stub-key", "stub-model", "https://stub.example.test/v1", 10)
+    seen: dict = {}
 
-    def _raise(error_class):
+    if error_class is not None:
+
         def _review_diff(**kwargs):
             raise llm.LlmError(error_class)
 
-        return _review_diff
+    else:
 
-    monkeypatch.setattr(llm, "review_diff", _raise("rate_limit"))
-    throttled = _probe_fn()(0)
-    assert throttled["status"] == "throttled"
-    assert throttled["error_class"] == "rate_limit"
-    assert set(throttled) == {"index", "status", "error_class", "latency_ms"}
+        def _review_diff(**kwargs):
+            seen.update(kwargs)
+            return llm.ReviewResult(
+                content="ok", prompt_tokens=1, completion_tokens=1, total_tokens=2
+            )
 
-    monkeypatch.setattr(llm, "review_diff", _raise("timeout"))
-    errored = _probe_fn()(1)
-    assert errored["status"] == "error"
-    assert errored["error_class"] == "timeout"
-
-    seen: dict = {}
-
-    def _ok(**kwargs):
-        seen.update(kwargs)
-        return llm.ReviewResult(content="ok", prompt_tokens=1, completion_tokens=1, total_tokens=2)
-
-    monkeypatch.setattr(llm, "review_diff", _ok)
-    ok = _probe_fn()(2)
-    assert ok["status"] == "ok"
-    assert ok["error_class"] is None
-    assert seen["thinking_enabled"] is True
-    assert seen["read_timeout_s"] == 10
-    assert seen["allowed_hosts"] is None
-
-    assert probe.summarize([throttled, ok]) == {
-        "n_calls": 2,
-        "ok": 1,
-        "throttled": 1,
-        "errors": 0,
-        "all_200": False,
-        "tripped": True,
-    }
+    # `_live_probe_fn` binds `review_diff` at call time: build a fresh
+    # one per stubbed behavior so each arm drives the current stub.
+    monkeypatch.setattr(llm, "review_diff", _review_diff)
+    probe_fn = probe._live_probe_fn("stub-key", "stub-model", "https://stub.example.test/v1", 10)
+    record = probe_fn(0)
+    assert record["status"] == expected_status
+    assert record["error_class"] == expected_error_class
+    assert set(record) == {"index", "status", "error_class", "latency_ms"}
+    if expected_status == "ok":
+        assert seen["thinking_enabled"] is True
+        assert seen["read_timeout_s"] == 10
+        assert seen["allowed_hosts"] is None

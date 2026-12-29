@@ -25,6 +25,8 @@ multi-agent infrastructure surface:
 import re
 from pathlib import Path
 
+import pytest
+
 TERRAFORM_DIR = Path(__file__).resolve().parent.parent.parent / "terraform"
 STATE_TF = (TERRAFORM_DIR / "state.tf").read_text(encoding="utf-8")
 COMPUTE_TF = (TERRAFORM_DIR / "compute.tf").read_text(encoding="utf-8")
@@ -199,13 +201,6 @@ def test_twelve_env_vars_with_t005_defaults():
     # pinned in its own test below; not one of the 12 vars.
     assert env.pop("REPLAY_BASE_URL") == "${aws_lambda_function_url.viewer.function_url}"
     assert env == EXPECTED_ENV
-
-
-def test_worker_replay_base_url_is_viewer_function_url():
-    """The replay footer's base rides the viewer Function URL resource
-    attribute — never a committed literal; outside the 12-var contract."""
-    env = _worker_env_map()
-    assert env["REPLAY_BASE_URL"] == "${aws_lambda_function_url.viewer.function_url}"
 
 
 def test_socket_read_timeout_terraform_pin_is_the_live_llm_knob():
@@ -403,7 +398,6 @@ def test_viewer_role_policy_no_ssm_access():
     assert '"ssm:GetParameter"' not in block, "viewer must not read SSM parameters"
     assert "kms:Decrypt" not in block, "superseded kms:Decrypt grant present in policy"
     viewer_code = re.sub(r"(?m)^\s*(?:#|//).*$", "", VIEWER_TF)
-    assert "kms:Decrypt" not in viewer_code, "kms:Decrypt granted in viewer.tf code"
     assert "ssm:GetParameter" not in viewer_code, "ssm:GetParameter granted in viewer.tf code"
 
 
@@ -422,56 +416,29 @@ def test_no_kms_actions_anywhere_in_terraform():
         )
 
 
-def test_runs_published_metric_filter():
-    """The worker log group carries a filter counting published
-    review lines — the traffic term of the pipeline-mix drift alarm."""
-    filt = _resource_block(OBSERVABILITY_TF, "aws_cloudwatch_log_metric_filter", "runs_published")
+@pytest.mark.parametrize(
+    ("resource_name", "metric_name", "pattern_fragment"),
+    [
+        ("runs_published", "RunsPublished", '$.status = \\"published\\"'),
+        ("runs_multi_agent", "RunsMultiAgent", '$.pipeline = \\"multi_agent\\"'),
+        ("runs_docs_only", "RunsDocsOnly", "docs_only"),
+    ],
+    ids=["published", "multi-agent", "docs-only"],
+)
+def test_runs_metric_filters(resource_name, metric_name, pattern_fragment):
+    """The worker log group carries filters counting published review lines,
+    multi_agent-routed lines, and deliberate docs-only routes — the terms of
+    the pipeline-mix drift alarm."""
+    filt = _resource_block(OBSERVABILITY_TF, "aws_cloudwatch_log_metric_filter", resource_name)
     assert "log_group_name = aws_cloudwatch_log_group.worker.name" in filt
     pattern = re.search(r'^\s*pattern\s*=\s*"(.*)"\s*$', filt, re.MULTILINE)
     assert pattern is not None, "filter pattern not found"
-    assert '$.status = \\"published\\"' in pattern.group(1), (
-        f"filter does not count published lines: {pattern.group(1)!r}"
+    assert pattern_fragment in pattern.group(1), (
+        f"filter does not count {pattern_fragment}: {pattern.group(1)!r}"
     )
     m = re.search(r"metric_transformation\s*\{([^}]*)\}", filt)
     assert m is not None, "metric_transformation block not found"
     body = m.group(1)
-    assert re.search(r'name\s*=\s*"RunsPublished"', body)
+    assert re.search(rf'name\s*=\s*"{metric_name}"', body)
     assert re.search(r'namespace\s*=\s*"pr-reviewer/worker"', body)
     assert re.search(r'value\s*=\s*"1"', body)
-
-
-def test_runs_multi_agent_metric_filter():
-    """The worker log group carries a filter counting lines whose
-    pipeline discriminator is multi_agent — the routing term of the
-    pipeline-mix drift alarm."""
-    filt = _resource_block(OBSERVABILITY_TF, "aws_cloudwatch_log_metric_filter", "runs_multi_agent")
-    assert "log_group_name = aws_cloudwatch_log_group.worker.name" in filt
-    pattern = re.search(r'^\s*pattern\s*=\s*"(.*)"\s*$', filt, re.MULTILINE)
-    assert pattern is not None, "filter pattern not found"
-    assert '$.pipeline = \\"multi_agent\\"' in pattern.group(1), (
-        f"filter does not count multi_agent lines: {pattern.group(1)!r}"
-    )
-    m = re.search(r"metric_transformation\s*\{([^}]*)\}", filt)
-    assert m is not None, "metric_transformation block not found"
-    body = m.group(1)
-    assert re.search(r'name\s*=\s*"RunsMultiAgent"', body)
-    assert re.search(r'namespace\s*=\s*"pr-reviewer/worker"', body)
-
-
-def test_runs_docs_only_metric_filter():
-    """The worker log group carries a filter counting deliberate
-    docs-only routes (the bare term logged at the docs-only skip path)
-    so the drift alarm's traffic term excludes them —
-    prose-heavy repos must not false-page."""
-    filt = _resource_block(OBSERVABILITY_TF, "aws_cloudwatch_log_metric_filter", "runs_docs_only")
-    assert "log_group_name = aws_cloudwatch_log_group.worker.name" in filt
-    pattern = re.search(r'^\s*pattern\s*=\s*"(.*)"\s*$', filt, re.MULTILINE)
-    assert pattern is not None, "filter pattern not found"
-    assert "docs_only" in pattern.group(1), (
-        f"filter does not count docs-only routes: {pattern.group(1)!r}"
-    )
-    m = re.search(r"metric_transformation\s*\{([^}]*)\}", filt)
-    assert m is not None, "metric_transformation block not found"
-    body = m.group(1)
-    assert re.search(r'name\s*=\s*"RunsDocsOnly"', body)
-    assert re.search(r'namespace\s*=\s*"pr-reviewer/worker"', body)

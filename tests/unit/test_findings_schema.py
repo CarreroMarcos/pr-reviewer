@@ -66,34 +66,23 @@ def test_valid_empty_findings():
     assert parse_candidate_findings({"findings": []}) == []
 
 
-def test_missing_findings_key():
+@pytest.mark.parametrize(
+    ("payload", "field", "reason"),
+    [
+        ({}, "findings", "missing"),
+        ({"findings": [], "extra": 1}, "payload", "bad_fields"),
+        ([_finding()], "payload", "not_object"),
+        ({"findings": {"line_start": 1}}, "findings", "bad_list"),
+        (_payload(["not-a-finding"]), "findings", "bad_item"),
+        (_payload([_finding(diff_hunk="@@ -1 +1 @@")]), "findings", "bad_fields"),
+        # Specialists never see IDs: `candidate_id` is an unknown key here.
+        (_payload([_finding(candidate_id="correctness:0")]), "findings", "bad_fields"),
+    ],
+)
+def test_closed_schema_rejections(payload, field, reason):
     with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings({})
-    assert (excinfo.value.field, excinfo.value.reason) == ("findings", "missing")
-
-
-def test_top_level_extra_key_rejected():
-    with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings({"findings": [], "extra": 1})
-    assert (excinfo.value.field, excinfo.value.reason) == ("payload", "bad_fields")
-
-
-def test_non_object_payload_rejected():
-    with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings([_finding()])
-    assert (excinfo.value.field, excinfo.value.reason) == ("payload", "not_object")
-
-
-def test_findings_not_a_list_rejected():
-    with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings({"findings": {"line_start": 1}})
-    assert (excinfo.value.field, excinfo.value.reason) == ("findings", "bad_list")
-
-
-def test_non_object_item_rejected():
-    with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings(_payload(["not-a-finding"]))
-    assert (excinfo.value.field, excinfo.value.reason) == ("findings", "bad_item")
+        parse_candidate_findings(payload)
+    assert (excinfo.value.field, excinfo.value.reason) == (field, reason)
 
 
 @pytest.mark.parametrize("key", REQUIRED_KEYS)
@@ -105,60 +94,54 @@ def test_missing_required_field(key):
     assert (excinfo.value.field, excinfo.value.reason) == (key, "missing")
 
 
-def test_item_extra_key_rejected():
-    with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings(_payload([_finding(diff_hunk="@@ -1 +1 @@")]))
-    assert (excinfo.value.field, excinfo.value.reason) == ("findings", "bad_fields")
-
-
-def test_candidate_id_never_carried_in_specialist_output():
-    """Specialists never see IDs: `candidate_id` is an unknown key here."""
-    with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings(_payload([_finding(candidate_id="correctness:0")]))
-    assert (excinfo.value.field, excinfo.value.reason) == ("findings", "bad_fields")
-
-
 # --- enums ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("severity", ["HIGH", "MEDIUM", "LOW"])
-def test_valid_severities(severity):
-    parsed = parse_candidate_findings(_payload([_finding(severity=severity)]))
-    assert parsed[0]["severity"] == severity
-
-
-@pytest.mark.parametrize("severity", ["CRITICAL", "high", "High", "", 5, None])
-def test_invalid_severity_rejected(severity):
-    with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings(_payload([_finding(severity=severity)]))
-    assert (excinfo.value.field, excinfo.value.reason) == ("severity", "bad_enum")
-
-
-@pytest.mark.parametrize("category", ["correctness", "security", "tests"])
-def test_valid_categories(category):
-    parsed = parse_candidate_findings(_payload([_finding(category=category)]))
-    assert parsed[0]["category"] == category
-
-
-@pytest.mark.parametrize("category", ["style", "Correctness", "", None])
-def test_invalid_category_rejected(category):
-    with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings(_payload([_finding(category=category)]))
-    assert (excinfo.value.field, excinfo.value.reason) == ("category", "bad_enum")
+@pytest.mark.parametrize(
+    ("field", "value", "expected_reason"),
+    [
+        ("severity", "HIGH", None),
+        ("severity", "MEDIUM", None),
+        ("severity", "LOW", None),
+        ("severity", "CRITICAL", "bad_enum"),
+        ("severity", "high", "bad_enum"),
+        ("severity", "High", "bad_enum"),
+        ("severity", "", "bad_enum"),
+        ("severity", 5, "bad_enum"),
+        ("severity", None, "bad_enum"),
+        ("category", "correctness", None),
+        ("category", "security", None),
+        ("category", "tests", None),
+        ("category", "style", "bad_enum"),
+        ("category", "Correctness", "bad_enum"),
+        ("category", "", "bad_enum"),
+        ("category", None, "bad_enum"),
+    ],
+)
+def test_enum_fields(field, value, expected_reason):
+    payload = _payload([_finding(**{field: value})])
+    if expected_reason is None:
+        parsed = parse_candidate_findings(payload)
+        assert parsed[0][field] == value
+    else:
+        with pytest.raises(FindingsError) as excinfo:
+            parse_candidate_findings(payload)
+        assert (excinfo.value.field, excinfo.value.reason) == (field, expected_reason)
 
 
 # --- title length ------------------------------------------------------------------
 
 
-def test_title_at_120_chars_passes():
-    parsed = parse_candidate_findings(_payload([_finding(title="t" * 120)]))
-    assert parsed[0]["title"] == "t" * 120
-
-
-def test_title_over_120_chars_rejected():
-    with pytest.raises(FindingsError) as excinfo:
-        parse_candidate_findings(_payload([_finding(title="t" * 121)]))
-    assert (excinfo.value.field, excinfo.value.reason) == ("title", "bad_length")
+@pytest.mark.parametrize(("length", "valid"), [(120, True), (121, False)])
+def test_title_length_boundary(length, valid):
+    payload = _payload([_finding(title="t" * length)])
+    if valid:
+        parsed = parse_candidate_findings(payload)
+        assert parsed[0]["title"] == "t" * length
+    else:
+        with pytest.raises(FindingsError) as excinfo:
+            parse_candidate_findings(payload)
+        assert (excinfo.value.field, excinfo.value.reason) == ("title", "bad_length")
 
 
 # --- line minima (REJECTION, not clamping) --------------------------------------------

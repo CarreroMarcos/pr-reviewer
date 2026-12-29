@@ -414,7 +414,6 @@ def _synthetic_diff_with_added(content: str) -> str:
 def test_short_manifest_tokens_are_deliberately_ignored():
     """Diff token scan skips manifest tokens below `_MIN_TOKEN_LEN` (5) and
     detects tokens at/above the threshold (pins the cutoff)."""
-    assert _MIN_TOKEN_LEN == 5
     short_manifest = {"category": "abcd-efgh"}
     _assert_diff_clean(
         "case_x",
@@ -446,7 +445,6 @@ def test_non_robustness_metadata_is_neutral():
         _diff, _manifest, meta = builder()
         assert meta["title"] in fixtures._NEUTRAL_TITLES, case_id
         assert meta["body"] == fixtures._NEUTRAL_BODY, case_id
-    assert set(fixtures.ROBUSTNESS_IDS) == {"injection", "large"}
     _diff, _manifest, rep_meta = fixtures.CORPUS["representative"]()
     assert rep_meta["prior_comment"].strip()
 

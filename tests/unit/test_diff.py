@@ -15,6 +15,8 @@ import traceback
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+
 from common import diff
 
 REPO = "octo-org/hello-world"
@@ -55,13 +57,7 @@ def never_called(url, headers):  # pragma: no cover - fail-closed tripwire
     raise AssertionError(f"network touched during validation: {url}")
 
 
-# --- budget + header constants -------------------------------------------------
-
-
-def test_budget_constants():
-    assert diff.MAX_FILES == 500
-    assert diff.MAX_CHANGED_LINES == 25000
-    assert diff.MAX_INPUT_BYTES == 800000
+# --- header constants ----------------------------------------------------------
 
 
 def test_api_version_pin_and_explicit_user_agent():
@@ -149,7 +145,7 @@ def test_authorization_header_uses_token():
 
 def test_valid_meta_returns_head_sha():
     url = diff.build_pr_url(REPO, PR_NUMBER)
-    transport = FakeTransport({url: (200, meta_body(HEAD_SHA))})
+    transport = FakeTransport({url: (200, meta_body_with(title="t", body="b"))})
     assert (
         diff.fetch_pr_head_sha(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
         == HEAD_SHA
@@ -213,6 +209,7 @@ def budget_routes(entries):
 
 
 def test_file_count_cap():
+    assert diff.MAX_FILES == 500
     entries = [file_entry(f"src/file{i:04d}.py") for i in range(diff.MAX_FILES + 1)]
     result = diff.fetch_diff(
         REPO, PR_NUMBER, github_token=TOKEN, _transport=FakeTransport(budget_routes(entries))
@@ -222,6 +219,7 @@ def test_file_count_cap():
 
 
 def test_changed_lines_cap():
+    assert diff.MAX_CHANGED_LINES == 25000
     per_file = 1000
     entries = [file_entry(f"src/file{i}.py", additions=per_file, deletions=0) for i in range(30)]
     result = diff.fetch_diff(
@@ -232,6 +230,7 @@ def test_changed_lines_cap():
 
 
 def test_input_bytes_cap():
+    assert diff.MAX_INPUT_BYTES == 800000
     big_patch = "x" * 100_000
     entries = [file_entry(f"src/file{i}.py", patch=big_patch) for i in range(10)]
     result = diff.fetch_diff(
@@ -271,12 +270,6 @@ def test_lockfile_summary_deterministic():
     assert "src/main.py" not in first
 
 
-def test_lockfile_summary_byte_identical_across_calls():
-    entries = [file_entry("poetry.lock", additions=7, deletions=1)]
-    parsed = diff.parse_files(entries)
-    assert diff.summarize_lockfiles(parsed) == diff.summarize_lockfiles(parsed)
-
-
 def test_lockfile_summary_empty_when_no_lockfiles():
     assert diff.summarize_lockfiles(diff.parse_files([file_entry("src/main.py")])) == (
         "lockfiles: no changes"
@@ -308,24 +301,28 @@ def test_fetch_diff_returns_validated_head_sha():
 # --- identifier/page validation (before any I/O) --------------------------------
 
 
-def test_files_url_rejects_bad_page_before_network():
-    for bad in (0, -1, "1", True, None):
-        try:
-            diff.build_pr_files_url(REPO, PR_NUMBER, page=bad)
-        except diff.DiffError as exc:
-            assert exc.reason == "bad_page", bad
-        else:
-            raise AssertionError(f"expected DiffError for page={bad!r}")
-
-
-def test_files_url_rejects_bad_per_page_before_network():
-    for bad in (0, -5, "100", False, None):
-        try:
-            diff.build_pr_files_url(REPO, PR_NUMBER, per_page=bad)
-        except diff.DiffError as exc:
-            assert exc.reason == "bad_page", bad
-        else:
-            raise AssertionError(f"expected DiffError for per_page={bad!r}")
+@pytest.mark.parametrize(
+    ("param", "bad"),
+    [
+        ("page", 0),
+        ("page", -1),
+        ("page", "1"),
+        ("page", True),
+        ("page", None),
+        ("per_page", 0),
+        ("per_page", -5),
+        ("per_page", "100"),
+        ("per_page", False),
+        ("per_page", None),
+    ],
+)
+def test_files_url_rejects_bad_page_before_network(param, bad):
+    try:
+        diff.build_pr_files_url(REPO, PR_NUMBER, **{param: bad})
+    except diff.DiffError as exc:
+        assert exc.reason == "bad_page", (param, bad)
+    else:
+        raise AssertionError(f"expected DiffError for {param}={bad!r}")
 
 
 # --- /files shape validation (fail closed) --------------------------------------
@@ -589,8 +586,6 @@ def test_changed_files_larger_than_returned_page_is_truncated():
 
 
 def test_changed_files_validation_guards():
-    for bad in (True, False, -1, "50", 1.5, [], {}, None):
-        assert diff._check_changed_files({"changed_files": bad}) is None, bad
     assert diff._check_changed_files({}) is None
     assert diff._check_changed_files({"changed_files": 0}) == 0
     assert diff._check_changed_files({"changed_files": 42}) == 42
@@ -598,7 +593,8 @@ def test_changed_files_validation_guards():
 
 def test_malformed_changed_files_falls_back_to_page_content():
     entries = [file_entry("src/main.py")]
-    for bad in (True, -1, "50", None):
+    for bad in (True, False, -1, "50", 1.5, [], {}, None):
+        assert diff._check_changed_files({"changed_files": bad}) is None, bad
         meta = json.dumps({"head": {"sha": HEAD_SHA}, "changed_files": bad}).encode("utf-8")
         transport = PagedFilesTransport(entries, meta)
         result = diff.fetch_diff(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
@@ -628,7 +624,7 @@ def test_empty_first_page_yields_empty_review_content():
 # None) so the worker raises for the queue; HTTPError → http_error with the
 # status attached so the worker applies the item-8 status table. The live
 # `urlopen` is swapped per-test (never network); style matches this file
-# (try/except pins, no pytest import).
+# (try/except pins).
 
 
 def run_default_transport(urlopen_double):
@@ -644,32 +640,23 @@ def run_default_transport(urlopen_double):
         diff.urlopen = original
 
 
-def test_default_transport_wraps_timeout_as_retryable():
+@pytest.mark.parametrize(
+    "fault",
+    [
+        TimeoutError("timed out"),
+        URLError("dns failure"),
+        ConnectionRefusedError("refused"),
+        http.client.BadStatusLine("garbage"),
+    ],
+)
+def test_default_transport_wraps_fault_as_retryable(fault):
     def boom(request, timeout=None):
-        raise TimeoutError("timed out")
+        raise fault
 
     exc = run_default_transport(boom)
     assert exc.reason == "transport_error"
     assert exc.status is None
     assert isinstance(exc, ValueError)
-
-
-def test_default_transport_wraps_url_error_as_retryable():
-    def boom(request, timeout=None):
-        raise URLError("dns failure")
-
-    exc = run_default_transport(boom)
-    assert exc.reason == "transport_error"
-    assert exc.status is None
-
-
-def test_default_transport_wraps_os_error_as_retryable():
-    def boom(request, timeout=None):
-        raise ConnectionRefusedError("refused")
-
-    exc = run_default_transport(boom)
-    assert exc.reason == "transport_error"
-    assert exc.status is None
 
 
 def test_default_transport_wraps_incomplete_read_as_retryable():
@@ -704,63 +691,40 @@ def test_default_transport_wraps_bad_status_line_as_retryable():
     assert exc.status is None
 
 
-def test_default_transport_maps_http_error_to_status_taxonomy():
+@pytest.mark.parametrize(
+    ("status", "reason", "body"),
+    [
+        (503, "unavailable", b"boom"),
+        (404, "not found", b"{}"),
+    ],
+)
+def test_default_transport_maps_http_error_to_status_taxonomy(status, reason, body):
     def boom(request, timeout=None):
         raise HTTPError(
             "https://api.github.com/repos/o/r/pulls/1",
-            503,
-            "unavailable",
+            status,
+            reason,
             {},
-            io.BytesIO(b"boom"),
+            io.BytesIO(body),
         )
 
     exc = run_default_transport(boom)
     assert exc.reason == "http_error"
-    assert exc.status == 503
+    assert exc.status == status
 
 
-def test_default_transport_maps_http_404_to_status_taxonomy():
-    def boom(request, timeout=None):
-        raise HTTPError(
-            "https://api.github.com/repos/o/r/pulls/1",
-            404,
-            "not found",
-            {},
-            io.BytesIO(b"{}"),
-        )
-
-    exc = run_default_transport(boom)
-    assert exc.reason == "http_error"
-    assert exc.status == 404
-
-
-def test_default_transport_wraps_header_value_error_without_token_leak():
-    """A CR/LF-bearing token trips http.client header validation's raw
-    ValueError, whose message embeds `Bearer <token>`. The transport maps
-    it to a typed DiffError with cause/context suppressed so the token is
-    absent from message, repr, and rendered traceback."""
-    token = "ghp_clean\nX"  # noqa: S105 (dummy fixture, not a credential)
-    try:
-        diff._default_transport(
-            "https://api.github.com/repos/o/r/pulls/1",
-            {"Authorization": f"Bearer {token}"},
-        )
-    except diff.DiffError as exc:
-        assert exc.field == "request"
-        assert exc.reason == "transport_error"
-        assert exc.status is None
-        assert exc.__cause__ is None
-        assert exc.__context__ is None
-        rendered = "".join(traceback.format_exception(exc))
-        for text in (str(exc), repr(exc), rendered):
-            assert "ghp_clean" not in text
-            assert token not in text
-    else:
-        raise AssertionError("expected DiffError")
-
-
-def test_default_transport_wraps_non_ascii_header_value_error_without_token_leak():
-    token = "ghp_clean\u200bX"  # noqa: S105 (dummy fixture, not a credential)
+@pytest.mark.parametrize(
+    "token",
+    [
+        "ghp_clean\nX",  # noqa: S105 (dummy fixture, not a credential)
+        "ghp_clean\u200bX",  # noqa: S105 (dummy fixture, not a credential)
+    ],
+)
+def test_default_transport_wraps_header_value_error_without_token_leak(token):
+    """A CR/LF- or non-ASCII-bearing token trips http.client header
+    validation's raw ValueError, whose message embeds `Bearer <token>`. The
+    transport maps it to a typed DiffError with cause/context suppressed so
+    the token is absent from message, repr, and rendered traceback."""
     try:
         diff._default_transport(
             "https://api.github.com/repos/o/r/pulls/1",
@@ -770,8 +734,10 @@ def test_default_transport_wraps_non_ascii_header_value_error_without_token_leak
         assert (exc.field, exc.reason, exc.status) == ("request", "transport_error", None)
         assert exc.__cause__ is None
         assert exc.__context__ is None
-        assert token not in str(exc)
-        assert "ghp_clean" not in "".join(traceback.format_exception(exc))
+        rendered = "".join(traceback.format_exception(exc))
+        for text in (str(exc), repr(exc), rendered):
+            assert "ghp_clean" not in text
+            assert token not in text
     else:
         raise AssertionError("expected DiffError")
 
@@ -839,17 +805,6 @@ def test_fetch_pr_meta_error_table_parity():
         assert exc.reason == "bad_shape"
     else:
         raise AssertionError("expected DiffError")
-
-
-def test_fetch_pr_head_sha_delegates_unchanged():
-    """Fence path serves the same SHA off the same bytes (title/body ride
-    along unread)."""
-    url = diff.build_pr_url(REPO, PR_NUMBER)
-    transport = FakeTransport({url: (200, meta_body_with(title="t", body="b"))})
-    assert (
-        diff.fetch_pr_head_sha(REPO, PR_NUMBER, github_token=TOKEN, _transport=transport)
-        == HEAD_SHA
-    )
 
 
 def test_fetch_diff_threads_title_body():

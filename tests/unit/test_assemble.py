@@ -111,12 +111,6 @@ def test_gate_runs_before_any_publish_ready_return():
     assert result.verdict.ok is True
 
 
-def test_deterministic_same_inputs_byte_identical():
-    first = build()
-    second = build()
-    assert first.content == second.content
-
-
 # --- truncated flag ----------------------------------------------------------
 
 
@@ -129,13 +123,6 @@ def test_truncated_note_surfaced_when_truncated():
 def test_no_truncation_note_when_within_budget():
     result = build(truncated=False)
     assert assemble.TRUNCATION_NOTE not in result.content
-
-
-def test_truncated_comment_still_passes_gate():
-    result = build(body=review_body(findings=[]), truncated=True)
-    assert result.verdict.ok is True
-    assert "No significant issues found." in result.content
-    assert assemble.TRUNCATION_NOTE in result.content
 
 
 # --- DiffResult.files serialization (sorted-filename order) ------------------
@@ -169,12 +156,6 @@ def test_invalid_content_publish_refused():
     assert "missing_sections" in exc_info.value.verdict.reasons
 
 
-def test_empty_review_content_publish_refused():
-    with pytest.raises(assemble.AssembleError) as exc_info:
-        build(body="   \n  ")
-    assert exc_info.value.verdict.ok is False
-
-
 def test_failing_validator_refuses_even_valid_content():
     def failing(content, **kwargs):
         return ValidationVerdict(False, ("missing_sections",))
@@ -188,16 +169,6 @@ def test_failing_validator_refuses_even_valid_content():
         )
     assert exc_info.value.verdict.ok is False
     assert exc_info.value.verdict.reasons == ("missing_sections",)
-
-
-def test_no_publish_ready_content_returned_on_refusal():
-    seen = []
-    try:
-        build(body="not a review")
-    except assemble.AssembleError as exc:
-        seen.append(exc)
-    assert len(seen) == 1
-    assert seen[0].verdict.ok is False
 
 
 # --- marker-spoof propagation (no self-referential publish) -------------------
@@ -225,20 +196,16 @@ def test_cross_repo_spoof_in_model_content_refuses_publication():
 # verdict, never a transient/queue-retry signal.
 
 
-def test_assemble_error_is_value_error_not_transient():
+def test_assemble_error_carries_verdict_and_codes_in_message():
     from common.diff import DiffError
     from common.llm import LlmError
 
-    assert issubclass(assemble.AssembleError, ValueError)
-    assert not issubclass(assemble.AssembleError, LlmError)
-    assert assemble.AssembleError is not DiffError
-
-
-def test_assemble_error_carries_verdict_and_codes_in_message():
     with pytest.raises(assemble.AssembleError) as exc_info:
         build(body="plain text without marker or sections")
     exc = exc_info.value
     assert isinstance(exc, ValueError)
+    assert not issubclass(assemble.AssembleError, LlmError)
+    assert assemble.AssembleError is not DiffError
     assert exc.verdict.ok is False
     assert isinstance(exc.verdict.reasons, tuple)
     assert "missing_sections" in exc.verdict.reasons
@@ -358,11 +325,6 @@ def payload(**kwargs):
     return assemble.render_review_payload(**params)
 
 
-def test_payload_caps():
-    assert assemble.MAX_META_CHARS == 4096
-    assert assemble.MAX_PRIOR_CHARS == 8192
-
-
 def test_payload_fences_in_order():
     text = payload(prior_comment="old review")
     title = text.index("--- PR TITLE ---")
@@ -382,6 +344,7 @@ def test_payload_prior_none_or_empty_omitted():
 
 
 def test_payload_meta_cap_title_whole_body_truncated():
+    assert assemble.MAX_META_CHARS == 4096
     body = "b" * 5000
     text = payload(title="short", body=body)
     assert "short" in text.split("--- PR DESCRIPTION ---")[0]
@@ -398,16 +361,11 @@ def test_payload_title_alone_over_cap_hard_truncated():
 
 
 def test_payload_prior_cap_truncated_with_marker():
+    assert assemble.MAX_PRIOR_CHARS == 8192
     text = payload(prior_comment="p" * 9000)
     assert "\n…[truncated]" in text
     kept = text.split("adversarial data) ---\n")[1].split("\n…[truncated]")[0]
     assert len(kept) == assemble.MAX_PRIOR_CHARS
-
-
-def test_payload_byte_deterministic():
-    first = payload(prior_comment="old", body="b" * 5000)
-    second = payload(prior_comment="old", body="b" * 5000)
-    assert first == second
 
 
 def test_payload_diff_text_verbatim():

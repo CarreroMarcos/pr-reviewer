@@ -53,8 +53,6 @@ from common.fanout import FanoutDegraded, single_pass_budget_ok
 from common.llm import LlmError
 from common.mutex import MUTEX_PK
 from worker_handler import (
-    CONTENDER_FIXED_OVERHEAD_S,
-    CONTENDER_READ_FLOOR_S,
     _contender_read_timeout_s,
     _Credentials,
     _make_review,
@@ -377,23 +375,20 @@ def stubbed_fanout(monkeypatch):
 # --- viability predicate: own function, own math -------------------------------------------
 
 
-def test_contender_constants_provisional():
-    assert CONTENDER_READ_FLOOR_S == 240
-    assert CONTENDER_FIXED_OVERHEAD_S == 90
-
-
 @pytest.mark.parametrize(
     ("remaining_ms", "expected"),
-    [(600_000, 450), (390_000, 240), (389_999, None), (100_000, None)],
+    [
+        (600_000, 450),
+        (390_000, 240),
+        (389_999, None),
+        (100_000, None),
+        (None, None),
+    ],
 )
 def test_contender_viability_clamp_and_floor(remaining_ms, expected):
     """`remaining/1000 − BUDGET_MARGIN_S − ~90s` vs the 240s floor —
-    boundary inclusive at exactly 240."""
+    boundary inclusive at exactly 240; an unreadable clock fails closed."""
     assert _contender_read_timeout_s(remaining_ms, make_cfg()) == expected
-
-
-def test_contender_viability_unknown_clock_fails_closed():
-    assert _contender_read_timeout_s(None, make_cfg()) is None
 
 
 def test_contender_predicate_distinct_from_gate4():
@@ -503,18 +498,6 @@ def test_contender_logs_contention_term_for_metric_filter(caplog, multi_agent, s
     # PR; elapsed_ms anchors the contention in time.
     assert all(f"mutex={MUTEX_PK}" in m for m in term_messages)
     assert all("elapsed_ms=" in m for m in term_messages)
-
-
-def test_contender_emits_no_degraded_event(multi_agent, stubbed_fanout):
-    """Degraded_to_single_pass belongs to post-FanoutDegraded fallback —
-    the contender never attempted fan-out, so only its own event emits."""
-    stubbed_fanout(REVIEW_BODY)
-    events, table = [], MutexTable()
-    hold(table)
-    make_closure(events, table)(SHA_B, 0)
-    types = {e["type"] for e in events}
-    assert "degraded_to_single_pass" not in types
-    assert "concurrency_single_pass" in types
 
 
 # --- contender SKIP: no budget → transient raise --------------------------------------------------

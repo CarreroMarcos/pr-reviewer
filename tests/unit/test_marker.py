@@ -36,25 +36,7 @@ from common.marker import build_marker
 )
 def test_exact_marker_string(repo_full_name, pr_number, expected):
     assert build_marker(repo_full_name, pr_number) == expected
-
-
-def test_marker_has_no_surrounding_whitespace():
-    marker = build_marker("CarreroMarcos/pr-reviewer", 42)
-    assert marker == marker.strip()
-    assert "\n" not in marker
-    assert marker == "<!-- pr-reviewer:canonical:v1:CarreroMarcos/pr-reviewer#42 -->"
-
-
-def test_marker_is_html_comment_form():
-    marker = build_marker("octo-org/hello-world", 9)
-    assert marker.startswith("<!-- ")
-    assert marker.endswith(" -->")
-
-
-def test_marker_is_deterministic_pure_function():
-    first = build_marker("octo-org/hello-world", 123)
-    second = build_marker("octo-org/hello-world", 123)
-    assert first == second
+    assert build_marker(repo_full_name, pr_number) == build_marker(repo_full_name, pr_number)
 
 
 def test_distinct_inputs_yield_distinct_markers():

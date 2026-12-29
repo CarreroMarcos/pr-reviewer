@@ -523,87 +523,127 @@ def test_latency_excludes_embedding_time(monkeypatch):
     assert record["error"] is None
 
 
-def test_ollama_embed_texts_retries_transient_then_succeeds(monkeypatch):
-    """`ollama_embed_texts` survives transient local failures
-    (connection errors, 5xx) via app-level retry with doubling backoff
-    (2s..32s)."""
-
-    script: list = [
-        urllib.error.URLError("connection refused"),
-        urllib.error.URLError("connection refused"),
-        [0.1, 0.2],
-    ]
-
-    def fake_one(text):
-        action = script.pop(0)
-        if isinstance(action, Exception):
-            raise action
-        return action
-
-    monkeypatch.setattr(cma, "_ollama_embed_one", fake_one)
-    delays: list = []
-    monkeypatch.setattr(cma.time, "sleep", delays.append)
-    assert cma.ollama_embed_texts(["hello"]) == [[0.1, 0.2]]
-    assert delays == [2.0, 4.0]
-
-
-def test_ollama_embed_texts_reraises_after_exhaustion(monkeypatch):
-    """Retry budget is 6 attempts total; the final failure re-raises."""
-
-    def always_refused(text):
-        raise urllib.error.URLError("connection refused")
-
-    monkeypatch.setattr(cma, "_ollama_embed_one", always_refused)
-    monkeypatch.setattr(cma.time, "sleep", lambda s: None)
-    try:
-        cma.ollama_embed_texts(["hello"])
-    except urllib.error.URLError:
-        pass
-    else:
-        raise AssertionError("expected URLError after 6 attempts")
-
-
-def test_ollama_embed_texts_non_retryable_raises_without_sleep(monkeypatch):
-    """A 4xx HTTPError is not transient: raise immediately, no backoff."""
-
-    def not_found(text):
-        raise urllib.error.HTTPError(
-            cma.OLLAMA_URL + "/api/embed", 404, "model not found", None, None
-        )
-
-    monkeypatch.setattr(cma, "_ollama_embed_one", not_found)
-    slept: list = []
-    monkeypatch.setattr(cma.time, "sleep", slept.append)
-    try:
-        cma.ollama_embed_texts(["hello"])
-    except urllib.error.HTTPError:
-        pass
-    else:
-        raise AssertionError("expected HTTPError")
-    assert slept == []
-
-
-def test_ollama_embed_texts_retries_5xx_then_succeeds(monkeypatch):
-    """HTTP 5xx responses retry like transient failures."""
-
-    script: list = [
-        urllib.error.HTTPError(
-            cma.OLLAMA_URL + "/api/embed", 503, "service unavailable", None, None
+@pytest.mark.parametrize(
+    (
+        "actions",
+        "expected_result",
+        "expected_attempts",
+        "expected_delays",
+        "expected_error",
+        "expected_err_fragments",
+    ),
+    [
+        pytest.param(
+            [
+                urllib.error.URLError("connection refused"),
+                urllib.error.URLError("connection refused"),
+                [0.1, 0.2],
+            ],
+            [[0.1, 0.2]],
+            3,
+            [2.0, 4.0],
+            None,
+            (),
+            id="transient-doubling-backoff-then-success",
         ),
-        [1.0],
-    ]
+        pytest.param(
+            [urllib.error.URLError("connection refused")] * 7,
+            None,
+            6,
+            None,
+            urllib.error.URLError,
+            (),
+            id="exhausted-reraise",
+        ),
+        pytest.param(
+            [
+                urllib.error.HTTPError(
+                    cma.OLLAMA_URL + "/api/embed", 404, "model not found", None, None
+                )
+            ],
+            None,
+            1,
+            [],
+            urllib.error.HTTPError,
+            (),
+            id="non-retryable-4xx-no-sleep",
+        ),
+        pytest.param(
+            [
+                urllib.error.HTTPError(
+                    cma.OLLAMA_URL + "/api/embed", 503, "service unavailable", None, None
+                ),
+                [1.0],
+            ],
+            [[1.0]],
+            2,
+            [2.0],
+            None,
+            (),
+            id="5xx-retry-then-success",
+        ),
+        pytest.param(
+            [
+                urllib.error.HTTPError(
+                    cma.OLLAMA_URL + "/api/embed", 429, "rate limited", None, None
+                ),
+                [1.0],
+            ],
+            [[1.0]],
+            2,
+            [2.0],
+            None,
+            (),
+            id="429-retry-then-success",
+        ),
+        pytest.param(
+            [urllib.error.URLError("connection refused"), [0.3]],
+            [[0.3]],
+            2,
+            [2.0],
+            None,
+            ("ollama embed retry 1/6", "URLError", "sleeping 2s"),
+            id="retry-logs-attempt",
+        ),
+    ],
+)
+def test_ollama_embed_texts_retry_classifier(
+    monkeypatch,
+    capsys,
+    actions,
+    expected_result,
+    expected_attempts,
+    expected_delays,
+    expected_error,
+    expected_err_fragments,
+):
+    """`ollama_embed_texts` retries transient failures (connection errors,
+    429/5xx) with doubling backoff (2s..32s), fails fast on other 4xx, and
+    re-raises after the 6-attempt budget. Each retry logs attempt/error/delay."""
+    script = list(actions)
+    attempts: list[str] = []
 
     def fake_one(text):
+        attempts.append(text)
         action = script.pop(0)
         if isinstance(action, Exception):
             raise action
         return action
 
     monkeypatch.setattr(cma, "_ollama_embed_one", fake_one)
-    delays: list = []
+    delays: list[float] = []
     monkeypatch.setattr(cma.time, "sleep", delays.append)
-    assert cma.ollama_embed_texts(["hi"]) == [[1.0]]
-    assert delays == [2.0]
+    if expected_error is not None:
+        with pytest.raises(expected_error):
+            cma.ollama_embed_texts(["hello"])
+    else:
+        assert cma.ollama_embed_texts(["hello"]) == expected_result
+    assert len(attempts) == expected_attempts
+    if expected_delays is not None:
+        assert delays == expected_delays
+    err = capsys.readouterr().err
+    for fragment in expected_err_fragments:
+        assert fragment in err
 
 
 def test_live_review_fn_accepts_fanout_kwargs(monkeypatch):
@@ -690,29 +730,6 @@ def test_ollama_embed_one_posts_model_and_parses_embeddings(monkeypatch):
     assert captured["method"] == "POST"
     assert captured["url"] == cma.OLLAMA_URL + "/api/embed"
     assert captured["body"] == {"model": cma.OLLAMA_MODEL, "input": ["hello"]}
-
-
-def test_ollama_embed_texts_retries_429_then_succeeds(monkeypatch):
-    """The 429 rate-limit shape exercises the exact-code classifier
-    branch — a typo there (`==` vs `in`) would turn a throttle into
-    fail-fast, shipping green."""
-
-    script: list = [
-        urllib.error.HTTPError(cma.OLLAMA_URL + "/api/embed", 429, "rate limited", None, None),
-        [1.0],
-    ]
-
-    def fake_one(text):
-        action = script.pop(0)
-        if isinstance(action, Exception):
-            raise action
-        return action
-
-    monkeypatch.setattr(cma, "_ollama_embed_one", fake_one)
-    delays: list = []
-    monkeypatch.setattr(cma.time, "sleep", delays.append)
-    assert cma.ollama_embed_texts(["hi"]) == [[1.0]]
-    assert delays == [2.0]
 
 
 def test_ollama_embed_one_rejects_wrong_dim_vector(monkeypatch):
@@ -860,27 +877,6 @@ def test_round_trip_capture_record_through_scorer():
     # many-to-one (ARCHITECTURE.md §5.4 gate 4 keys on "no semantic
     # match", not exclusivity).
     assert fidelity["dropped"] == 0
-
-
-def test_ollama_embed_retry_logs_attempts(monkeypatch, capsys):
-    """Each retry attempt logs a one-line stderr note (attempt, error,
-    delay) so a dead endpoint doesn't look like a hang."""
-
-    script: list = [urllib.error.URLError("connection refused"), [0.3]]
-
-    def fake_one(text):
-        action = script.pop(0)
-        if isinstance(action, Exception):
-            raise action
-        return action
-
-    monkeypatch.setattr(cma, "_ollama_embed_one", fake_one)
-    monkeypatch.setattr(cma.time, "sleep", lambda s: None)
-    assert cma.ollama_embed_texts(["hello"]) == [[0.3]]
-    err = capsys.readouterr().err
-    assert "ollama embed retry 1/6" in err
-    assert "URLError" in err
-    assert "sleeping 2s" in err
 
 
 def test_capture_metas_share_corpus_fingerprint_and_request_provenance(tmp_path, monkeypatch):

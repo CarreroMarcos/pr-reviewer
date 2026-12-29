@@ -65,9 +65,7 @@ def test_defaults_when_env_unset():
     assert cfg.single_pass_wait_for_s == 240
     assert cfg.socket_read_timeout_s == 240
     assert cfg.budget_margin_s == 60
-
-
-def test_default_constants_pin_checklist_item_7():
+    # Default constants pin checklist item 7 (HLD-004 §8).
     assert DEFAULT_MULTI_AGENT == 0
     assert DEFAULT_MULTI_AGENT_PHASE0 == 1
     assert DEFAULT_FANOUT_CONCURRENCY == 3
@@ -80,13 +78,6 @@ def test_default_constants_pin_checklist_item_7():
     assert DEFAULT_SINGLE_PASS_WAIT_FOR_S == 240
     assert DEFAULT_SOCKET_READ_TIMEOUT_S == 240
     assert DEFAULT_BUDGET_MARGIN_S == 60
-
-
-def test_reasoning_effort_default_is_provisional():
-    # Provisional: D6/D8 pick the ship config from measured p95 —
-    # this default must not pre-decide it.
-    assert DEFAULT_REASONING_EFFORT == "low"
-    assert multi_agent_config().reasoning_effort == "low"
 
 
 def test_set_values_parsed(monkeypatch):

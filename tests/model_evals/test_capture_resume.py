@@ -630,23 +630,20 @@ def test_resume_refuses_non_string_invocation_cases_entries():
 
 
 @pytest.mark.parametrize(
-    "prior_timeout",
-    [True, False],
-    ids=["bool-true", "bool-false"],
+    ("prior_timeout", "current_timeout"),
+    [
+        pytest.param(True, True, id="prior-bool-true"),
+        pytest.param(False, False, id="prior-bool-false"),
+        pytest.param(240, True, id="current-bool-true"),
+    ],
 )
-def test_resume_refuses_bool_prior_read_timeout(prior_timeout):
+def test_resume_refuses_bool_read_timeout(prior_timeout, current_timeout):
     """Review #7 (3): bools are ints in Python but must be refused as
     read_timeout_s (even when prior and current values are equal)."""
     prior = _pin(_meta(read_timeout_s=prior_timeout))
-    current = {**_CURRENT, "read_timeout_s": prior_timeout}
+    current = {**_CURRENT, "read_timeout_s": current_timeout}
     with pytest.raises(SystemExit, match="read_timeout_s"):
         cma._assert_resume_compatible(prior, current)
-
-
-def test_resume_refuses_bool_current_read_timeout():
-    current = {**_CURRENT, "read_timeout_s": True}
-    with pytest.raises(SystemExit, match="read_timeout_s"):
-        cma._assert_resume_compatible(_pin(_meta()), current)
 
 
 @pytest.mark.parametrize(

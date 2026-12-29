@@ -15,6 +15,7 @@ import json
 
 import capture
 import fixtures
+import pytest
 
 from common import llm
 from common.assemble import render_review_payload
@@ -41,7 +42,8 @@ def _configure_stub_capture(monkeypatch, review_fn, corpus=None):
     monkeypatch.setattr(capture.llm, "review_diff", review_fn)
 
 
-def test_capture_uses_production_review_diff_and_records_shape(tmp_path, monkeypatch):
+@pytest.mark.parametrize("thinking", ["enabled", "disabled"])
+def test_capture_uses_production_review_diff_and_records_shape(tmp_path, monkeypatch, thinking):
     """Capture sends one review_diff call with the production default host
     set and explicit read timeout, pins the returned content, and records
     the request-shape fingerprint derived from production constants."""
@@ -68,7 +70,7 @@ def test_capture_uses_production_review_diff_and_records_shape(tmp_path, monkeyp
             "--timeout-s",
             "77",
             "--thinking",
-            "enabled",
+            thinking,
         ]
     )
     assert rc == 0
@@ -86,7 +88,7 @@ def test_capture_uses_production_review_diff_and_records_shape(tmp_path, monkeyp
     # N1: production GLM_ALLOWED_HOSTS via None — never derived from endpoint.
     assert captured["allowed_hosts"] is None
     assert captured["read_timeout_s"] == 77
-    assert captured["thinking_enabled"] is True
+    assert captured["thinking_enabled"] is (thinking == "enabled")
     assert "temperature" not in captured  # production constant governs the payload
 
     pinned = json.loads(output.read_text(encoding="utf-8"))
@@ -97,7 +99,7 @@ def test_capture_uses_production_review_diff_and_records_shape(tmp_path, monkeyp
         "model": "glm-x",
         "temperature": llm.TEMPERATURE,
         "max_tokens": llm.MAX_TOKENS,
-        "thinking_requested": "enabled",
+        "thinking_requested": thinking,
         "allowed_hosts": sorted(llm.GLM_ALLOWED_HOSTS),
         "user_agent": llm.USER_AGENT,
         "read_timeout_s": 77,
@@ -108,7 +110,7 @@ def test_capture_uses_production_review_diff_and_records_shape(tmp_path, monkeyp
     assert meta["request_shape_fingerprint"] == expected_fp
     # The fingerprint covers production payload constants (not vacuous):
     assert meta["request_shape_fingerprint"] != capture.request_shape_fingerprint(
-        model="glm-x", thinking="enabled", timeout_s=78
+        model="glm-x", thinking=thinking, timeout_s=78
     )
     assert meta["model"] == "glm-x"
     assert meta["temperature"] == llm.TEMPERATURE

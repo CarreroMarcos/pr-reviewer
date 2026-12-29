@@ -197,6 +197,7 @@ def test_first_delivery_publishes_and_finalizes():
     assert item["head_sha"] == SHA_B
     assert item["comment_id"] == COMMENT_ID
     assert "claim_owner" not in item  # lease released at finalize (ARCH §3.1)
+    assert "claim_until" not in item
 
 
 def test_review_port_receives_established_pair():
@@ -445,20 +446,6 @@ def test_finalize_success_sets_active_with_comment_id():
     assert item["generation"] == 8  # revision-only finalize preserves the bump
 
 
-def test_finalize_releases_the_claim_lease():
-    """Step 6 + ARCH §3.1 lease lifecycle: the lease is held only from claim
-    through finalize — a finalized record carries no live lease, so a
-    same-SHA redelivery (reopen) can re-claim immediately; a leftover
-    lease would discard quick reopens as CLAIM_HELD."""
-    h = Harness(live_shas=[SHA_B, SHA_B])
-    _seed(h.table, head=SHA_A, gen=7, comment=111)
-    outcome = h.run(incoming_sha=SHA_B)
-    assert outcome.kind == OutcomeKind.PUBLISHED
-    item = h.table.items[PK]
-    assert "claim_owner" not in item
-    assert "claim_until" not in item
-
-
 def test_finalize_conflict_never_overwrites_newer():
     """Step 6 + mode 7: a newer accepted revision lands between publish and
     finalize → log-and-reconcile path (typed outcome carrying comment_id);
@@ -498,21 +485,6 @@ def test_superseded_event_leaves_record():
     assert ("review",) not in h.calls
     assert not any(entry[0] == "publish" for entry in h.calls)
     assert sum(1 for entry in h.calls if entry[0] == "fence") == 1  # confirm fetch only
-
-
-def test_duplicate_delivery_after_finalize_republishes_same_comment():
-    """Mode 10 (protocol side): a duplicate delivery of an already-published
-    SHA arriving after finalize (lease released, ARCH §3.1) re-reviews and
-    PATCHes the SAME canonical comment — bounded duplicate LLM spend, no
-    second publication (ARCH §3.1: fencing prevents duplicate publication).
-    A duplicate arriving DURING a live lease is instead discarded
-    (test_claim_fails_on_live_lease_held)."""
-    h = Harness(live_shas=[SHA_B, SHA_B])
-    first = h.run(incoming_sha=SHA_B)
-    assert first.kind == OutcomeKind.PUBLISHED
-    second = h.run(incoming_sha=SHA_B, owner=GUID_2)
-    assert second.kind == OutcomeKind.PUBLISHED
-    assert h.table.items[PK]["comment_id"] == COMMENT_ID  # PATCH, never a second comment
 
 
 def test_claim_failure_after_concurrent_move_discards_stale():
