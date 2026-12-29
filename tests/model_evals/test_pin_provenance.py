@@ -168,6 +168,44 @@ def test_manifest_pin_provenance_matches_vetting_record():
     assert "inconclusive" in note
 
 
+def test_fresh_arms_share_provenance_fields():
+    """Fresh both-arms provenance: the single-pass control pin meta and the
+    multi-agent invocation pinned in the manifest must agree on the shared
+    model/config fields (`corpus_fingerprint`, model, timeout, max_tokens,
+    temperature); their per-arm `request_shape_fingerprint` values are
+    valid 64-hex hashes and differ (the request shapes differ); the control
+    prompt binding matches the live system prompt on disk."""
+    import hashlib
+
+    manifest = _manifest()
+    record = _vetting_record()
+    control = json.loads((EVAL_DIR / "pinned_outputs.json").read_text(encoding="utf-8"))["meta"]
+    invocation = manifest["meta_invocations"][0]
+
+    for field in ("corpus_fingerprint", "model", "read_timeout_s", "max_tokens", "temperature"):
+        assert control[field] == invocation[field], (
+            f"fresh arms disagree on {field}: single-pass={control[field]!r} "
+            f"multi-agent={invocation[field]!r}"
+        )
+    assert control["floors_passed"] is True
+    assert invocation["prompt_shas"] == record["bound_prompts"] == fixtures._PROMPT_SHAS
+
+    control_shape = control["request_shape_fingerprint"]
+    multi_shape = invocation["request_shape_fingerprint"]
+    for label, value in (
+        ("single-pass", control_shape),
+        ("multi-agent", multi_shape),
+    ):
+        assert isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value), (
+            f"{label} request_shape_fingerprint is not a 64-char hex hash: {value!r}"
+        )
+    assert control_shape != multi_shape, "arms are expected to differ on request shape"
+
+    system_prompt = EVAL_DIR.parent.parent / "prompts" / "system_prompt.md"
+    assert control["prompt_version"] == "v3"
+    assert control["prompt_sha256"] == hashlib.sha256(system_prompt.read_bytes()).hexdigest()
+
+
 def test_manifest_reproduction_commands_are_eval_free():
     """Reproduction recipes avoid `eval "$(aws configure export-credentials)"`
     shell interpolation and use an explicit profile placeholder; only
@@ -211,6 +249,15 @@ def test_capture_safety_and_policy_checks_reject_unsafe_variants():
     for command in bad_commands:
         with pytest.raises(AssertionError):
             _assert_capture_command_safe(command, script="capture_multi_agent.py")
+    # A control command must not also name the multi-agent capture script
+    # (the single-pass arm and treatment arm are distinct targets).
+    with pytest.raises(AssertionError, match="control command names multi-agent script"):
+        _assert_capture_command_safe(
+            "AWS_PROFILE=<capture-profile> uv run --frozen python "
+            "tests/model_evals/capture.py && uv run --frozen python "
+            "tests/model_evals/capture_multi_agent.py",
+            script="tests/model_evals/capture.py",
+        )
     bad_policies = (
         # "ci" inside "official" must not satisfy the word-boundary check.
         "authorized operators only: official pipeline never runs captures; "
