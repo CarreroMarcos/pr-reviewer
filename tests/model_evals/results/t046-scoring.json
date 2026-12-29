@@ -1,8 +1,8 @@
 {
  "mode": "full",
  "metrics": {
-  "recall_d": 0.05555555555555555,
-  "precision_p": 0.1296296296296296,
+  "recall_d": 0.0,
+  "precision_p": 0.07638888888888888,
   "wrongful_kills": 0,
   "subtle_violations": 0,
   "kills_checked": 1,
@@ -11,17 +11,17 @@
   "dropped": 0,
   "invented": 0,
   "fabricated": 0,
-  "clean_findings_per_run": 1.0,
+  "clean_findings_per_run": 0.5333333333333333,
   "decoy_proposed": 0,
   "decoy_survived": 0,
   "kills_on_clean": 1,
-  "kill_rate_clean": 0.0625,
+  "kill_rate_clean": 0.1111111111111111,
   "severity_inflation_medium_to_high": 23,
-  "severity_flip_rate": 0.29411764705882354
+  "severity_flip_rate": 0.2222222222222222
  },
  "verdicts": {
   "recall": "pass",
-  "precision": "pass",
+  "precision": "fail",
   "wrongful_kills": "inconclusive",
   "synth_fidelity": "pass",
   "floors": "pass"
@@ -33,21 +33,21 @@
   "mechanic": "T071 pre-registered: one rerun per gate; pass iff mean(rounds) >= threshold (recall >= 0.0, precision >= 0.08)",
   "components": {
    "recall": [
-    0.05555555555555555,
-    0.05555555555555555
+    0.0,
+    0.0
    ],
    "precision": [
-    0.1296296296296296,
-    0.08564814814814814
+    0.07638888888888888,
+    0.07986111111111112
    ]
   },
   "means": {
-   "recall": 0.05555555555555555,
-   "precision": 0.10763888888888887
+   "recall": 0.0,
+   "precision": 0.078125
   },
   "verdicts": {
    "recall": "pass",
-   "precision": "pass"
+   "precision": "fail"
   }
  },
  "inputs": {
@@ -56,20 +56,20 @@
   "n_defects": 18,
   "runs_per_case": 3,
   "run_latency_ms": {
-   "min": 19275,
-   "p50": 46761,
-   "p95": 76396,
-   "max": 131473
+   "min": 4845,
+   "p50": 14914,
+   "p95": 41807,
+   "max": 59558
   },
   "stage_ms_p95": {
-   "fanout_ms": 23712,
-   "verify_ms": 34261,
-   "synth_ms": 21452
+   "fanout_ms": 14148,
+   "verify_ms": 31096,
+   "synth_ms": 4362
   },
   "stage_ms_max": {
-   "fanout_ms": 77922,
-   "verify_ms": 46116,
-   "synth_ms": 42142
+   "fanout_ms": 41505,
+   "verify_ms": 33210,
+   "synth_ms": 5158
   },
   "subtle_ids": [
    "naive_aware_datetime",
@@ -80,14 +80,14 @@
   ],
   "baseline_cases": 24,
   "d2_p2": [
-   0.05555555555555555,
-   0.08564814814814814
+   0.0,
+   0.07986111111111112
   ],
   "prior_rounds": 1,
   "prior_round_inputs": [
    {
-    "path": "tests/model_evals/results/t046-scoring-r6-attempt.json",
-    "sha256": "0880f041d5d3afc5819f9c135925fe0d2b434924f3e16324635c5adc82e8c945"
+    "path": "tests/model_evals/results/prompt-iteration-round1.json",
+    "sha256": "d1e7b01770c65ab21896f46b6926bb5a29ee54566f2b8f74e0172d5634d8b70f"
    }
   ],
   "resolution_ambiguous": false,
@@ -103,22 +103,22 @@
    "python_int_overflow"
   ],
   "provenance": {
-   "model": "glm-5.3-flash",
-   "corpus_fingerprint": null,
+   "model": "deepseek-v4.1-flash",
+   "corpus_fingerprint": "6a823e503469a08c53d77448c37acd29540d9af6166c32dbca2a352e551be4ba",
    "prompt_shas": {
-    "specialist_correctness": "b457e4a648092ae2eed81e72b944d5f60dc8d27fd82191148a917ba4d84a0b51",
-    "specialist_security": "b744e49f9c158bbe683164c778d9391366e8b0a6a4951e9d244da8dabd0ec3f1",
-    "specialist_tests": "0400f8fcd3c830b5cba58b08bad2d706d6cd327bc4da789efcfa726ed5530e02",
-    "verifier": "0550192107281167a0cb19f3920e2ab1f26fab9351e8e6cc30c6bb4b1f66bd07",
-    "synthesizer": "6c046ad4f4b085a8d521068db16a6608560f7e7f044a6bfbdaef539a579bb975"
+    "specialist_correctness": "9a934a1fc7900f8c49c7eeb51055b6532cbee1a78a9847290ec7fe6421729dfe",
+    "specialist_security": "e72aeec2f4b1f0007be456fee1acc4ac03949dbd2a3ae7075a2f667dd4bc45ed",
+    "specialist_tests": "94303eb0218535a314a39f202b464fca0140a8d3591a54659722d955a6ddc532",
+    "verifier": "740cc8966b562be12c97e38564b61d88062400ef2e4023f3c041e7158b976295",
+    "synthesizer": "6b9469ebcb1a84337cb92f5a02fe3450b0642774969623c06e51d32757a4c2ae"
    },
    "effort": "low",
    "fanout_concurrency": 3,
    "runs_per_case": 3,
-   "request_shape": null
+   "request_shape": "0d9451455303d1241991726ba3d2ded04fbebc34085c36313e10f13e91a27856"
   },
-  "allow_unprovenanced_prior": true,
-  "allow_stale_provenance": true
+  "allow_unprovenanced_prior": false,
+  "allow_stale_provenance": false
  },
  "per_gate_detail": {
   "kill": {

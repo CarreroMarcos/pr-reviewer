@@ -1089,13 +1089,15 @@ def test_t046_scoring_artifact_matches_result_schema():
 
 
 # Pinned raw per-round measurements — the only values that may move when
-# the historical artifact is legitimately regenerated (on fixture/scoring
-# changes). Each list is ordered [current r7 round, r6 prior round]:
-# `components[0]` is emitted as `metrics.recall_d` / `precision_p`, and
-# `components[1]` as `inputs.d2_p2`.
+# the fresh/historical artifact is legitimately regenerated (on fixture,
+# scoring, or capture changes). This fresh 2026-12-29 prompt-iteration v3
+# artifact has two measured rounds (T071 one-rerun band resolution):
+# `components[0]` is the round-2 pin emitted as `metrics.recall_d` /
+# `precision_p`, and `components[1]` the round-1 prior emitted as
+# `inputs.d2_p2`.
 EXPECTED_T046_ROUND_COMPONENTS = {
-    "recall": [0.05555555555555555, 0.05555555555555555],
-    "precision": [0.1296296296296296, 0.08564814814814814],
+    "recall": [0.0, 0.0],
+    "precision": [0.07638888888888888, 0.07986111111111112],
 }
 
 # Pinned non-band metrics. The derived band aggregation (means, verdicts,
@@ -1111,13 +1113,13 @@ EXPECTED_T046_METRICS = {
     "dropped": 0,
     "invented": 0,
     "fabricated": 0,
-    "clean_findings_per_run": 1.0,
+    "clean_findings_per_run": 0.5333333333333333,
     "decoy_proposed": 0,
     "decoy_survived": 0,
     "kills_on_clean": 1,
-    "kill_rate_clean": 0.0625,
+    "kill_rate_clean": 0.1111111111111111,
     "severity_inflation_medium_to_high": 23,
-    "severity_flip_rate": 0.29411764705882354,
+    "severity_flip_rate": 0.2222222222222222,
 }
 
 
