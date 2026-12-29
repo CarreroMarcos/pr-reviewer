@@ -1,49 +1,53 @@
 {
   "artifact": "tests/model_evals/pinned_multi_agent.json",
   "tracked": false,
-  "fixtures_commit": "8b11b53",
-  "pre_registration": "fixtures baseline 8b11b53 (eval-corpus lane A) merges before the new-prompt eval; a new-prompt re-vet must update prompt_vetting_record.json and fixtures._PROMPT_SHAS together",
-  "reason": "exceeds check-added-large-files --maxkb=512 (raw 4.9MB, gzip 966KB); capture-box artifact \u2014 this manifest is the durable in-repo pointer",
+  "fixtures_commit": "0c05f4a",
+  "pre_registration": "fresh 2026-12-29 prompt-iteration v3 both-arms same-session evaluation on main 0c05f4a under the T071 one-rerun band mechanic and the pre-registered non-inferiority criterion vs the fresh same-model single-pass control; any prompt/fixture change must update prompt_vetting_record.json and fixtures._PROMPT_SHAS together via re-vet",
+  "reason": "exceeds check-added-large-files --maxkb=512 (raw 3.3MB); capture-box artifact \u2014 this manifest is the durable in-repo pointer",
   "artifact_location": {
     "machine": "mars-net",
     "relative_path": "tests/model_evals/pinned_multi_agent.json",
-    "retrieval": "recompute sha256 against pin.sha256 after retrieval; if the box is reaped, the pin is regenerable via reproduction.full_corpus_pass + topup_pass (nomic embedder required)"
+    "retrieval": "recompute sha256 against pin.sha256 after retrieval; if the box is reaped, the pin is regenerable via reproduction.full_corpus_pass and reproduction.single_pass_control (nomic embedder required)"
   },
   "pin": {
-    "sha256": "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9",
-    "bytes": 4687988,
+    "sha256": "f6b5324905345229e159b40f4a7669784c0bbe5af1ba1876c81b5cd8ff557311",
+    "bytes": 3330774,
     "corpus": "24 cases x 3 runs (multi-agent, FANOUT_CONCURRENCY=3)",
     "runs_total": 72,
     "runs_errored": 0,
-    "verified_by": "error summed over every run of every case in this exact artifact (r7 capture, 2026-09-30); r6/r7 attempt scorings preserved locally (t046-scoring-r6/r7-attempt.json)",
+    "verified_by": "error summed over every run of every case in this exact artifact (fresh 2026-12-29 prompt-iteration v3 round-2 capture, all 72 runs 0 errored)",
     "prior_record": {
-      "sha256": "63afe5e59f2658716d169876ce20d3793f3bb94768c43ef80e8696be46ed9015",
-      "bytes": 4769309,
-      "note": "63afe5e5 record pre-T072/T073; raw artifact intentionally untracked (4.7MB exceeds the repo large-file cap) \u2014 sha256/bytes above are the durable pointer; no durable raw copy exists (capture-box local backup /tmp/opencode, ephemeral by design)"
+      "sha256": "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9",
+      "bytes": 4687988,
+      "note": "prior r7 record (GLM-5.3-Flash, 2026-09-30); historical-only, not a control for the fresh 2026-12-29 deepseek-v4.1-flash evaluation \u2014 raw artifact intentionally untracked (4.7MB exceeds the repo large-file cap)"
+    },
+    "prior_round": {
+      "sha256": "e0955a41c0324b97def828481da1527d0f6b7d8a15a344e49ec9491039edfeb8",
+      "bytes": 3313977,
+      "scored_record": "tests/model_evals/results/prompt-iteration-round1.json",
+      "note": "prompt-iteration v3 round-1 pin (same prompts/model) used as T071 one-rerun prior round; raw artifact untracked (3.3MB exceeds repo cap)"
     }
   },
   "reproduction": {
     "full_corpus_pass": {
       "command": "AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_multi_agent.py --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json --force",
-      "captured_at": "2026-09-28T21:49:21.181333+00:00",
-      "wall_s": 3266.8,
+      "captured_at": "2026-12-29T04:51:40.835906+00:00",
+      "wall_s": 1287.1,
       "stats": {
         "runs_completed": 72,
         "runs_skipped": 0,
-        "runs_errored": 1
-      },
-      "note": "single residual (split_lock_race#0, verifier:invalid_response) \u2014 superseded by the top-up pass below"
-    },
-    "topup_pass": {
-      "command": "AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_multi_agent.py --cases split_lock_race --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json --resume",
-      "captured_at": "2026-09-28T21:54:13.862999+00:00",
-      "wall_s": 167.0,
-      "stats": {
-        "runs_completed": 3,
-        "runs_skipped": 0,
         "runs_errored": 0
       },
-      "note": "checkpoint deleted pre-run so no pairs were marked completed; harness merge (merged = dict(prior.cases)) replaced split_lock_race only"
+      "note": "fresh 2026-12-29 prompt-iteration v3 both-arms same-session round-2 full-corpus pass; 0 resumed, 0 errored"
+    },
+    "single_pass_control": {
+      "command": "AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.py --cases all --force --eval-arm",
+      "captured_at": "2026-12-29T04:30:12.328506+00:00",
+      "wall_s": 125.4,
+      "cases": 24,
+      "errored": 0,
+      "floors_passed": true,
+      "model": "deepseek-v4.1-flash"
     }
   },
   "capture_authorization": "authorized operators only: captures read SSM credentials and call the live model on the capture box; CI never runs captures and contributors must not run them without operator authorization",
@@ -52,7 +56,8 @@
     "ruling": "eval-harness-fixes ruling 3",
     "kills_checked_min": 3,
     "full_subtle_coverage_required": true,
-    "r7_status": "inconclusive-pending-new-prompt-re-vet"
+    "r7_status": "inconclusive-pending-new-prompt-re-vet",
+    "fresh_status": "inconclusive-kills-checked-1-of-3"
   },
   "meta_invocations": [
     {
@@ -85,27 +90,30 @@
       ],
       "runs_per_case": 3,
       "runs_completed": 72,
-      "wall_s": 3266.8,
-      "model": "glm-5.3-flash",
-      "captured_at": "2026-09-28T21:49:21.181333+00:00"
-    },
-    {
-      "effort": "low",
-      "cases": [
-        "split_lock_race"
-      ],
-      "runs_per_case": 3,
-      "runs_completed": 3,
-      "wall_s": 167.0,
-      "model": "glm-5.3-flash",
-      "captured_at": "2026-09-28T21:54:13.862999+00:00"
+      "wall_s": 1287.1,
+      "model": "deepseek-v4.1-flash",
+      "corpus_fingerprint": "6a823e503469a08c53d77448c37acd29540d9af6166c32dbca2a352e551be4ba",
+      "request_shape_fingerprint": "0d9451455303d1241991726ba3d2ded04fbebc34085c36313e10f13e91a27856",
+      "read_timeout_s": 240,
+      "max_tokens": 32768,
+      "temperature": 0.2,
+      "prompt_shas": {
+        "specialist_correctness": "9a934a1fc7900f8c49c7eeb51055b6532cbee1a78a9847290ec7fe6421729dfe",
+        "specialist_security": "e72aeec2f4b1f0007be456fee1acc4ac03949dbd2a3ae7075a2f667dd4bc45ed",
+        "specialist_tests": "94303eb0218535a314a39f202b464fca0140a8d3591a54659722d955a6ddc532",
+        "verifier": "740cc8966b562be12c97e38564b61d88062400ef2e4023f3c041e7158b976295",
+        "synthesizer": "6b9469ebcb1a84337cb92f5a02fe3450b0642774969623c06e51d32757a4c2ae"
+      },
+      "fanout_concurrency": 3,
+      "captured_at": "2026-12-29T04:51:40.835772+00:00"
     }
   ],
   "windows_preserved_locally_untracked": [
-    "tests/model_evals/results/multi-run-20260928-pin-first-window-15-verifier-errors.json (pre-#138 first window: 15/72 verifier errors)",
-    "tests/model_evals/results/multi-run-20260928-window2-36runs-5errored.json (pre-#138 targeted re-run: 5/36)"
+    "tests/model_evals/results/multi-run-20260928-window1-15-verifier-errors.json (pre-#138 first window: 15/72 verifier errors)",
+    "tests/model_evals/results/multi-run-20260928-window2-36runs-5errored.json (pre-#138 targeted re-run: 5/36)",
+    "/tmp/opencode/prompt-iteration-v3-round1/ (prompt-iteration v3 round-1 raw both-arms pins + round-1 scored record)"
   ],
-  "note": "verifier format-fumble rate across windows: 15/72 -> 5/36 -> 1/72 (fixed by PR #138: fence-tolerant parse + one bounded re-ask) | related: pinned_outputs.json naive_aware_datetime retains a capture-time markdown fence (verifier fence-tolerant since #138; scored unaffected \u2014 see PR #139 body) | 2026-09-30 promotion: r7 record (wrongful 0, subtle 0, fidelity 0/0, floors 0, recall_d +0.0185); precision band resolved by T071 mechanics: mean(r6 0.0856, r7 0.1019) = 0.0937 >= 0.08; r6 retained as paired-round evidence (wrongful 1 vs prior-record 3, Mars same-or-better directive 2026-09-29) | kills_checked is capture-dependent by design: the kill gate checks only killed candidates that actually surfaced in the capture (multi_agent_scoring.py:258-260); r7 surfaced 1 and kept it correctly \u2014 0-wrongful is a deterministic bar, not a rate; discrimination evidence: r5-control killed 8 of 14 under unhardened prompts | superseded 2026-12-27 (ruling 3, eval-harness-fixes): the kill gate now requires kills_checked >= 3 AND full subtle coverage (subtle_checked == len(subtle_ids) * runs_per_case); capture-dependent kills_checked is no longer a valid pass basis \u2014 r7 is inconclusive pending the new-prompt re-vet",
+  "note": "fresh 2026-12-29 prompt-iteration v3 both-arms same-session evaluation on main 0c05f4a / deepseek-v4.1-flash (2 same-prompt rounds for T071 one-rerun band resolution, 0 errored all arms): round-2 single-pass control aggregate (13 seeded) recall 1.0, precision 0.8667, precision_adj 0.9286, accepted_additional 1, noise 1, fabricated 0; multi-agent round-2 24x3 72/72 runs, round-1 24x3 72/72 runs; t046 fresh (prior round-1 scored record, provenance guards enabled): recall_d 0.0 pass (both rounds 0.0); precision_p round-2 0.07638888888888888 / round-1 0.07986111111111112, mean 0.078125 \u2014 below legacy T071 rerun pass threshold 0.08 by 0.0019 -> precision verdict fail, but precision delta positive vs fresh control both rounds (huge improvement over #222's -0.0243); wrongful_kills 0 but inconclusive (kills_checked 1 < 3, subtle 6/6; the one kill was a clean-case escaped_like_pattern candidate safely refuted); synth_fidelity pass (dropped 0 / invented 0); floors pass (fabricated 0); effort needs-mars-ruling. Report-only: clean_findings_per_run 0.5333, decoy_proposed 0, decoy_survived 0, kills_on_clean 1, kill_rate_clean 0.1111, severity_inflation_medium_to_high 23, severity_flip_rate 0.2222. Traps generator-avoidance 12/12 (decoys never proposed all 4). Mars ruling 2026-12-29: accept non-inferiority/positive precision improvement and promote re-vet PR with precision legacy-band miss and kill-gate inconclusive recorded as ruled residuals. Prompt SHAs: specialist_correctness 9a934a1f, specialist_security e72aeec2, specialist_tests 94303eb0, verifier 740cc896, synthesizer 6b9469eb. Fresh artifacts backup: /tmp/opencode/prompt-iteration-v3-round1 and /tmp/opencode/prompt-iteration-20261228.",
   "verification_mode": "manual-only: recompute sha256 on the capture box against pin.sha256 \u2014 the artifact is intentionally outside CI reach; no automated check exists",
   "rebaseline_aggregate_scope": "results/baseline.json aggregate intentionally covers the original 13-case set; the 11 corpus additions since then have single-case pins in pinned_outputs.json but no baseline aggregate rows \u2014 extending the aggregate is future capture work"
 }
