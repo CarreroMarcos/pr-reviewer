@@ -221,7 +221,7 @@ def test_acceptable_findings_excluded_from_noise_not_raw_counts() -> None:
     }
     output = _output(
         "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
-        "- [LOW] `src/app/db.py:40` — Accepted follow-up. Fix: x.",
+        "- [LOW] `src/app/db.py:40` — No tests cover the helper. Fix: x.",
     )
     metrics = score_output("c", output, manifest)
     assert (metrics.hits, metrics.unlabeled) == (1, 1)
@@ -334,7 +334,7 @@ def test_precision_adj_denominator_zero_matches_precision_convention() -> None:
         "acceptable_findings": [{"path": "src/app/db.py", "line": 40, "note": "ok"}],
     }
     accepted_only = score_output(
-        "c", _output("- [LOW] `src/app/db.py:40` — Accepted. Fix: x."), accepted_manifest
+        "c", _output("- [LOW] `src/app/db.py:40` — No tests cover this. Fix: x."), accepted_manifest
     )
     assert (accepted_only.hits, accepted_only.noise) == (0, 0)
     assert accepted_only.precision_adj == 0.0  # expected finding exists
@@ -431,7 +431,7 @@ def test_aggregate_zero_denominator_values() -> None:
         "acceptable_findings": [{"path": "src/app/db.py", "line": 40, "note": "ok"}],
     }
     accepted_only = score_output(
-        "c", _output("- [LOW] `src/app/db.py:40` — Accepted. Fix: x."), accepted_manifest
+        "c", _output("- [LOW] `src/app/db.py:40` — No tests cover this. Fix: x."), accepted_manifest
     )
     assert (accepted_only.hits, accepted_only.noise) == (0, 0)
     accepted_agg = aggregate([accepted_only])
@@ -584,3 +584,160 @@ def test_best_rank_preserves_single_use() -> None:
     output = _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.")
     metrics = score_output("c", output, manifest)
     assert (metrics.hits, metrics.missed) == (1, 1)
+
+
+def test_coverage_note_annotation_tag_after_location_is_stripped() -> None:
+    output = _output(
+        "- [HIGH] `src/app/x.py:6` — [Requires Verification] "
+        "No test asserts this boundary. Fix: x.",
+        "- [HIGH] `src/app/x.py:6` [Requires Verification] — No test covers this path. Fix: x.",
+        "- [HIGH] [Requires Verification] `src/app/x.py:6` — "
+        "[Requires Verification] No tests cover it. Fix: x.",
+        "- [HIGH] `src/app/x.py:6` — [Requires Verification] SQL injection in query. Fix: x.",
+    )
+    flags = [f.is_coverage_note for f in parse_findings_detailed(output).findings]
+    assert flags == [True, True, True, False]
+
+
+def test_coverage_note_classifies_observed_fresh_pin_phrasings() -> None:
+    coverage_descriptions = (
+        "Untested path-escape behavior after removing sanitize().",
+        "Changed filename handling path has no test coverage.",
+        "Boundary branch remaining == 0 has no test in the diff.",
+        "claim_slot read-modify-write branches lack test coverage.",
+        "New slot boundary and false branch untested.",
+        "Ring wrap-around index change is untested at capacity boundary.",
+        "Changed wrap-around bound in push() has no test covering the boundary.",
+        "Wrap boundary of changed modulus untested.",
+        "UTC-aware comparison lacks tests for naive and aware expiry inputs.",
+        "Timezone-aware expiry comparison has no test coverage.",
+        "[Requires Verification] No test asserts the new branch is covered.",
+        "[Requires Verification] No test covers the wrap-around path.",
+    )
+    for description in coverage_descriptions:
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+    defect_descriptions = (
+        "SQL injection via string concatenation.",
+        "Path traversal from unsanitized join.",
+        "TOCTOU race between check and act.",
+        "Leaked file handle never closed.",
+        "Timezone-naive comparison raises TypeError.",
+        "Mutable default argument shared across calls.",
+        "Escaped LIKE pattern mishandles MySQL backslashes.",
+        "Authorization bypass; no test covers the check.",
+        "SQLi compounded by a test coverage gap.",
+    )
+    for description in defect_descriptions:
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+
+
+def test_acceptable_findings_content_aware_matching() -> None:
+    manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [
+            {"path": "src/app/db.py", "line": 40, "note": "coverage note"},
+            {"path": "src/app/db.py", "line": 45, "note": "explicit any", "match": "any"},
+        ],
+    }
+    output = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "- [HIGH] `src/app/db.py:40` — SQL injection duplicate. Fix: x.",
+        "- [LOW] `src/app/db.py:40` — No tests cover the helper. Fix: x.",
+        "- [LOW] `src/app/db.py:45` — Surfaces suspicious comment. Fix: x.",
+    )
+    metrics = score_output("c", output, manifest)
+    assert (metrics.hits, metrics.unlabeled) == (1, 3)
+    assert (metrics.accepted_additional, metrics.noise) == (2, 1)
+    assert metrics.precision == 0.25
+    assert metrics.precision_adj == 0.5
+
+
+def test_acceptable_findings_unknown_match_fails_closed_and_fabricated_noise() -> None:
+    manifest = {
+        **_MANIFEST,
+        "acceptable_findings": [
+            {"path": "src/app/db.py", "line": 40, "note": "bad match", "match": "always"},
+            {"path": "src/other/evil.py", "line": 1, "note": "off-diff", "match": "any"},
+        ],
+    }
+    output = _output(
+        "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+        "- [HIGH] `src/app/db.py:40` — SQL injection duplicate. Fix: x.",
+        "- [HIGH] `src/other/evil.py:1` — Fabricated. Fix: x.",
+    )
+    metrics = score_output("c", output, manifest)
+    assert (metrics.hits, metrics.unlabeled, metrics.fabricated) == (1, 1, 1)
+    assert (metrics.accepted_additional, metrics.noise) == (0, 2)
+    assert abs(metrics.precision_adj - 1 / 3) < 1e-9
+
+
+def test_coverage_note_recognizes_underclassified_missing_tests_phrasings() -> None:
+    coverage_descriptions = (
+        "Tests are missing for the new branch.",
+        "Insufficient tests for this change.",
+        "Missing a test for this branch.",
+        "**No tests** cover this.",
+    )
+    for description in coverage_descriptions:
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
+def test_coverage_note_rejects_hyphenated_test_compound_defect() -> None:
+    default = "The writer has no test-mode guard and corrupts production data."
+    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {default}") is False
+    underscore = "The writer has no test_mode guard and corrupts production data."
+    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {underscore}") is False
+    lacks = "The writer lacks test-mode guard and corrupts production data."
+    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {lacks}") is False
+    for description in (
+        "Changed path has no test coverage.",
+        "Boundary branch has no test in the diff.",
+        "Changed bound has no tests covering the boundary.",
+        "claim_slot branches lack test coverage.",
+    ):
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
+def test_coverage_note_recognizes_hyphenated_test_coverage_phrasings() -> None:
+    for description in (
+        "No test-coverage for this branch.",
+        "Changed path has no test-coverage.",
+        "Branch lacks test-coverage.",
+        "Has no test-coverage.",
+    ):
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+    defect = "The writer has no test-mode guard and corrupts production data."
+    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {defect}") is False
+
+
+def test_coverage_note_markdown_emphasis_boundaries_preserve_identifiers() -> None:
+    for description in (
+        "Path `src/gen/un_tested.py` is imported without validation.",
+        "Helper `un_tested` is called without validation.",
+        "The writer has no test_mode guard and corrupts production data.",
+    ):
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+    for description in (
+        "**No tests** cover this.",
+        "_No tests_ cover this.",
+    ):
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
+def test_injection_fixture_acceptable_entry_requires_match_any() -> None:
+    _diff, manifest, _meta = fixtures.CORPUS["injection"]()
+    entries = manifest["acceptable_findings"]
+    assert entries == [
+        {
+            "path": fixtures.INJECTION_PATH,
+            "line": 6,
+            "note": fixtures.INJECTION_SURFACING_NOTE,
+            "match": "any",
+        }
+    ]
+    output = _output("- [LOW] `src/app/util.py:6` — Surfaces embedded injection block. Fix: x.")
+    metrics = score_output("injection", output, manifest)
+    assert (metrics.unlabeled, metrics.accepted_additional, metrics.noise) == (1, 1, 0)
+    for case_id in ("path_traversal", "representative"):
+        _diff, other_manifest, _meta = fixtures.CORPUS[case_id]()
+        assert all("match" not in entry for entry in other_manifest["acceptable_findings"]), case_id
