@@ -635,31 +635,37 @@ def test_non_default_empty_expected_capture_floor_fail(tmp_path, monkeypatch, ca
 def test_corpus_selector_zero_scorable_quality_gate_differs_from_holdout(
     tmp_path, monkeypatch, capsys
 ):
-    """`corpus` is a default scoring selector: an empty scored selection
-    still gets the ordinary quality-floor refusal without the non-default
-    `no scorable captured cases` violation, while `holdout` appends it."""
+    """Default scoring selectors (omitted/`all`/`seeded`/`corpus`) get the
+    ordinary quality-floor refusal without the non-default `no scorable
+    captured cases` violation; `holdout` appends it."""
     monkeypatch.setattr(capture, "_select_cases", lambda selector: ["injection"])
+    monkeypatch.setattr(fixtures, "CORPUS", {"injection": fixtures.CORPUS["injection"]})
     monkeypatch.setattr(capture, "floor_violations", lambda aggregate: ["forced floor"])
     _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
-    out_corpus = tmp_path / "pinned_corpus_empty.json"
-    results_corpus = tmp_path / "baseline_corpus_empty.json"
-    rc = capture.main(
-        [
-            "--cases",
-            "corpus",
-            "--eval-arm",
-            "--output",
-            str(out_corpus),
-            "--results",
-            str(results_corpus),
-        ]
-    )
-    assert rc == 1
-    assert out_corpus.exists()
-    assert not results_corpus.exists()
-    corpus_err = capsys.readouterr().err
-    assert "quality floors failed (forced floor)" in corpus_err
-    assert "no scorable captured cases" not in corpus_err
+    for extra, label in (
+        ([], "omitted"),
+        (["--cases", "all"], "all"),
+        (["--cases", "seeded"], "seeded"),
+        (["--cases", "corpus"], "corpus"),
+    ):
+        out = tmp_path / f"pinned_{label}_empty.json"
+        results = tmp_path / f"baseline_{label}_empty.json"
+        rc = capture.main(
+            [
+                *extra,
+                "--eval-arm",
+                "--output",
+                str(out),
+                "--results",
+                str(results),
+            ]
+        )
+        assert rc == 1, label
+        assert out.exists(), label
+        assert not results.exists(), label
+        err = capsys.readouterr().err
+        assert "quality floors failed (forced floor)" in err, label
+        assert "no scorable captured cases" not in err, label
 
     out_holdout = tmp_path / "pinned_holdout_empty.json"
     results_holdout = tmp_path / "baseline_holdout_empty.json"

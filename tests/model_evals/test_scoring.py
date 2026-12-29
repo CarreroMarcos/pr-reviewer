@@ -715,6 +715,11 @@ def test_coverage_note_rejects_hyphenated_test_compound_defect() -> None:
     lacks = "The writer lacks test-mode guard and corrupts production data."
     assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {lacks}") is False
     for description in (
+        "No test-mode guard corrupts production data.",
+        "No test_coverage guard corrupts production data.",
+    ):
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+    for description in (
         "Changed path has no test coverage.",
         "Boundary branch has no test in the diff.",
         "Changed bound has no tests covering the boundary.",
