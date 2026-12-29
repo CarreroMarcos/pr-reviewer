@@ -285,7 +285,7 @@ Prerequisites: `aws login` with the capture profile, and a local Ollama serving 
 
 ### Both-arms same-session protocol
 
-An evaluation pairs a fresh single-pass control arm and a fresh multi-agent treatment arm captured in the same session (same hydrated model/config/fixtures where feasible). Both arms must record identical `corpus_fingerprint`, `request_shape_fingerprint`, model, timeout, and (for multi-agent) prompts from the current working tree; the single-pass arm is the same-model control, not a stored baseline. GLM-era pins and the historical r7/r6 record are historical-only, not controls — never compare a fresh pin against them.
+An evaluation pairs a fresh single-pass control arm and a fresh multi-agent treatment arm captured in the same session (same hydrated model/config/fixtures where feasible). Both arms must record identical `corpus_fingerprint`, model, timeout (`read_timeout_s`), `max_tokens`, and `temperature`, and the multi-agent prompts must match the current working tree; each arm records its own `request_shape_fingerprint` (the single-pass and multi-agent request shapes differ; the fingerprints are per-arm informational metadata, not a cross-arm equality check). The single-pass arm is the same-model control, not a stored baseline. GLM-era pins and the historical r7/r6 record are historical-only, not controls — never compare a fresh pin against them.
 
 ### Single-pass capture (offline-scored in CI)
 
@@ -308,11 +308,11 @@ AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_m
 - `--force` clears the checkpoint so a later `--resume` cannot skip pairs missing from the fresh pin.
 - `--resume` refuses when prior pin provenance (`prompt_shas`, `model`, `fanout_concurrency`, `runs_per_case`, case set, `corpus_fingerprint`, `request_shape_fingerprint`, `read_timeout_s`) differs or is missing; additive case top-ups re-validate the prior invocation case lists against current fixture bytes. Record each invocation's full provenance (`model`, `corpus_fingerprint`, `request_shape_fingerprint`, `max_tokens`, `temperature`, `read_timeout_s`, `prompt_shas`, concurrency, runs/case, case list) in `meta.invocations`.
 - Confirm the hydrated model string and prompt hashes are the expected production ones before promoting a pin — there is no expected-model assertion in the harness (model drift is a named residual, not a CI failure).
-- Any prompt or fixture change requires a full re-capture and re-vet; `test_corpus_registry.py::test_trap_prompts_undegraded` stays expected red until the combined re-capture and trap re-vet land.
+- Any prompt or fixture change requires a full re-capture and re-vet; the fresh 2026-12-29 both-arms re-vet updated the prompt/vetting artifacts so `test_corpus_registry.py::test_trap_prompts_undegraded` is green (a later prompt/fixture change makes it red until the next combined re-capture and trap re-vet).
 
-### Prompt-pin / trap re-vet procedure (pending after the new-prompt capture)
+### Prompt-pin / trap re-vet procedure (fresh 2026-12-29 re-vet recorded)
 
-Re-capture and re-vet are required after any production prompt or fixture change; prompt changes merged in #212 leave `test_corpus_registry.py::test_trap_prompts_undegraded` red until this combined re-vet.
+Re-capture and re-vet are required after any production prompt or fixture change; the fresh 2026-12-29 both-arms same-session re-vet completed this for the #212 prompt changes and #215/#216 fixtures (`test_trap_prompts_undegraded` green).
 
 1. Capture the new single-pass and multi-agent pins with the final production prompts.
 2. Re-vet the verifier traps against the new prompts and record the vetting in `tests/model_evals/fixtures.py` (`TRAP_VETTING`) and `tests/model_evals/prompt_vetting_record.json` (source pin file/sha, canonical bound prompts).

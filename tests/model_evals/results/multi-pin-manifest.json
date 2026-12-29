@@ -1,49 +1,47 @@
 {
   "artifact": "tests/model_evals/pinned_multi_agent.json",
   "tracked": false,
-  "fixtures_commit": "8b11b53",
-  "pre_registration": "fixtures baseline 8b11b53 (eval-corpus lane A) merges before the new-prompt eval; a new-prompt re-vet must update prompt_vetting_record.json and fixtures._PROMPT_SHAS together",
-  "reason": "exceeds check-added-large-files --maxkb=512 (raw 4.9MB, gzip 966KB); capture-box artifact \u2014 this manifest is the durable in-repo pointer",
+  "fixtures_commit": "0c05f4a",
+  "pre_registration": "fresh 2026-12-29 both-arms same-session evaluation on main 0c05f4a under the DECISIONS 2026-12-28 pre-registered non-inferiority criterion vs the fresh same-model single-pass control; any prompt/fixture change must update prompt_vetting_record.json and fixtures._PROMPT_SHAS together via re-vet",
+  "reason": "exceeds check-added-large-files --maxkb=512 (raw 4.4MB); capture-box artifact \u2014 this manifest is the durable in-repo pointer",
   "artifact_location": {
     "machine": "mars-net",
     "relative_path": "tests/model_evals/pinned_multi_agent.json",
-    "retrieval": "recompute sha256 against pin.sha256 after retrieval; if the box is reaped, the pin is regenerable via reproduction.full_corpus_pass + topup_pass (nomic embedder required)"
+    "retrieval": "recompute sha256 against pin.sha256 after retrieval; if the box is reaped, the pin is regenerable via reproduction.full_corpus_pass and reproduction.single_pass_control (nomic embedder required)"
   },
   "pin": {
-    "sha256": "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9",
-    "bytes": 4687988,
+    "sha256": "e677894d8a0c21bcc3abe4f19eb340de6eff113924fd63a446a439b97463fec2",
+    "bytes": 4395560,
     "corpus": "24 cases x 3 runs (multi-agent, FANOUT_CONCURRENCY=3)",
     "runs_total": 72,
     "runs_errored": 0,
-    "verified_by": "error summed over every run of every case in this exact artifact (r7 capture, 2026-09-30); r6/r7 attempt scorings preserved locally (t046-scoring-r6/r7-attempt.json)",
+    "verified_by": "error summed over every run of every case in this exact artifact (fresh 2026-12-29 capture, all 72 runs 0 errored)",
     "prior_record": {
-      "sha256": "63afe5e59f2658716d169876ce20d3793f3bb94768c43ef80e8696be46ed9015",
-      "bytes": 4769309,
-      "note": "63afe5e5 record pre-T072/T073; raw artifact intentionally untracked (4.7MB exceeds the repo large-file cap) \u2014 sha256/bytes above are the durable pointer; no durable raw copy exists (capture-box local backup /tmp/opencode, ephemeral by design)"
+      "sha256": "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9",
+      "bytes": 4687988,
+      "note": "prior r7 record (GLM-5.3-Flash, 2026-09-30); historical-only, not a control for the fresh 2026-12-29 deepseek-v4.1-flash evaluation \u2014 raw artifact intentionally untracked (4.7MB exceeds the repo large-file cap)"
     }
   },
   "reproduction": {
     "full_corpus_pass": {
       "command": "AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_multi_agent.py --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json --force",
-      "captured_at": "2026-09-28T21:49:21.181333+00:00",
-      "wall_s": 3266.8,
+      "captured_at": "2026-12-29T00:37:39.189898+00:00",
+      "wall_s": 1420.3,
       "stats": {
         "runs_completed": 72,
         "runs_skipped": 0,
-        "runs_errored": 1
-      },
-      "note": "single residual (split_lock_race#0, verifier:invalid_response) \u2014 superseded by the top-up pass below"
-    },
-    "topup_pass": {
-      "command": "AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_multi_agent.py --cases split_lock_race --runs 3 --checkpoint tests/model_evals/results/multi-checkpoint.json --resume",
-      "captured_at": "2026-09-28T21:54:13.862999+00:00",
-      "wall_s": 167.0,
-      "stats": {
-        "runs_completed": 3,
-        "runs_skipped": 0,
         "runs_errored": 0
       },
-      "note": "checkpoint deleted pre-run so no pairs were marked completed; harness merge (merged = dict(prior.cases)) replaced split_lock_race only"
+      "note": "fresh 2026-12-29 both-arms same-session full-corpus pass; 0 resumed, 0 errored"
+    },
+    "single_pass_control": {
+      "command": "AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture.py --cases all --force --eval-arm",
+      "captured_at": "2026-12-29T00:13:45.281750+00:00",
+      "wall_s": 126.1,
+      "cases": 24,
+      "errored": 0,
+      "floors_passed": true,
+      "model": "deepseek-v4.1-flash"
     }
   },
   "capture_authorization": "authorized operators only: captures read SSM credentials and call the live model on the capture box; CI never runs captures and contributors must not run them without operator authorization",
@@ -85,27 +83,28 @@
       ],
       "runs_per_case": 3,
       "runs_completed": 72,
-      "wall_s": 3266.8,
-      "model": "glm-5.3-flash",
-      "captured_at": "2026-09-28T21:49:21.181333+00:00"
-    },
-    {
-      "effort": "low",
-      "cases": [
-        "split_lock_race"
-      ],
-      "runs_per_case": 3,
-      "runs_completed": 3,
-      "wall_s": 167.0,
-      "model": "glm-5.3-flash",
-      "captured_at": "2026-09-28T21:54:13.862999+00:00"
+      "wall_s": 1420.3,
+      "model": "deepseek-v4.1-flash",
+      "captured_at": "2026-12-29T00:37:39.189785+00:00",
+      "corpus_fingerprint": "6a823e503469a08c53d77448c37acd29540d9af6166c32dbca2a352e551be4ba",
+      "request_shape_fingerprint": "0d9451455303d1241991726ba3d2ded04fbebc34085c36313e10f13e91a27856",
+      "read_timeout_s": 240,
+      "max_tokens": 32768,
+      "temperature": 0.2,
+      "prompt_shas": {
+        "specialist_correctness": "9024f56f635fe68b50dab9d51dcbf53fb16d59cada987a22cbe731ea77a97937",
+        "specialist_security": "2a5c93b836d31298efbf185c1e52f8f2095a9e989b2ffed12b92c82fa32b42f9",
+        "specialist_tests": "35f2116f89c1b51c0945a3e19d7aef897b657221fa7bb9264a597dfe12ac390e",
+        "verifier": "0efe2ac5b562452d2483068e00665ec270f2fa7a7330f7869f1d79672b7d17c7",
+        "synthesizer": "6b9469ebcb1a84337cb92f5a02fe3450b0642774969623c06e51d32757a4c2ae"
+      }
     }
   ],
   "windows_preserved_locally_untracked": [
     "tests/model_evals/results/multi-run-20260928-pin-first-window-15-verifier-errors.json (pre-#138 first window: 15/72 verifier errors)",
     "tests/model_evals/results/multi-run-20260928-window2-36runs-5errored.json (pre-#138 targeted re-run: 5/36)"
   ],
-  "note": "verifier format-fumble rate across windows: 15/72 -> 5/36 -> 1/72 (fixed by PR #138: fence-tolerant parse + one bounded re-ask) | related: pinned_outputs.json naive_aware_datetime retains a capture-time markdown fence (verifier fence-tolerant since #138; scored unaffected \u2014 see PR #139 body) | 2026-09-30 promotion: r7 record (wrongful 0, subtle 0, fidelity 0/0, floors 0, recall_d +0.0185); precision band resolved by T071 mechanics: mean(r6 0.0856, r7 0.1019) = 0.0937 >= 0.08; r6 retained as paired-round evidence (wrongful 1 vs prior-record 3, Mars same-or-better directive 2026-09-29) | kills_checked is capture-dependent by design: the kill gate checks only killed candidates that actually surfaced in the capture (multi_agent_scoring.py:258-260); r7 surfaced 1 and kept it correctly \u2014 0-wrongful is a deterministic bar, not a rate; discrimination evidence: r5-control killed 8 of 14 under unhardened prompts | superseded 2026-12-27 (ruling 3, eval-harness-fixes): the kill gate now requires kills_checked >= 3 AND full subtle coverage (subtle_checked == len(subtle_ids) * runs_per_case); capture-dependent kills_checked is no longer a valid pass basis \u2014 r7 is inconclusive pending the new-prompt re-vet",
+  "note": "fresh 2026-12-29 both-arms same-session evaluation on main 0c05f4a / deepseek-v4.1-flash (0 errored both arms): single-pass control 24 cases floors_passed=true, baseline aggregate 13 cases recall 1.0, precision 0.6842, precision_adj 0.7222 (accepted_additional 1, noise 5); multi-agent 24x3 72/72 runs; t046 fresh (no prior) verdicts recall pass (delta 0.0), precision fail (delta -0.024305555555555556 vs legacy T071 +0.08 band; pre-registered non-inferiority criterion measured precision delta -0.0243 vs the fresh control, control precision_adj 0.7222, and no numeric noise band was pre-registered -> needs-mars-ruling), wrongful_kills inconclusive (kills_checked 0 < 3, subtle_checked 6/6), synth_fidelity pass (dropped 0 / invented 0), floors pass (fabricated 0); report-only clean_findings_per_run 0.6667, decoy_proposed 0, decoy_survived 0, kills_on_clean 0, kill_rate_clean 0.0, severity_inflation_medium_to_high 16, severity_flip_rate 0.3889; traps generator-avoidance 12/12 (decoy never proposed for all 4); pin sha256 e677894d8a0c21bcc3abe4f19eb340de6eff113924fd63a446a439b97463fec2 bytes 4395560; prompt bindings recorded in prompt_vetting_record.json + fixtures._PROMPT_SHAS | historical r7 note: verifier format-fumble rate across windows: 15/72 -> 5/36 -> 1/72 (fixed by PR #138: fence-tolerant parse + one bounded re-ask) | related: pinned_outputs.json naive_aware_datetime retains a capture-time markdown fence (verifier fence-tolerant since #138; scored unaffected \u2014 see PR #139 body) | 2026-09-30 promotion: r7 record (wrongful 0, subtle 0, fidelity 0/0, floors 0, recall_d +0.0185); precision band resolved by T071 mechanics: mean(r6 0.0856, r7 0.1019) = 0.0937 >= 0.08; r6 retained as paired-round evidence (wrongful 1 vs prior-record 3, Mars same-or-better directive 2026-09-29) | kills_checked is capture-dependent by design: the kill gate checks only killed candidates that actually surfaced in the capture (multi_agent_scoring.py); r7 surfaced 1 and kept it correctly \u2014 0-wrongful is a deterministic bar, not a rate; discrimination evidence: r5-control killed 8 of 14 under unhardened prompts | superseded 2026-12-27 (ruling 3, eval-harness-fixes): the kill gate now requires kills_checked >= 3 AND full subtle coverage (subtle_checked == len(subtle_ids) * runs_per_case); capture-dependent kills_checked is no longer a valid pass basis \u2014 fresh 2026-12-29 re-vet kills_checked 0 is inconclusive",
   "verification_mode": "manual-only: recompute sha256 on the capture box against pin.sha256 \u2014 the artifact is intentionally outside CI reach; no automated check exists",
   "rebaseline_aggregate_scope": "results/baseline.json aggregate intentionally covers the original 13-case set; the 11 corpus additions since then have single-case pins in pinned_outputs.json but no baseline aggregate rows \u2014 extending the aggregate is future capture work"
 }

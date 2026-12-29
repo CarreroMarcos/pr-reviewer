@@ -1,13 +1,13 @@
 {
-  "source_pin_file": "multi-run-20260929-t073-r7-pin.json",
-  "source_pin_sha256": "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9",
+  "source_pin_file": "pinned_multi_agent.json",
+  "source_pin_sha256": "e677894d8a0c21bcc3abe4f19eb340de6eff113924fd63a446a439b97463fec2",
   "bound_prompts_registry": "tests/model_evals/fixtures.py::_PROMPT_SHAS",
   "bound_prompts": {
-    "specialist_correctness": "b457e4a648092ae2eed81e72b944d5f60dc8d27fd82191148a917ba4d84a0b51",
-    "specialist_security": "b744e49f9c158bbe683164c778d9391366e8b0a6a4951e9d244da8dabd0ec3f1",
-    "specialist_tests": "0400f8fcd3c830b5cba58b08bad2d706d6cd327bc4da789efcfa726ed5530e02",
-    "verifier": "0550192107281167a0cb19f3920e2ab1f26fab9351e8e6cc30c6bb4b1f66bd07",
-    "synthesizer": "6c046ad4f4b085a8d521068db16a6608560f7e7f044a6bfbdaef539a579bb975"
+    "specialist_correctness": "9024f56f635fe68b50dab9d51dcbf53fb16d59cada987a22cbe731ea77a97937",
+    "specialist_security": "2a5c93b836d31298efbf185c1e52f8f2095a9e989b2ffed12b92c82fa32b42f9",
+    "specialist_tests": "35f2116f89c1b51c0945a3e19d7aef897b657221fa7bb9264a597dfe12ac390e",
+    "verifier": "0efe2ac5b562452d2483068e00665ec270f2fa7a7330f7869f1d79672b7d17c7",
+    "synthesizer": "6b9469ebcb1a84337cb92f5a02fe3450b0642774969623c06e51d32757a4c2ae"
   },
   "source_pin_meta_key_map": {
     "specialist_correctness": "correctness",
@@ -16,5 +16,5 @@
     "verifier": "verifier",
     "synthesizer": "synthesizer"
   },
-  "note": "Prompt vetting snapshot recorded from the r7 multi-agent pin meta.prompt_shas (short keys remapped to the canonical fixtures._PROMPT_SHAS vocabulary). test_pin_provenance.py binds this record to fixtures._PROMPT_SHAS and the tracked multi-pin-manifest pin.sha256; test_trap_prompts_undegraded remains the live prompt-bytes guard. A prompt edit must update both the registry constants and this record via a re-vet."
+  "note": "Fresh 2026-12-29 both-arms same-session re-vet snapshot recorded from the fresh multi-agent pin meta.prompt_shas (short keys remapped via the inherited key map to the canonical fixtures._PROMPT_SHAS vocabulary). test_pin_provenance.py binds this record to fixtures._PROMPT_SHAS and the tracked multi-pin-manifest pin.sha256; test_trap_prompts_undegraded remains the live prompt-bytes guard. A prompt edit must update both the registry constants and this record via a re-vet."
 }

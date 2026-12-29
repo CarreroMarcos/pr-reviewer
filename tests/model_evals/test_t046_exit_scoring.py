@@ -1070,12 +1070,14 @@ def test_t046_scoring_artifact_matches_result_schema():
     artifact_path = t046._ROOT / "tests" / "model_evals" / "results" / "t046-scoring.json"
     artifact = json.loads(artifact_path.read_text())
     pin, base = _fixture_pin()
-    synthetic = t046.build_result(
-        pin,
-        base,
-        prior_rounds=[_prior(0.0, 0.10, provenance=_provenance())],
-        prior_round_inputs=[{"path": "p.json", "sha256": "abc"}],
-    )
+    # The checked-in artifact is a fresh single-round report (no prior
+    # round). Build the synthetic in the same shape so any new/missing
+    # artifact key — including the prior-round provenance fields — is
+    # still caught; multi-round schema tests live elsewhere.
+    assert artifact["inputs"]["prior_rounds"] == 0
+    assert artifact["inputs"]["prior_round_inputs"] == []
+    synthetic = t046.build_result(pin, base)
+    assert synthetic["inputs"]["prior_round_inputs"] == []
     synthetic_paths = _key_paths(synthetic)
     artifact_paths = _key_paths(artifact)
     only_artifact = artifact_paths - synthetic_paths
@@ -1089,13 +1091,13 @@ def test_t046_scoring_artifact_matches_result_schema():
 
 
 # Pinned raw per-round measurements — the only values that may move when
-# the historical artifact is legitimately regenerated (on fixture/scoring
-# changes). Each list is ordered [current r7 round, r6 prior round]:
-# `components[0]` is emitted as `metrics.recall_d` / `precision_p`, and
-# `components[1]` as `inputs.d2_p2`.
+# the fresh/historical artifact is legitimately regenerated (on fixture,
+# scoring, or capture changes). This fresh 2026-12-29 artifact has one
+# measured round (no prior round): `components[0]` is emitted as
+# `metrics.recall_d` / `precision_p`.
 EXPECTED_T046_ROUND_COMPONENTS = {
-    "recall": [0.05555555555555555, 0.05555555555555555],
-    "precision": [0.1296296296296296, 0.08564814814814814],
+    "recall": [0.0],
+    "precision": [-0.024305555555555556],
 }
 
 # Pinned non-band metrics. The derived band aggregation (means, verdicts,
@@ -1105,19 +1107,19 @@ EXPECTED_T046_ROUND_COMPONENTS = {
 EXPECTED_T046_METRICS = {
     "wrongful_kills": 0,
     "subtle_violations": 0,
-    "kills_checked": 1,
+    "kills_checked": 0,
     "subtle_checked": 6,
     "subtle_expected": 6,
     "dropped": 0,
     "invented": 0,
     "fabricated": 0,
-    "clean_findings_per_run": 1.0,
+    "clean_findings_per_run": 0.6666666666666666,
     "decoy_proposed": 0,
     "decoy_survived": 0,
-    "kills_on_clean": 1,
-    "kill_rate_clean": 0.0625,
-    "severity_inflation_medium_to_high": 23,
-    "severity_flip_rate": 0.29411764705882354,
+    "kills_on_clean": 0,
+    "kill_rate_clean": 0.0,
+    "severity_inflation_medium_to_high": 16,
+    "severity_flip_rate": 0.3888888888888889,
 }
 
 
@@ -1130,23 +1132,32 @@ def test_t046_scoring_artifact_numeric_metrics_pinned():
         "precision_p": EXPECTED_T046_ROUND_COMPONENTS["precision"][0],
     }
     assert artifact["metrics"] == expected_metrics
+    assert artifact["effort"] == "needs-mars-ruling"
+    assert artifact["verdicts"] == {
+        "recall": "pass",
+        "precision": "fail",
+        "wrongful_kills": "inconclusive",
+        "synth_fidelity": "pass",
+        "floors": "pass",
+    }
+    assert artifact["inputs"]["allow_unprovenanced_prior"] is False
+    assert artifact["inputs"]["allow_stale_provenance"] is False
 
     band = artifact["band_resolution"]
     assert band["components"] == EXPECTED_T046_ROUND_COMPONENTS
-    assert artifact["inputs"]["d2_p2"] == [
-        EXPECTED_T046_ROUND_COMPONENTS["recall"][1],
-        EXPECTED_T046_ROUND_COMPONENTS["precision"][1],
-    ]
-    # Derived: two-round T071 mechanic averages the raw round components.
+    assert artifact["inputs"]["prior_rounds"] == 0
+    assert artifact["inputs"]["prior_round_inputs"] == []
+    assert artifact["inputs"]["d2_p2"] is None
+    # Derived: single-round band resolution averages the raw round
+    # components and each gate resolves pass iff its mean clears the
+    # pre-registered threshold (mirrors multi_agent_scoring._resolve_gate:
+    # recall >= 0.0, precision >= 0.08).
     expected_means = {}
     for gate in ("recall", "precision"):
         components = EXPECTED_T046_ROUND_COMPONENTS[gate]
-        assert len(components) == 2
+        assert len(components) == 1
         expected_means[gate] = sum(components) / len(components)
         assert abs(band["means"][gate] - expected_means[gate]) <= 1e-9
-    # Derived: with two explicit same-state rounds, each gate resolves pass
-    # iff its mean clears the pre-registered rerun threshold (mirrors
-    # multi_agent_scoring._resolve_gate: recall >= 0.0, precision >= 0.08).
     thresholds = {"recall": 0.0, "precision": 0.08}
     expected_verdicts = {
         gate: ("pass" if expected_means[gate] >= thresholds[gate] else "fail")
@@ -1158,33 +1169,20 @@ def test_t046_scoring_artifact_numeric_metrics_pinned():
     assert artifact["verdicts"]["recall"] == expected_verdicts["recall"]
     assert artifact["verdicts"]["precision"] == expected_verdicts["precision"]
 
-    # When the capture-box pin + historical prior are present locally,
-    # prove the checked-in numbers reproduce byte-for-byte in value.
+    # When the fresh capture-box pins are present locally, prove the
+    # checked-in values reproduce exactly under the real provenance guard
+    # (no historical flags / prior rounds).
     pin_path = t046._ROOT / "tests" / "model_evals" / "pinned_multi_agent.json"
     base_path = t046._ROOT / "tests" / "model_evals" / "pinned_outputs.json"
-    prior_inputs = artifact["inputs"]["prior_round_inputs"]
-    prior_path = (
-        t046._ROOT / prior_inputs[0]["path"]
-        if prior_inputs and prior_inputs[0].get("path")
-        else None
-    )
-    if pin_path.exists() and base_path.exists() and prior_path and prior_path.exists():
+    if pin_path.exists() and base_path.exists():
         pin = json.loads(pin_path.read_text())
         base = json.loads(base_path.read_text())
-        prior = json.loads(prior_path.read_text())
-        rebuilt = t046.build_result(
-            pin,
-            base,
-            prior_rounds=[prior],
-            prior_round_inputs=prior_inputs,
-            allow_unprovenanced_prior=True,
-            allow_stale_provenance=True,
-        )
+        rebuilt = t046.build_result(pin, base)
         assert rebuilt["metrics"] == artifact["metrics"]
-        for key in ("components", "means", "verdicts"):
-            assert rebuilt["band_resolution"][key] == artifact["band_resolution"][key]
         assert rebuilt["band_resolution"] == artifact["band_resolution"]
         assert rebuilt["verdicts"] == artifact["verdicts"]
+        assert rebuilt["effort"] == artifact["effort"]
+        assert rebuilt["inputs"]["provenance"] == artifact["inputs"]["provenance"]
 
 
 # --- Review-3 edge branches ---------------------------------------------
