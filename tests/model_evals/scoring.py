@@ -120,24 +120,38 @@ _UPPERCASE_PATH_FILES = frozenset(
 # Two families, anchored to bullet descriptions so a defect description that
 # merely mentions tests incidentally (e.g. "SQLi compounded by a test coverage
 # gap") is not demoted:
-#   1. Lead-phrase coverage notes ("No tests cover...", "Missing tests...").
+#   1. Lead-phrase coverage notes ("No tests cover...", "Missing tests...",
+#      "Tests are missing...", "Insufficient tests...").
 #   2. Predicate coverage phrasing observed on the fresh pin: a leading
 #      "Untested ...", or a subject clause asserting missing coverage via
 #      "has no test(s)", "lacks (no) test(s)", or "is/are untested".
+# A trailing `-`/`_` compound continuation (e.g. "has no test-mode guard")
+# keeps the token part of a compound identifier/term, not a coverage claim.
 _COVERAGE_NOTE_RE = re.compile(
     r"(?:"
     r"^(?:"
-    r"(?:no|missing|without)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
-    r"|(?:lacks?|needs?)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"(?:no|missing|without)\s+(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_])"
+    r"|missing\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_])"
+    r"|insufficient\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b(?![\-_])"
+    r"|tests?\s+(?:are\s+)?missing\b(?![\-_])"
+    r"|(?:lacks?|needs?)\s+(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_])"
     r"|test coverage\b"
-    r"|add(?:ing|s)?\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"|add(?:ing|s)?\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_])"
     r")"
     r"|\buntested\b"
-    r"|\b(?:has|have|had)\s+no\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
-    r"|\b(?:lacks?|lacking)\s+(?:no\s+)?(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"|\b(?:has|have|had)\s+no\s+(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_])"
+    r"|\b(?:lacks?|lacking)\s+(?:no\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_])"
     r")",
     re.IGNORECASE,
 )
+# Markdown emphasis (`**No tests**`) must not hide coverage phrasing.
+_MARKDOWN_EMPHASIS_RE = re.compile(r"[*_]+")
 # Bracketed annotation tags (e.g. `[Requires Verification]`) and the leading
 # separators that may sit before/after them once a location is stripped.
 _ANNOTATION_TAG_RE = re.compile(r"^(?:\[[^\]]{1,40}\]\s*)+")
@@ -317,7 +331,8 @@ def _bullet_description(body: str) -> str:
 
 
 def _is_coverage_note(body: str) -> bool:
-    return _COVERAGE_NOTE_RE.search(_bullet_description(body)) is not None
+    description = _MARKDOWN_EMPHASIS_RE.sub("", _bullet_description(body))
+    return _COVERAGE_NOTE_RE.search(description) is not None
 
 
 def _referenced_lines(body: str) -> tuple[int, ...]:

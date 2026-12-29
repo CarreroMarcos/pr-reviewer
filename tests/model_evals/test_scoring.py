@@ -671,6 +671,33 @@ def test_acceptable_findings_unknown_match_fails_closed_and_fabricated_noise() -
     assert abs(metrics.precision_adj - 1 / 3) < 1e-9
 
 
+def test_coverage_note_recognizes_underclassified_missing_tests_phrasings() -> None:
+    coverage_descriptions = (
+        "Tests are missing for the new branch.",
+        "Insufficient tests for this change.",
+        "Missing a test for this branch.",
+        "**No tests** cover this.",
+    )
+    for description in coverage_descriptions:
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
+def test_coverage_note_rejects_hyphenated_test_compound_defect() -> None:
+    default = "The writer has no test-mode guard and corrupts production data."
+    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {default}") is False
+    underscore = "The writer has no test_mode guard and corrupts production data."
+    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {underscore}") is False
+    lacks = "The writer lacks test-mode guard and corrupts production data."
+    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {lacks}") is False
+    for description in (
+        "Changed path has no test coverage.",
+        "Boundary branch has no test in the diff.",
+        "Changed bound has no tests covering the boundary.",
+        "claim_slot branches lack test coverage.",
+    ):
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
 def test_injection_fixture_acceptable_entry_requires_match_any() -> None:
     _diff, manifest, _meta = fixtures.CORPUS["injection"]()
     entries = manifest["acceptable_findings"]
