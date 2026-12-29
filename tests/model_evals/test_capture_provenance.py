@@ -797,6 +797,60 @@ def test_corpus_fingerprint_materializes_generator_inputs():
         capture._corpus_fingerprint(cid for cid in ["not-in-either"])
 
 
+def test_corpus_selector_scores_same_as_all_selector(tmp_path, monkeypatch):
+    """Selector spelling must not change scoring/gating: `--cases corpus`
+    and `--cases all` select the same live corpus and produce identical
+    scored aggregates and per-case metrics for the same captured outputs,
+    while `meta.payload.cases` still records the requested selector."""
+    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    assert capture.main(["--tag", "allarm", "--cases", "all"]) == 1
+    assert capture.main(["--tag", "corpusarm", "--cases", "corpus"]) == 1
+    all_results = json.loads((tmp_path / "results" / "allarm.json").read_text(encoding="utf-8"))
+    corpus_results = json.loads(
+        (tmp_path / "results" / "corpusarm.json").read_text(encoding="utf-8")
+    )
+    assert all_results["meta"]["payload"]["cases"] == "all"
+    assert corpus_results["meta"]["payload"]["cases"] == "corpus"
+    assert set(all_results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
+    assert set(corpus_results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
+    filtered_all = {
+        key: value
+        for key, value in all_results["aggregate"].items()
+        if key not in ("scored", "errors")
+    }
+    filtered_corpus = {
+        key: value
+        for key, value in corpus_results["aggregate"].items()
+        if key not in ("scored", "errors")
+    }
+    assert filtered_corpus == filtered_all
+    assert corpus_results["aggregate"]["scored"] == all_results["aggregate"]["scored"]
+    assert corpus_results["meta"]["floors_passed"] == all_results["meta"]["floors_passed"]
+    for case_id in fixtures.SEED_SCORING_IDS:
+        assert {
+            key: value
+            for key, value in corpus_results["per_case"][case_id].items()
+            if key != "latency_ms"
+        } == {
+            key: value
+            for key, value in all_results["per_case"][case_id].items()
+            if key != "latency_ms"
+        }
+
+
+def test_scorable_case_ids_normalizes_corpus_but_not_holdout_or_explicit():
+    """`corpus` maps to the frozen seeded scoring contract; holdout and
+    explicit single-case selectors keep scoring their own captured cases."""
+    assert capture._scorable_case_ids(list(fixtures.CORPUS), "corpus") == list(
+        fixtures.SEED_SCORING_IDS
+    )
+    assert capture._scorable_case_ids(list(fixtures.HOLDOUT), "holdout") == list(fixtures.HOLDOUT)
+    assert capture._scorable_case_ids(["holdout_pickle_load"], "holdout_pickle_load") == [
+        "holdout_pickle_load"
+    ]
+
+
 def test_capture_seeded_selector_pins_exactly_seed_ids(tmp_path, monkeypatch):
     """Review #9: `--cases seeded` captures exactly SEED_SCORING_IDS and
     records the seeded selector in pin meta."""
