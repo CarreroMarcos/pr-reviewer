@@ -13,7 +13,13 @@ Usage (after `aws login` + exported creds)::
 
     python tests/model_evals/capture.py [--force]
     python tests/model_evals/capture.py --tag NAME --cases seeded [--force]
+    python tests/model_evals/capture.py --cases holdout --eval-arm
     python tests/model_evals/capture.py --rescore [--force]
+
+`--cases` selects `all` (default corpus), `seeded`, a named registry
+(e.g. `holdout`), or one explicit case id; ids resolve through
+`fixtures.resolve` so holdout cases are reachable and unknown ids are
+refused clearly.
 
 Refuses to overwrite existing outputs unless `--force`. One mint of AWS
 creds (SSM read ONCE per process via `harness_creds.read_ssm`); no retry
@@ -26,9 +32,21 @@ fail the quality floors mechanically (no silent partial pin); total
 failures (SSM/creds) still raise before the loop with nothing written —
 and a run where EVERY case fails writes nothing at all (vacuous-pin
 guard). A capture that finishes with any errored case still writes the
-pin for diagnostics and exits non-zero. Variant (`--tag`) runs record
-errors without an `output` key (its aggregate counts errors separately);
-per-case `latency_ms` and run latency stats land in the results file.
+pin for diagnostics with `meta.floors_passed=false` and no baseline
+(even when quality floors also failed) and exits non-zero.
+`--timeout-s` defaults to the production `llm._read_timeout_s()`
+resolution (explicit override kept). Quality-only floor failures refuse
+the pin by default; `--eval-arm` still writes the pin with
+`meta.floors_passed=false` (baseline skipped) and exits non-zero so an
+eval arm that misses a defect leaves raw evidence.
+Variant (`--tag`) runs write raw per-case evidence (`output`/`error`,
+`payload_sha256`) to `results/NAME-pin.json` and share the same
+`_scorable_case_ids` selection as baseline captures (default `all`/
+`seeded` score the frozen seeded vocabulary; explicit non-default
+selectors such as holdout score their captured scorable cases); variant
+errors are recorded without an `output` key in the results file (its
+aggregate counts errors separately). Per-case `latency_ms` and run
+latency stats land in the results file.
 `--rescore` deterministically rebuilds the baseline from an existing pin
 with no network/model calls, refusing pins with `error` entries, vacuous
 seed coverage, or quality-floor violations.
@@ -42,7 +60,7 @@ import hashlib
 import json
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -100,6 +118,115 @@ def request_shape_fingerprint(*, model: str, thinking: str, timeout_s: int) -> s
 QUALITY_FLOORS = {"recall_min": 1.0, "fabricated_max": 0, "unparsable_max": 5}
 
 
+def _resolve_case(case_id: str):
+    """Resolve one case builder through `fixtures.resolve`.
+
+    Resolves across the corpus and holdout registries (holdout ids are
+    reachable). Unregistered ids that exist only on a monkeypatched
+    `fixtures.CORPUS` attribute (the offline suite's stub-corpus seam) fall
+    back to that live mapping; everything else raises `UnknownCaseError`.
+    """
+    try:
+        return fixtures.resolve(case_id)
+    except fixtures.UnknownCaseError:
+        builder = fixtures.CORPUS.get(case_id)
+        if builder is None:
+            raise
+        return builder
+
+
+def _select_cases(selector: str) -> list[str]:
+    """Resolve a `--cases` selector to case ids.
+
+    Accepts `all` (live corpus), `seeded`, a named registry (`corpus`,
+    `holdout`), or one explicit case id resolved via `fixtures.resolve`.
+    """
+    if selector == "all":
+        return list(fixtures.CORPUS)
+    if selector == "seeded":
+        return list(fixtures.SEED_SCORING_IDS)
+    if selector in fixtures.REGISTRIES:
+        return list(fixtures.REGISTRIES[selector])
+    try:
+        _resolve_case(selector)
+    except fixtures.UnknownCaseError as exc:
+        raise SystemExit(f"unknown case id: {exc}") from None
+    return [selector]
+
+
+def _scorable_case_ids(case_ids: Iterable[str], selector: str | None) -> list[str]:
+    """Case ids scored for a capture/baseline under a `--cases` selector.
+
+    Default `all`/`seeded` captures keep the frozen seeded vocabulary
+    (`SEED_SCORING_IDS`), preserving the historical baseline contract.
+    Explicit non-default selections (e.g. `holdout` or one case id) score
+    the selected captured cases that carry ground-truth expectations, so a
+    holdout capture is gated on its own recall instead of passing vacuously
+    with zero scored cases.
+    """
+    if selector in (None, "all", "seeded"):
+        return list(fixtures.SEED_SCORING_IDS)
+    scored: list[str] = []
+    for case_id in case_ids:
+        if case_id in fixtures.SEED_SCORING_IDS:
+            scored.append(case_id)
+            continue
+        _diff, manifest, _meta = _resolve_case(case_id)()
+        if manifest.get("expected_findings"):
+            scored.append(case_id)
+    return scored
+
+
+def _corpus_fingerprint(case_ids: Iterable[str]) -> str:
+    """`fixtures.corpus_fingerprint`, with the stub-corpus seam fallback.
+
+    Registered ids use the shared fixture implementation verbatim. The
+    fallback is valid ONLY for stub-only id sets exposed through a
+    monkeypatched `fixtures.CORPUS` attribute (offline test seam): it hashes
+    those ids with the identical per-case payload-sha256 recipe. A mixed
+    registered + stub-only set refuses with a clear ValueError rather than
+    producing a fingerprint that silently mixes two provenance sources.
+    Unknown ids not present in either registry/stub corpus raise the
+    canonical `UnknownCaseError`.
+    """
+    ids = list(case_ids)
+    try:
+        return fixtures.corpus_fingerprint(ids)
+    except fixtures.UnknownCaseError:
+        pass
+    ordered = sorted(set(ids))
+    registered: list[str] = []
+    stub_only: list[str] = []
+    for case_id in ordered:
+        try:
+            fixtures.resolve(case_id)
+            registered.append(case_id)
+        except fixtures.UnknownCaseError:
+            if case_id in fixtures.CORPUS:
+                stub_only.append(case_id)
+            else:
+                # Re-raise canonical UnknownCaseError (known ids listed).
+                fixtures.corpus_fingerprint([case_id])
+                raise  # pragma: no cover — corpus_fingerprint always raises here
+    if registered and stub_only:
+        raise ValueError(
+            "corpus_fingerprint stub fallback cannot mix registered and stub-only ids "
+            f"(registered={registered}, stub_only={stub_only})"
+        )
+    digest = hashlib.sha256()
+    for case_id in stub_only:
+        diff_text, _manifest, meta = _resolve_case(case_id)()
+        payload = render_review_payload(
+            title=meta["title"],
+            body=meta["body"],
+            diff_text=diff_text,
+            prior_comment=meta.get("prior_comment", ""),
+        )
+        sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        digest.update(f"{case_id}:{sha}\n".encode())
+    return digest.hexdigest()
+
+
 def floor_violations(aggregate: dict) -> list[str]:
     """Return human-readable violations of QUALITY_FLOORS for an aggregate.
 
@@ -122,13 +249,14 @@ def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
     """Deterministically rebuild the scored baseline from an existing pin.
 
     No network/model access: pure `scoring.score_output`/`aggregate` over
-    the pin's seeded outputs plus fixture manifests, meta copied verbatim
-    so the offline drift guard (`baseline["meta"] == pinned["meta"]`)
-    still holds. Returns `(baseline, [])` or `(None, problems)` — refuses
+    the pin's outputs plus fixture manifests, meta copied verbatim so the
+    offline drift guard (`baseline["meta"] == pinned["meta"]`) still
+    holds. Returns `(baseline, [])` or `(None, problems)` — refuses
     non-object pin roots, pins with any `error` entry, malformed entries,
-    vacuous seed coverage (a `SEED_SCORING_IDS` case missing), or
-    recomputed metrics that violate `QUALITY_FLOORS` (rescore must never
-    launder a bad pin).
+    vacuous coverage of the selected scoring cases (the frozen seeded set
+    for default pins; the scorable selected cases for explicit non-default
+    selections such as holdout), or recomputed metrics that violate
+    `QUALITY_FLOORS` (rescore must never launder a bad pin).
     """
     if not isinstance(pin, Mapping):
         return None, ["pin root is not a JSON object"]
@@ -138,6 +266,20 @@ def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
     problems: list[str] = []
     if "meta" not in pin:
         problems.append("pin has no 'meta'")
+    pin_meta = pin.get("meta")
+    payload = pin_meta.get("payload") if isinstance(pin_meta, Mapping) else None
+    selector = payload.get("cases") if isinstance(payload, Mapping) else None
+    if selector is not None and not isinstance(selector, str):
+        return None, [f"pin meta payload.cases is not a string selector: {selector!r}"]
+    default_selection = selector in (None, "all", "seeded")
+    if default_selection:
+        scored_ids = list(fixtures.SEED_SCORING_IDS)
+    else:
+        try:
+            selected_ids = _select_cases(selector)
+        except SystemExit:
+            return None, [f"pin meta payload.cases is not a resolvable selector: {selector!r}"]
+        scored_ids = _scorable_case_ids(selected_ids, selector)
     errored = sorted(
         name for name, entry in cases.items() if isinstance(entry, dict) and "error" in entry
     )
@@ -150,17 +292,24 @@ def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
     )
     if malformed:
         problems.append(f"pin entries lack a string output: {malformed}")
-    missing_seeds = [cid for cid in fixtures.SEED_SCORING_IDS if cid not in cases]
-    if missing_seeds:
-        problems.append(f"pin is missing seeded cases: {missing_seeds} (vacuous seed coverage)")
+    missing_ids = [cid for cid in scored_ids if cid not in cases]
+    if default_selection:
+        if missing_ids:
+            problems.append(f"pin is missing seeded cases: {missing_ids} (vacuous seed coverage)")
+    elif not scored_ids:
+        problems.append(f"pin selection {selector!r} has no scorable cases (vacuous selection)")
+    elif missing_ids:
+        problems.append(f"pin is missing selected cases: {missing_ids}")
     if problems:
         return None, problems
     scored_metrics = [
-        scoring.score_output(cid, cases[cid]["output"], fixtures.CORPUS[cid]()[1])
-        for cid in fixtures.SEED_SCORING_IDS
+        scoring.score_output(cid, cases[cid]["output"], _resolve_case(cid)()[1])
+        for cid in scored_ids
     ]
     aggregate = scoring.aggregate(scored_metrics)
     violations = floor_violations(aggregate)
+    if isinstance(pin_meta, Mapping) and pin_meta.get("floors_passed") is False:
+        violations.append("pin records floors_passed=false")
     if violations:
         return None, [f"quality floors failed ({'; '.join(violations)})"]
     baseline = {
@@ -194,7 +343,7 @@ def _rescore_main(parser: argparse.ArgumentParser, args) -> int:
         return 1
     results_path.parent.mkdir(parents=True, exist_ok=True)
     results_path.write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
-    print(f"rescored {len(baseline['per_case'])} seeded cases -> {results_path}")
+    print(f"rescored {len(baseline['per_case'])} cases -> {results_path}")
     return 0
 
 
@@ -207,9 +356,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=None, help="override payload model (SSM default)")
     parser.add_argument("--temperature", type=float, default=TEMPERATURE, help="payload temp")
     parser.add_argument("--thinking", choices=("disabled", "enabled"), default="disabled")
-    parser.add_argument("--cases", choices=("all", "seeded"), default="all")
-    parser.add_argument("--timeout-s", type=int, default=60, help="HTTPS socket timeout")
-    parser.add_argument("--tag", default=None, help="write results/NAME.json, skip pinned file")
+    parser.add_argument(
+        "--cases",
+        default=None,
+        help="case selection: all | seeded | holdout | <case-id> (default: all)",
+    )
+    parser.add_argument(
+        "--timeout-s",
+        type=int,
+        default=None,
+        help="HTTPS socket timeout (default: production _read_timeout_s() resolution)",
+    )
+    parser.add_argument(
+        "--eval-arm",
+        action="store_true",
+        help="on floor failure still write the pin with meta.floors_passed=false (exits non-zero)",
+    )
+    parser.add_argument(
+        "--tag", default=None, help="write results/NAME.json + NAME-pin.json, skip pinned file"
+    )
     parser.add_argument(
         "--rescore",
         action="store_true",
@@ -226,15 +391,26 @@ def main(argv: list[str] | None = None) -> int:
     variant = args.tag is not None
     output_path = Path(args.output)
     results_path = EVAL_DIR / "results" / f"{args.tag}.json" if variant else Path(args.results)
+    variant_pin_path = results_path.with_name(f"{args.tag}-pin.json") if variant else None
     if variant:
-        if results_path.exists() and not args.force:
-            print(f"refusing to overwrite {results_path} (use --force)", file=sys.stderr)
+        if (results_path.exists() or variant_pin_path.exists()) and not args.force:
+            print(
+                f"refusing to overwrite {results_path} / {variant_pin_path} (use --force)",
+                file=sys.stderr,
+            )
             return 1
     elif (output_path.exists() or results_path.exists()) and not args.force:
         print(
             f"refusing to overwrite {output_path} / {results_path} (use --force)", file=sys.stderr
         )
         return 1
+    # Default (omitted --cases) is the live corpus; explicit selectors go
+    # through `_select_cases` (which also accepts `all`). The conditional
+    # keeps the default corpus selection visible to test_corpus_registry's
+    # AST guard while `selector` is the normalized label used below.
+    selector = args.cases if args.cases else "all"
+    wanted = _select_cases(args.cases) if args.cases else list(fixtures.CORPUS)
+    timeout_s = args.timeout_s if args.timeout_s is not None else llm._read_timeout_s()
     endpoint, api_key, ssm_model = _read_ssm()
     model = args.model or ssm_model
     system_prompt = PROMPT_PATH.read_text(encoding="utf-8")
@@ -247,13 +423,13 @@ def main(argv: list[str] | None = None) -> int:
         if (model.startswith("glm") and host in llm.GLM_ALLOWED_HOSTS)
         else "provider-default"
     )
-    wanted = list(fixtures.SEED_SCORING_IDS) if args.cases == "seeded" else list(fixtures.CORPUS)
     cases: dict[str, dict[str, str]] = {}
     manifests: dict[str, dict] = {}
     latencies: dict[str, int] = {}
+    payload_shas: dict[str, str] = {}
     run_start = time.perf_counter()
     for name in wanted:
-        diff_text, manifest, meta = fixtures.CORPUS[name]()
+        diff_text, manifest, meta = _resolve_case(name)()
         manifests[name] = manifest
         # Post the production payload shape (same builder the worker uses),
         # not bare diff text — the pin must score what production sends.
@@ -263,6 +439,7 @@ def main(argv: list[str] | None = None) -> int:
             diff_text=diff_text,
             prior_comment=meta["prior_comment"],
         )
+        payload_shas[name] = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
         print(f"capturing {name} ({len(payload_text)} input bytes) ...", flush=True)
         start = time.perf_counter()
         try:
@@ -273,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
                 system_prompt=system_prompt,
                 diff_text=payload_text,
                 thinking_enabled=args.thinking == "enabled",
-                read_timeout_s=args.timeout_s,
+                read_timeout_s=timeout_s,
                 allowed_hosts=None,
             )
             cases[name] = {"output": result.content}
@@ -314,7 +491,15 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
     wall_s = time.perf_counter() - run_start
-    scored = [name for name in fixtures.SEED_SCORING_IDS if "output" in cases.get(name, {})]
+    # Shared with non-variant baseline captures: default `all`/`seeded`
+    # variants score the frozen SEED_SCORING_IDS (historical aggregate
+    # semantics); explicit non-default selectors (e.g. holdout) score their
+    # captured scorable cases. Variant error entries omit `output` (counted
+    # separately in `errors`), so they are excluded here by the same filter
+    # that skips non-errored empty-output cases where applicable.
+    scored = [
+        name for name in _scorable_case_ids(wanted, selector) if "output" in cases.get(name, {})
+    ]
     scored_metrics = [
         scoring.score_output(name, cases[name]["output"], manifests[name]) for name in scored
     ]
@@ -336,19 +521,30 @@ def main(argv: list[str] | None = None) -> int:
         "errors": sum(1 for entry in cases.values() if "error" in entry),
     }
     lat_values = [latencies[name] for name in wanted]
+    quality_violations = floor_violations(aggregate)
+    if selector not in ("all", "seeded") and not scored:
+        quality_violations.append("no scorable captured cases")
+    errored_names = sorted(name for name in wanted if "error" in cases.get(name, {}))
+    completeness_violations = [f"errored cases: {errored_names}"] if errored_names else []
+    violations = quality_violations + completeness_violations
     meta = {
         "prompt_version": PROMPT_VERSION,
         "prompt_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
         "model": model,
+        "corpus_fingerprint": _corpus_fingerprint(wanted),
+        "temperature": llm.TEMPERATURE,
+        "max_tokens": llm.MAX_TOKENS,
+        "read_timeout_s": timeout_s,
         "payload": {
             "temperature": llm.TEMPERATURE,
             "thinking": thinking_effective,
-            "cases": args.cases,
-            "timeout_s": args.timeout_s,
+            "cases": selector,
+            "timeout_s": timeout_s,
         },
         "request_shape_fingerprint": request_shape_fingerprint(
-            model=model, thinking=args.thinking, timeout_s=args.timeout_s
+            model=model, thinking=args.thinking, timeout_s=timeout_s
         ),
+        "floors_passed": not violations,
         "latency_mean_ms": round(sum(lat_values) / len(lat_values), 1),
         "latency_max_ms": max(lat_values),
         "wall_s": round(wall_s, 1),
@@ -358,15 +554,66 @@ def main(argv: list[str] | None = None) -> int:
         results = {"meta": meta, "per_case": run_per_case, "aggregate": run_aggregate}
         results_path.parent.mkdir(parents=True, exist_ok=True)
         results_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        variant_cases: dict[str, dict] = {}
+        for name in wanted:
+            entry = cases[name]
+            record: dict = {"payload_sha256": payload_shas[name]}
+            record["output"] = entry.get("output", "")
+            if "error" in entry:
+                record["error"] = entry["error"]
+            variant_cases[name] = record
+        variant_pin = {"meta": meta, "cases": variant_cases}
+        variant_pin_path.write_text(json.dumps(variant_pin, indent=2) + "\n", encoding="utf-8")
         done = len(scored)
-        print(f"pinned {done}/{len(wanted)} cases, {n_err} errored -> {results_path}")
-        return 1 if n_err else 0
-    violations = floor_violations(aggregate)
-    if violations:
         print(
-            "pin refused: quality floors failed ("
+            f"pinned {done}/{len(wanted)} cases, {n_err} errored"
+            f" -> {results_path} + {variant_pin_path}"
+        )
+        if violations:
+            print(
+                "WARNING: variant floors failed ("
+                + "; ".join(violations)
+                + "); wrote evidence with floors_passed=false",
+                file=sys.stderr,
+            )
+        # Variant arms mirror --eval-arm exit semantics: evidence is always
+        # written, but any quality/completeness violation exits non-zero.
+        return 1 if violations else 0
+    if completeness_violations:
+        # Incomplete capture (with or without additional quality failure):
+        # keep record-and-continue diagnostics pin (no baseline promotion),
+        # mark floors_passed false, and exit non-zero even without --eval-arm.
+        pinned = {"meta": meta, "cases": cases}
+        output_path.write_text(json.dumps(pinned, indent=2) + "\n", encoding="utf-8")
+        print(
+            "WARNING: capture incomplete ("
             + "; ".join(violations)
-            + f"); floors: {QUALITY_FLOORS} — fix the prompt, or lower floors deliberately",
+            + "); wrote pin with floors_passed=false -> "
+            + f"{output_path} (baseline not written)",
+            file=sys.stderr,
+        )
+        total = len(cases)
+        print(
+            f"pinned {total}/{total} cases, {len(errored_names)} errored"
+            f" (floors_passed=false; baseline not written) -> {output_path}"
+        )
+        return 1
+    if quality_violations:
+        if not args.eval_arm:
+            print(
+                "pin refused: quality floors failed ("
+                + "; ".join(violations)
+                + f"); floors: {QUALITY_FLOORS} — fix the prompt, or lower floors deliberately",
+                file=sys.stderr,
+            )
+            return 1
+        pinned = {"meta": meta, "cases": cases}
+        output_path.write_text(json.dumps(pinned, indent=2) + "\n", encoding="utf-8")
+        print(
+            "WARNING: quality floors failed ("
+            + "; ".join(violations)
+            + "); wrote pin with floors_passed=false -> "
+            + f"{output_path} (baseline not written)",
             file=sys.stderr,
         )
         return 1

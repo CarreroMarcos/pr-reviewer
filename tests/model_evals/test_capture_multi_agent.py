@@ -11,9 +11,12 @@ import json
 import time
 import urllib.error
 
+import capture as single_capture
 import capture_multi_agent as cma
 import fixtures
+import pytest
 
+from common import llm
 from common.config import MultiAgentConfig
 from common.fanout import candidate_findings_block, wave_budget_ok
 from common.llm import ReviewResult
@@ -878,3 +881,301 @@ def test_ollama_embed_retry_logs_attempts(monkeypatch, capsys):
     assert "ollama embed retry 1/6" in err
     assert "URLError" in err
     assert "sleeping 2s" in err
+
+
+def test_capture_metas_share_corpus_fingerprint_and_request_provenance(tmp_path, monkeypatch):
+    """A2: single-pass and multi-agent capture record the same
+    corpus_fingerprint for the same case set (and it flips when the case
+    set changes), plus resolved config/request-shape fields."""
+    monkeypatch.delenv(llm.READ_TIMEOUT_ENV_VAR, raising=False)
+    hit = (
+        "## Findings\n\n- `src/app/db.py:14` [HIGH] SQL string building.\n\n"
+        "## Risk Notes\n\nNone.\n"
+    )
+    monkeypatch.setattr(single_capture, "_read_ssm", lambda: (ENDPOINT, API_KEY, MODEL))
+    monkeypatch.setattr(single_capture.llm, "review_diff", lambda **kw: ok_result(hit))
+    sp_out = tmp_path / "pinned.json"
+    sp_results = tmp_path / "baseline.json"
+    assert (
+        single_capture.main(
+            [
+                "--cases",
+                "representative",
+                "--output",
+                str(sp_out),
+                "--results",
+                str(sp_results),
+            ]
+        )
+        == 0
+    )
+    ma_out = tmp_path / "pinned_multi_agent.json"
+    ma_cp = tmp_path / "multi-checkpoint.json"
+    cma.main(
+        [
+            "--cases",
+            "representative",
+            "--runs",
+            "1",
+            "--output",
+            str(ma_out),
+            "--checkpoint",
+            str(ma_cp),
+        ],
+        _review_fn=ScriptedLegs(),
+        _embed_fn=stub_embed,
+        _creds=(API_KEY, MODEL, ENDPOINT),
+    )
+    sp_meta = json.loads(sp_out.read_text(encoding="utf-8"))["meta"]
+    ma_pin = json.loads(ma_out.read_text(encoding="utf-8"))
+    ma_meta = ma_pin["meta"]
+    expected_fp = fixtures.corpus_fingerprint(["representative"])
+    assert sp_meta["corpus_fingerprint"] == ma_meta["corpus_fingerprint"] == expected_fp
+    assert ma_meta["invocations"][-1]["corpus_fingerprint"] == expected_fp
+    timeout = llm._read_timeout_s()
+    assert timeout == llm.DEFAULT_READ_TIMEOUT_S
+    assert sp_meta["read_timeout_s"] == ma_meta["read_timeout_s"] == timeout
+    assert sp_meta["max_tokens"] == ma_meta["max_tokens"] == llm.MAX_TOKENS
+    assert sp_meta["temperature"] == ma_meta["temperature"] == llm.TEMPERATURE
+    assert sp_meta["model"] == MODEL
+    assert ma_meta["model"] == "stub"  # injected-cred stub label (existing contract)
+    assert sp_meta["request_shape_fingerprint"] == (
+        single_capture.request_shape_fingerprint(
+            model=MODEL, thinking="disabled", timeout_s=timeout
+        )
+    )
+    assert ma_meta["request_shape_fingerprint"] == (
+        single_capture.request_shape_fingerprint(
+            model="stub", thinking="enabled", timeout_s=timeout
+        )
+    )
+    assert (
+        ma_meta["invocations"][-1]["request_shape_fingerprint"]
+        == (ma_meta["request_shape_fingerprint"])
+    )
+
+    # Changing the case set flips the fingerprint (multi-agent arm).
+    ma_out2 = tmp_path / "pinned_multi_agent_tv.json"
+    ma_cp2 = tmp_path / "multi-checkpoint-tv.json"
+    cma.main(
+        [
+            "--cases",
+            "path_traversal",
+            "--runs",
+            "1",
+            "--output",
+            str(ma_out2),
+            "--checkpoint",
+            str(ma_cp2),
+        ],
+        _review_fn=ScriptedLegs(),
+        _embed_fn=stub_embed,
+        _creds=(API_KEY, MODEL, ENDPOINT),
+    )
+    ma_meta2 = json.loads(ma_out2.read_text(encoding="utf-8"))["meta"]
+    assert ma_meta2["corpus_fingerprint"] == fixtures.corpus_fingerprint(["path_traversal"])
+    assert ma_meta2["corpus_fingerprint"] != expected_fp
+
+
+def test_multi_agent_holdout_selection_and_unknown_refusal(tmp_path):
+    """D3: `--cases holdout` expands the holdout registry and explicit
+    holdout ids resolve through `fixtures.resolve`; unknown ids refused."""
+    output = tmp_path / "pinned_multi_agent.json"
+    checkpoint = tmp_path / "multi-checkpoint.json"
+    cma.main(
+        [
+            "--cases",
+            "holdout",
+            "--runs",
+            "1",
+            "--output",
+            str(output),
+            "--checkpoint",
+            str(checkpoint),
+        ],
+        _review_fn=ScriptedLegs(),
+        _embed_fn=stub_embed,
+        _creds=(API_KEY, MODEL, ENDPOINT),
+    )
+    pinned = json.loads(output.read_text(encoding="utf-8"))
+    assert set(pinned["cases"]) == set(fixtures.HOLDOUT)
+    assert pinned["meta"]["cases"] == list(fixtures.HOLDOUT)
+    assert pinned["meta"]["corpus_fingerprint"] == fixtures.corpus_fingerprint(fixtures.HOLDOUT)
+
+    explicit = tmp_path / "explicit.json"
+    explicit_cp = tmp_path / "explicit-checkpoint.json"
+    cma.main(
+        [
+            "--cases",
+            "holdout_pickle_load",
+            "--runs",
+            "1",
+            "--output",
+            str(explicit),
+            "--checkpoint",
+            str(explicit_cp),
+        ],
+        _review_fn=ScriptedLegs(),
+        _embed_fn=stub_embed,
+        _creds=(API_KEY, MODEL, ENDPOINT),
+    )
+    assert set(json.loads(explicit.read_text(encoding="utf-8"))["cases"]) == {"holdout_pickle_load"}
+
+    bad = tmp_path / "bad.json"
+    with pytest.raises(SystemExit, match="unknown cases"):
+        cma.main(
+            [
+                "--cases",
+                "no_such_case",
+                "--runs",
+                "1",
+                "--output",
+                str(bad),
+                "--checkpoint",
+                str(tmp_path / "bad-checkpoint.json"),
+            ],
+            _review_fn=ScriptedLegs(),
+            _embed_fn=stub_embed,
+            _creds=(API_KEY, MODEL, ENDPOINT),
+        )
+    assert not bad.exists()
+
+
+def test_multi_agent_corpus_registry_selector_resolves_full_corpus(tmp_path):
+    """Review #5 (3): multi-agent `--cases corpus` expands the corpus
+    registry token to the full live fixture set."""
+    output = tmp_path / "pinned_multi_agent_corpus.json"
+    checkpoint = tmp_path / "multi-corpus-checkpoint.json"
+    cma.main(
+        [
+            "--cases",
+            "corpus",
+            "--runs",
+            "1",
+            "--output",
+            str(output),
+            "--checkpoint",
+            str(checkpoint),
+        ],
+        _review_fn=ScriptedLegs(),
+        _embed_fn=stub_embed,
+        _creds=(API_KEY, MODEL, ENDPOINT),
+    )
+    pinned = json.loads(output.read_text(encoding="utf-8"))
+    assert set(pinned["cases"]) == set(fixtures.REGISTRIES["corpus"]) == set(fixtures.CORPUS)
+    assert pinned["meta"]["cases"] == list(fixtures.REGISTRIES["corpus"])
+    assert pinned["meta"]["corpus_fingerprint"] == fixtures.corpus_fingerprint(fixtures.CORPUS)
+
+
+def test_multi_agent_additive_batch_resume_main_end_to_end(tmp_path):
+    """Review #6 (2): end-to-end `main()` additive-batch resume succeeds,
+    skips already-checkpointed cases (review-call count), preserves prior
+    case records, and appends the new invocation provenance."""
+    calls: list[str] = []
+
+    def review_fn(**kwargs):
+        prompt = kwargs["system_prompt"]
+        calls.append(prompt)
+        if "<<<CANDIDATE_FINDINGS" in prompt:
+            candidates = cma.extract_candidates(prompt)
+            diff_text = kwargs.get("diff_text", "")
+            added = next(
+                (
+                    line[1:].strip()
+                    for line in diff_text.splitlines()
+                    if line.startswith("+") and not line.startswith("+++")
+                ),
+                "",
+            )
+            note = f"`{added}` reproduces the failure" if added else "`x` reproduces"
+            verified = [
+                {
+                    "candidate_id": c["candidate_id"],
+                    "file_path": c["file_path"],
+                    "line_start": c["line_start"],
+                    "line_end": c["line_end"],
+                    "title": c["title"],
+                    "description": c["description"],
+                    "suggested_fix": c["suggested_fix"],
+                    "severity": c["severity"],
+                    "category": c["category"],
+                    "verification_note": note,
+                }
+                for c in candidates
+            ]
+            return ok_result(json.dumps({"verified": verified, "killed": [], "escalated": []}))
+        if "# Synthesizer" in prompt:
+            return ok_result(ScriptedLegs.SYNTH_REPLY)
+        if "# Security Specialist" in prompt:
+            finding = wave_finding(category="security", severity="MEDIUM")
+        elif "# Tests Specialist" in prompt:
+            finding = wave_finding(category="tests")
+        else:
+            finding = wave_finding(category="correctness")
+        return ok_result(json.dumps({"findings": [finding]}))
+
+    output = tmp_path / "pinned_multi_agent.json"
+    checkpoint = tmp_path / "multi-checkpoint.json"
+    creds = (API_KEY, MODEL, ENDPOINT)
+
+    stats1 = cma.main(
+        [
+            "--cases",
+            "representative",
+            "--runs",
+            "1",
+            "--output",
+            str(output),
+            "--checkpoint",
+            str(checkpoint),
+        ],
+        _review_fn=review_fn,
+        _embed_fn=stub_embed,
+        _creds=creds,
+    )
+    assert stats1["runs_completed"] == 1
+    assert stats1["runs_errored"] == 0
+    assert calls
+    pinned1 = json.loads(output.read_text(encoding="utf-8"))
+    assert pinned1["meta"]["cases"] == ["representative"]
+    prior_rep_run = pinned1["cases"]["representative"]["runs"][0]
+
+    calls.clear()
+    stats2 = cma.main(
+        [
+            "--cases",
+            "representative",
+            "path_traversal",
+            "--runs",
+            "1",
+            "--resume",
+            "--output",
+            str(output),
+            "--checkpoint",
+            str(checkpoint),
+        ],
+        _review_fn=review_fn,
+        _embed_fn=stub_embed,
+        _creds=creds,
+    )
+    assert stats2["runs_completed"] == 1
+    assert stats2["runs_skipped"] == 1
+    assert stats2["runs_errored"] == 0
+    # Representative was skipped: no second-run prompt carries its diff path;
+    # the new batch's prompts are present and reference path_traversal's diff.
+    assert calls
+    assert all("src/app/db.py" not in prompt for prompt in calls)
+    assert any("src/app/files.py" in prompt for prompt in calls)
+
+    pinned2 = json.loads(output.read_text(encoding="utf-8"))
+    assert set(pinned2["cases"]) == {"representative", "path_traversal"}
+    assert pinned2["cases"]["representative"]["runs"][0] == prior_rep_run
+    assert len(pinned2["cases"]["path_traversal"]["runs"]) == 1
+    assert pinned2["meta"]["cases"] == ["representative", "path_traversal"]
+    assert [inv["cases"] for inv in pinned2["meta"]["invocations"]] == [
+        ["representative"],
+        ["representative", "path_traversal"],
+    ]
+    assert pinned2["meta"]["corpus_fingerprint"] == fixtures.corpus_fingerprint(
+        ["representative", "path_traversal"]
+    )
