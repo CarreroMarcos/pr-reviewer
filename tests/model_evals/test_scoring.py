@@ -729,10 +729,14 @@ def test_coverage_note_recognizes_hyphenated_test_coverage_phrasings() -> None:
         "Changed path has no test-coverage.",
         "Branch lacks test-coverage.",
         "Has no test-coverage.",
+        "The module has lacking tests for its parser branches.",
     ):
         assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
-    defect = "The writer has no test-mode guard and corrupts production data."
-    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {defect}") is False
+    for defect in (
+        "The writer has no test-mode guard and corrupts production data.",
+        "The writer has no test_coverage guard and corrupts production data.",
+    ):
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {defect}") is False, defect
 
 
 def test_coverage_note_markdown_emphasis_boundaries_preserve_identifiers() -> None:
