@@ -117,17 +117,31 @@ _UPPERCASE_PATH_FILES = frozenset(
 
 # Tests-coverage/annotation bullets (r7 adjudication) must not outrank the
 # actual defect bullet just because they sit closer to the expected line.
-# Anchored at the bullet description's lead phrase so a defect description
-# that merely mentions missing tests incidentally is not demoted.
+# Two families, anchored to bullet descriptions so a defect description that
+# merely mentions tests incidentally (e.g. "SQLi compounded by a test coverage
+# gap") is not demoted:
+#   1. Lead-phrase coverage notes ("No tests cover...", "Missing tests...").
+#   2. Predicate coverage phrasing observed on the fresh pin: a leading
+#      "Untested ...", or a subject clause asserting missing coverage via
+#      "has no test(s)", "lacks (no) test(s)", or "is/are untested".
 _COVERAGE_NOTE_RE = re.compile(
+    r"(?:"
     r"^(?:"
     r"(?:no|missing|without)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
     r"|(?:lacks?|needs?)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
     r"|test coverage\b"
     r"|add(?:ing|s)?\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r")"
+    r"|\buntested\b"
+    r"|\b(?:has|have|had)\s+no\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"|\b(?:lacks?|lacking)\s+(?:no\s+)?(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
     r")",
     re.IGNORECASE,
 )
+# Bracketed annotation tags (e.g. `[Requires Verification]`) and the leading
+# separators that may sit before/after them once a location is stripped.
+_ANNOTATION_TAG_RE = re.compile(r"^(?:\[[^\]]{1,40}\]\s*)+")
+_LEAD_SEPARATOR_RE = re.compile(r"^[\s\u2014\u2013\-:|,;]+")
 # In-body line references (`(line 8)`, `line 8`, `lines 8-10`): matching
 # may use them in addition to the primary anchor. Ranges are bounded so a
 # bogus range cannot explode into thousands of candidates.
@@ -276,11 +290,11 @@ def _loose_location(body: str) -> tuple[str, int] | None:
 
 
 def _bullet_description(body: str) -> str:
-    """Strip leading severity/location/separator markup from a bullet body."""
+    """Strip leading severity/location/separator/annotation markup from a body."""
     text = body.strip()
     text = re.sub(r"^(?:\[\s*(?:HIGH|MEDIUM|LOW)\s*\]\s*)+", "", text, flags=re.IGNORECASE)
     # Optional bracketed annotation tag(s) such as `[Requires Verification]`.
-    text = re.sub(r"^(?:\[[^\]]{1,40}\]\s*)+", "", text)
+    text = _ANNOTATION_TAG_RE.sub("", text)
     located = _LOCATION_RE.match(text)
     if located is not None:
         text = text[located.end() :]
@@ -292,11 +306,18 @@ def _bullet_description(body: str) -> str:
             loose = re.match(r"^([A-Za-z0-9_./-]+)\s*:\s*\d+(?:\s*-\s*\d+)?\s*", text)
             if loose is not None and _PATH_ONLY_RE.match(normalize_path(loose.group(1))):
                 text = text[loose.end() :]
-    return re.sub(r"^[\s\u2014\u2013\-:|,;]+", "", text)
+    text = _LEAD_SEPARATOR_RE.sub("", text)
+    # Annotation tags may also follow the location/separator (repeated forms
+    # included): strip tags and separators until the description stabilizes.
+    while True:
+        stripped = _LEAD_SEPARATOR_RE.sub("", _ANNOTATION_TAG_RE.sub("", text))
+        if stripped == text:
+            return text
+        text = stripped
 
 
 def _is_coverage_note(body: str) -> bool:
-    return _COVERAGE_NOTE_RE.match(_bullet_description(body)) is not None
+    return _COVERAGE_NOTE_RE.search(_bullet_description(body)) is not None
 
 
 def _referenced_lines(body: str) -> tuple[int, ...]:
@@ -398,11 +419,14 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
     diff's changed paths) vs `unlabeled` (in-diff but not a labeled line).
     Manifest `acceptable_findings` entries (exact normalized path + exact
     anchor line — no line window) mark an unmatched in-diff finding as
-    `accepted_additional`; it stays in the raw `unlabeled` count and raw
-    `precision` (`hits / findings_count`) but is excluded from `noise`,
-    which feeds `precision_adj = hits / (hits + noise)` with the same
-    zero-denominator convention as `precision` (`1.0` when no expected
-    findings, else `0.0`).
+    `accepted_additional` only when the bullet is content-eligible: it is a
+    coverage note (`is_coverage_note`) or the entry explicitly opts in with
+    `"match": "any"`. A non-coverage bullet at an accepted anchor stays
+    `noise`; any other `match` value fails closed. Accepted findings stay in
+    the raw `unlabeled` count and raw `precision` (`hits / findings_count`)
+    but are excluded from `noise`, which feeds
+    `precision_adj = hits / (hits + noise)` with the same zero-denominator
+    convention as `precision` (`1.0` when no expected findings, else `0.0`).
 
     `detected_hits`/`recall_detected` add loose (non-backticked) bullet
     locators on top of strict hits; strict `hits`/`recall` are unchanged.
@@ -414,10 +438,13 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
     """
     expected = manifest.get("expected_findings", [])
     changed = {normalize_path(path) for path in manifest.get("changed_paths", [])}
-    acceptable = {
-        (normalize_path(entry["path"]), int(entry["line"]))
-        for entry in manifest.get("acceptable_findings", [])
-    }
+    # Content-aware acceptable anchors: (path, line) -> explicit match-any opt-in.
+    # Any `match` value other than the literal "any" fails closed (coverage-only).
+    acceptable: dict[tuple[str, int], bool] = {}
+    for entry in manifest.get("acceptable_findings", []):
+        key = (normalize_path(entry["path"]), int(entry["line"]))
+        accepts_any = entry.get("match") == "any"
+        acceptable[key] = acceptable.get(key, False) or accepts_any
     parsed = parse_findings_detailed(output)
     found, unparsable, path_only = parsed.findings, parsed.unparsable, parsed.path_only
     loose = parsed.loose_findings
@@ -476,7 +503,8 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
             continue
         if candidate.path in changed:
             unlabeled += 1
-            if (candidate.path, candidate.line) in acceptable:
+            key = (candidate.path, candidate.line)
+            if key in acceptable and (candidate.is_coverage_note or acceptable[key]):
                 accepted_additional += 1
             else:
                 noise += 1
