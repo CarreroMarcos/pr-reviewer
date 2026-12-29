@@ -17,9 +17,11 @@ Usage (after `aws login` + exported creds)::
     python tests/model_evals/capture.py --rescore [--force]
 
 `--cases` selects `all` (default corpus), `seeded`, a named registry
-(e.g. `holdout`), or one explicit case id; ids resolve through
+(`corpus`, `holdout`), or one explicit case id; ids resolve through
 `fixtures.resolve` so holdout cases are reachable and unknown ids are
-refused clearly.
+refused clearly. Default-scoring selectors (`_DEFAULT_SCORING_SELECTORS`:
+omitted, `all`, `seeded`, `corpus`) all score the frozen
+`SEED_SCORING_IDS` vocabulary.
 
 Refuses to overwrite existing outputs unless `--force`. One mint of AWS
 creds (SSM read ONCE per process via `harness_creds.read_ssm`); no retry
@@ -366,7 +368,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--cases",
         default=None,
-        help="case selection: all | seeded | holdout | <case-id> (default: all)",
+        help="case selection: all | seeded | holdout | corpus | <case-id> "
+        "(default: all; corpus behaves as all)",
     )
     parser.add_argument(
         "--timeout-s",
@@ -498,12 +501,14 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
     wall_s = time.perf_counter() - run_start
-    # Shared with non-variant baseline captures: default `all`/`seeded`
-    # variants score the frozen SEED_SCORING_IDS (historical aggregate
-    # semantics); explicit non-default selectors (e.g. holdout) score their
-    # captured scorable cases. Variant error entries omit `output` (counted
-    # separately in `errors`), so they are excluded here by the same filter
-    # that skips non-errored empty-output cases where applicable.
+    # Shared with non-variant baseline captures: selectors in
+    # `_DEFAULT_SCORING_SELECTORS` (omitted, `all`, `seeded`, `corpus`) score
+    # the frozen SEED_SCORING_IDS (historical aggregate semantics), so
+    # spelling-equivalent corpus selection cannot change scoring; explicit
+    # non-default selectors (e.g. holdout) score their captured scorable
+    # cases. Variant error entries omit `output` (counted separately in
+    # `errors`), so they are excluded here by the same filter that skips
+    # non-errored empty-output cases where applicable.
     scored = [
         name for name in _scorable_case_ids(wanted, selector) if "output" in cases.get(name, {})
     ]
