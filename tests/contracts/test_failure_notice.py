@@ -323,6 +323,13 @@ def test_final_template_pluralizes_attempts():
     assert EXPECTED_FINAL_TEMPLATE.format(sha=SHA_B, attempts="1 attempt") in one
 
 
+def test_attempts_beyond_sha_is_the_only_other_variable():
+    """For a fixed phase+attempts, the SHA stays the only body variable."""
+    a2 = build_failure_notice(REPO, PR_NUMBER, SHA_A, attempts=3)
+    b2 = build_failure_notice(REPO, PR_NUMBER, SHA_B, attempts=3)
+    assert a2.replace(SHA_A, "") == b2.replace(SHA_B, "")
+
+
 def test_invalid_phase_and_attempts_rejected():
     """Strict input validation fail closed: a non-NoticePhase phase and a
     bad attempts value raise typed `NoticeError`, never interpolate."""

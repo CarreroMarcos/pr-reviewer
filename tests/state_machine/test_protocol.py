@@ -487,6 +487,21 @@ def test_superseded_event_leaves_record():
     assert sum(1 for entry in h.calls if entry[0] == "fence") == 1  # confirm fetch only
 
 
+def test_duplicate_delivery_after_finalize_republishes_same_comment():
+    """Mode 10 (protocol side): a duplicate delivery of an already-published
+    SHA arriving after finalize (lease released, ARCH §3.1) re-reviews and
+    PATCHes the SAME canonical comment — bounded duplicate LLM spend, no
+    second publication (ARCH §3.1: fencing prevents duplicate publication).
+    A duplicate arriving DURING a live lease is instead discarded
+    (test_claim_fails_on_live_lease_held)."""
+    h = Harness(live_shas=[SHA_B, SHA_B])
+    first = h.run(incoming_sha=SHA_B)
+    assert first.kind == OutcomeKind.PUBLISHED
+    second = h.run(incoming_sha=SHA_B, owner=GUID_2)
+    assert second.kind == OutcomeKind.PUBLISHED
+    assert h.table.items[PK]["comment_id"] == COMMENT_ID  # PATCH, never a second comment
+
+
 def test_claim_failure_after_concurrent_move_discards_stale():
     """Adversarial: a concurrent writer moves head+generation between establish
     and claim → the claim guard fails and the re-read shows moved → discard

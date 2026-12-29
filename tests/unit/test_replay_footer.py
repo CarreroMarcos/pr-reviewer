@@ -45,6 +45,15 @@ def test_footer_label_rendered_after_link(monkeypatch):
     assert out.count(REPLAY_FOOTER_MARK) == 1
 
 
+def test_footer_label_does_not_break_exactly_once(monkeypatch):
+    """The exactly-once anchor is the link alone: a re-publish of a body
+    whose footer already carries a label must not stack a second footer."""
+    monkeypatch.setenv("REPLAY_BASE_URL", BASE)
+    once = _with_replay_footer(BODY, pr_number=167, sha=SHA, label="single-pass · glm-5.3-flash")
+    twice = _with_replay_footer(once, pr_number=167, sha=SHA, label="single-pass · glm-5.3-flash")
+    assert twice == once
+
+
 def test_run_label_single_pass():
     assert _run_label([], "glm-5.3-flash") == "single-pass · glm-5.3-flash"
     assert (

@@ -403,6 +403,24 @@ def _event_reanchored_roundtrip(**extra):
     )
 
 
+def test_verification_done_carries_wave_survivors():
+    event = verification_done(
+        survived_n=2,
+        killed_n=1,
+        escalated_n=0,
+        wave_survivors=2,
+        latency_ms=5000,
+        tokens_in=200,
+        tokens_out=100,
+        verified=[],
+        killed=[],
+        escalated=[],
+    )
+    assert "wave_survivors" in event
+    assert isinstance(event["wave_survivors"], int)
+    assert event["wave_survivors"] == 2
+
+
 @pytest.mark.parametrize(
     ("builder", "field", "extra", "expected", "roundtrips"),
     [
@@ -421,7 +439,8 @@ def _event_reanchored_roundtrip(**extra):
 def test_coordinate_counts_default_and_round_trip(builder, field, extra, expected, roundtrips):
     event = builder(**extra)
     assert event[field] == expected
-    if "wave_survivors" in event:
+    if field == "coordinates_reanchored_n":
+        assert "wave_survivors" in event
         assert isinstance(event["wave_survivors"], int)
         assert event["wave_survivors"] == event["survived_n"]
     if roundtrips:
