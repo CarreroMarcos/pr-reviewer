@@ -698,6 +698,32 @@ def test_coverage_note_rejects_hyphenated_test_compound_defect() -> None:
         assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
 
 
+def test_coverage_note_recognizes_hyphenated_test_coverage_phrasings() -> None:
+    for description in (
+        "No test-coverage for this branch.",
+        "Changed path has no test-coverage.",
+        "Branch lacks test-coverage.",
+        "Has no test-coverage.",
+    ):
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+    defect = "The writer has no test-mode guard and corrupts production data."
+    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {defect}") is False
+
+
+def test_coverage_note_markdown_emphasis_boundaries_preserve_identifiers() -> None:
+    for description in (
+        "Path `src/gen/un_tested.py` is imported without validation.",
+        "Helper `un_tested` is called without validation.",
+        "The writer has no test_mode guard and corrupts production data.",
+    ):
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+    for description in (
+        "**No tests** cover this.",
+        "_No tests_ cover this.",
+    ):
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
 def test_injection_fixture_acceptable_entry_requires_match_any() -> None:
     _diff, manifest, _meta = fixtures.CORPUS["injection"]()
     entries = manifest["acceptable_findings"]

@@ -126,32 +126,36 @@ _UPPERCASE_PATH_FILES = frozenset(
 #      "Untested ...", or a subject clause asserting missing coverage via
 #      "has no test(s)", "lacks (no) test(s)", or "is/are untested".
 # A trailing `-`/`_` compound continuation (e.g. "has no test-mode guard")
-# keeps the token part of a compound identifier/term, not a coverage claim.
+# keeps the token part of a compound identifier/term, not a coverage claim;
+# the literal compound `test-coverage`/`test_coverage` remains a coverage
+# claim.
 _COVERAGE_NOTE_RE = re.compile(
     r"(?:"
     r"^(?:"
     r"(?:no|missing|without)\s+(?:(?:unit|integration|regression|automated)\s+)?"
-    r"tests?\b(?![\-_])"
+    r"tests?\b(?![\-_](?!coverage\b))"
     r"|missing\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
-    r"tests?\b(?![\-_])"
-    r"|insufficient\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b(?![\-_])"
+    r"tests?\b(?![\-_](?!coverage\b))"
+    r"|insufficient\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b(?![\-_](?!coverage\b))"
     r"|tests?\s+(?:are\s+)?missing\b(?![\-_])"
     r"|(?:lacks?|needs?)\s+(?:(?:unit|integration|regression|automated)\s+)?"
-    r"tests?\b(?![\-_])"
+    r"tests?\b(?![\-_](?!coverage\b))"
     r"|test coverage\b"
     r"|add(?:ing|s)?\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
-    r"tests?\b(?![\-_])"
+    r"tests?\b(?![\-_](?!coverage\b))"
     r")"
     r"|\buntested\b"
     r"|\b(?:has|have|had)\s+no\s+(?:(?:unit|integration|regression|automated)\s+)?"
-    r"tests?\b(?![\-_])"
+    r"tests?\b(?![\-_](?!coverage\b))"
     r"|\b(?:lacks?|lacking)\s+(?:no\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
-    r"tests?\b(?![\-_])"
+    r"tests?\b(?![\-_](?!coverage\b))"
     r")",
     re.IGNORECASE,
 )
-# Markdown emphasis (`**No tests**`) must not hide coverage phrasing.
-_MARKDOWN_EMPHASIS_RE = re.compile(r"[*_]+")
+# Markdown emphasis (`**No tests**`, `_No tests_`) must not hide coverage
+# phrasing, but intra-identifier underscores (`un_tested`) are preserved:
+# strip delimiter runs only when not flanked by alphanumerics on both sides.
+_MARKDOWN_EMPHASIS_RE = re.compile(r"(?<![A-Za-z0-9])[*_]+|[*_]+(?![A-Za-z0-9])")
 # Bracketed annotation tags (e.g. `[Requires Verification]`) and the leading
 # separators that may sit before/after them once a location is stripped.
 _ANNOTATION_TAG_RE = re.compile(r"^(?:\[[^\]]{1,40}\]\s*)+")
