@@ -795,3 +795,42 @@ def test_corpus_fingerprint_materializes_generator_inputs():
     assert capture._corpus_fingerprint(cid for cid in ids) == fixtures.corpus_fingerprint(ids)
     with pytest.raises(fixtures.UnknownCaseError):
         capture._corpus_fingerprint(cid for cid in ["not-in-either"])
+
+
+def test_capture_seeded_selector_pins_exactly_seed_ids(tmp_path, monkeypatch):
+    """Review #9: `--cases seeded` captures exactly SEED_SCORING_IDS and
+    records the seeded selector in pin meta."""
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    out = tmp_path / "pinned_seeded.json"
+    results = tmp_path / "baseline_seeded.json"
+    rc = capture.main(
+        [
+            "--cases",
+            "seeded",
+            "--eval-arm",
+            "--output",
+            str(out),
+            "--results",
+            str(results),
+        ]
+    )
+    assert rc == 1
+    pinned = json.loads(out.read_text(encoding="utf-8"))
+    assert set(pinned["cases"]) == set(fixtures.SEED_SCORING_IDS)
+    assert pinned["meta"]["payload"]["cases"] == "seeded"
+    assert not results.exists()
+
+
+def test_variant_seeded_selector_scores_exactly_seed_ids(tmp_path, monkeypatch):
+    """Review #9: variant `--tag ... --cases seeded` scores exactly the
+    frozen seeded ids in both results and raw pin."""
+    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    rc = capture.main(["--tag", "seedarm", "--cases", "seeded"])
+    assert rc == 1  # recall 0 quality violation (eval-arm exit semantics)
+    results = json.loads((tmp_path / "results" / "seedarm.json").read_text(encoding="utf-8"))
+    pin = json.loads((tmp_path / "results" / "seedarm-pin.json").read_text(encoding="utf-8"))
+    assert set(results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
+    assert set(pin["cases"]) == set(fixtures.SEED_SCORING_IDS)
+    assert pin["meta"]["payload"]["cases"] == "seeded"
+    assert results["meta"]["payload"]["cases"] == "seeded"
