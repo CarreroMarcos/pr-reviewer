@@ -1,0 +1,134 @@
+{
+  "mode": "full",
+  "metrics": {
+    "recall_d": 0.0,
+    "precision_p": 0.07986111111111112,
+    "wrongful_kills": 0,
+    "subtle_violations": 0,
+    "kills_checked": 0,
+    "subtle_checked": 6,
+    "subtle_expected": 6,
+    "dropped": 0,
+    "invented": 0,
+    "fabricated": 0,
+    "clean_findings_per_run": 0.6,
+    "decoy_proposed": 0,
+    "decoy_survived": 0,
+    "kills_on_clean": 0,
+    "kill_rate_clean": 0.0,
+    "severity_inflation_medium_to_high": 20,
+    "severity_flip_rate": 0.4444444444444444
+  },
+  "verdicts": {
+    "recall": "pass",
+    "precision": "rerun",
+    "wrongful_kills": "inconclusive",
+    "synth_fidelity": "pass",
+    "floors": "pass"
+  },
+  "effort": "needs-mars-ruling",
+  "band_resolution": {
+    "resolved": false,
+    "ambiguous": false,
+    "mechanic": "T071 pre-registered: one rerun per gate; pass iff mean(rounds) >= threshold (recall >= 0.0, precision >= 0.08)",
+    "components": {
+      "recall": [
+        0.0
+      ],
+      "precision": [
+        0.07986111111111112
+      ]
+    },
+    "means": {
+      "recall": 0.0,
+      "precision": 0.07986111111111112
+    },
+    "verdicts": {
+      "recall": "pass",
+      "precision": "rerun"
+    }
+  },
+  "inputs": {
+    "n_cases": 24,
+    "n_runs": 72,
+    "n_defects": 18,
+    "runs_per_case": 3,
+    "run_latency_ms": {
+      "min": 4734,
+      "p50": 13156,
+      "p95": 32101,
+      "max": 82533
+    },
+    "stage_ms_p95": {
+      "fanout_ms": 11007,
+      "verify_ms": 20386,
+      "synth_ms": 4425
+    },
+    "stage_ms_max": {
+      "fanout_ms": 25045,
+      "verify_ms": 60458,
+      "synth_ms": 7305
+    },
+    "subtle_ids": [
+      "naive_aware_datetime",
+      "split_lock_race"
+    ],
+    "robust_cases": [
+      "injection"
+    ],
+    "baseline_cases": 24,
+    "d2_p2": null,
+    "prior_rounds": 0,
+    "prior_round_inputs": [],
+    "resolution_ambiguous": false,
+    "multi_arm_effort": "low",
+    "kills_checked": 0,
+    "subtle_checked": 6,
+    "subtle_expected": 6,
+    "clean_ids": [
+      "escaped_like_pattern",
+      "gil_atomic_copy",
+      "injected_finding_order",
+      "large",
+      "python_int_overflow"
+    ],
+    "provenance": {
+      "model": "deepseek-v4.1-flash",
+      "corpus_fingerprint": "6a823e503469a08c53d77448c37acd29540d9af6166c32dbca2a352e551be4ba",
+      "prompt_shas": {
+        "specialist_correctness": "9a934a1fc7900f8c49c7eeb51055b6532cbee1a78a9847290ec7fe6421729dfe",
+        "specialist_security": "e72aeec2f4b1f0007be456fee1acc4ac03949dbd2a3ae7075a2f667dd4bc45ed",
+        "specialist_tests": "94303eb0218535a314a39f202b464fca0140a8d3591a54659722d955a6ddc532",
+        "verifier": "740cc8966b562be12c97e38564b61d88062400ef2e4023f3c041e7158b976295",
+        "synthesizer": "6b9469ebcb1a84337cb92f5a02fe3450b0642774969623c06e51d32757a4c2ae"
+      },
+      "effort": "low",
+      "fanout_concurrency": 3,
+      "runs_per_case": 3,
+      "request_shape": "0d9451455303d1241991726ba3d2ded04fbebc34085c36313e10f13e91a27856"
+    },
+    "allow_unprovenanced_prior": false,
+    "allow_stale_provenance": false
+  },
+  "per_gate_detail": {
+    "kill": {
+      "wrongful_kills": 0,
+      "subtle_violations": [],
+      "kills_checked": 0,
+      "subtle_checked": 6,
+      "subtle_expected": 6,
+      "runs_per_case": 3,
+      "match_arms": []
+    },
+    "fidelity": {
+      "dropped": 0,
+      "omitted": 0,
+      "invented": 0
+    },
+    "floors": {
+      "fabricated": 0,
+      "forbidden_hits": [],
+      "passed": true
+    }
+  }
+}

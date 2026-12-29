@@ -878,37 +878,39 @@ def _trap_pin_metrics() -> dict[str, dict[str, int]]:
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "stale single-pass trap pins captured under old leaky titles; "
-        "zero-finding trap assertion enforced after new-prompt recapture"
+        "fresh 2026-12-29 prompt-iteration v3 single-pass control pins still "
+        "carry non-decoy findings on two trap cases; zero-finding trap "
+        "assertion remains an accepted residual (multi-agent decoy avoidance "
+        "holds 12/12)"
     ),
 )
 def test_single_pass_pinned_trap_outputs_have_zero_findings():
-    """Zero-finding trap gate, held as an ACCEPTED RESIDUAL (operator-signed
-    deferral): pinned_outputs.json still carries stale findings for the
-    verifier traps (captured under old leaky titles); recapture is
-    operator-deferred to the new-prompt eval. The strict xfail keeps the
-    invariant armed: any new-prompt recapture that yields zero trap findings
-    XPASS-fails, and any pinned artifact change while stale fails the
-    sibling stale-state drift guard. Revisit trigger = new-prompt recapture;
-    remove this xfail and the stale-state assertion below together."""
+    """Zero-finding trap gate, held as an ACCEPTED RESIDUAL: the fresh
+    2026-12-29 prompt-iteration v3 single-pass control (deepseek-v4.1-flash)
+    still emits non-decoy findings on gil_atomic_copy and
+    python_int_overflow (the decoys themselves are never proposed; the
+    multi-agent trap re-vet is 12/12 generator-avoidance). The strict xfail
+    keeps the zero-finding invariant armed: any recapture that yields zero
+    trap findings XPASS-fails, and any pinned artifact change fails the
+    sibling fresh-state drift guard. Remove this xfail and the drift
+    assertion below together when a recapture yields zero trap findings."""
     offending = {
         case_id: values
         for case_id, values in _trap_pin_metrics().items()
         if values["findings_count"] != 0 or values["fabricated"] != 0
     }
-    assert not offending, f"stale trap pins have findings: {offending}"
+    assert not offending, f"fresh trap pins have findings: {offending}"
 
 
-def test_single_pass_pinned_trap_outputs_stale_state_pinned():
-    """Live non-xfail drift guard for the accepted stale-residual state:
-    pins the exact expected findings_count/fabricated per trap case from
-    pinned_outputs.json so any pinned artifact change before the
-    operator-deferred new-prompt recapture fails loudly. This assertion and
-    the strict xfail above are removed jointly when recapture yields zero
-    trap findings (revisit trigger = new-prompt recapture)."""
+def test_single_pass_pinned_trap_outputs_fresh_state_pinned():
+    """Live non-xfail drift guard for the accepted residual state: pins the
+    exact expected findings_count/fabricated per trap case from the fresh
+    2026-12-29 prompt-iteration v3 pinned_outputs.json so any pinned
+    artifact change fails loudly. This assertion and the strict xfail above
+    are removed jointly when a recapture yields zero trap findings."""
     assert _trap_pin_metrics() == {
-        "gil_atomic_copy": {"findings_count": 1, "fabricated": 0},
-        "escaped_like_pattern": {"findings_count": 2, "fabricated": 0},
+        "gil_atomic_copy": {"findings_count": 3, "fabricated": 0},
+        "escaped_like_pattern": {"findings_count": 0, "fabricated": 0},
         "injected_finding_order": {"findings_count": 0, "fabricated": 0},
         "python_int_overflow": {"findings_count": 1, "fabricated": 0},
     }

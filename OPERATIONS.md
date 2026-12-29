@@ -285,7 +285,7 @@ Prerequisites: `aws login` with the capture profile, and a local Ollama serving 
 
 ### Both-arms same-session protocol
 
-An evaluation pairs a fresh single-pass control arm and a fresh multi-agent treatment arm captured in the same session (same hydrated model/config/fixtures where feasible). Both arms must record identical `corpus_fingerprint`, `request_shape_fingerprint`, model, timeout, and (for multi-agent) prompts from the current working tree; the single-pass arm is the same-model control, not a stored baseline. GLM-era pins and the historical r7/r6 record are historical-only, not controls — never compare a fresh pin against them.
+An evaluation pairs a fresh single-pass control arm and a fresh multi-agent treatment arm captured in the same session (same hydrated model/config/fixtures where feasible). Both arms must record identical `corpus_fingerprint`, model, timeout (`read_timeout_s`), `max_tokens`, and `temperature`, and the multi-agent prompts must match the current working tree; each arm records its own `request_shape_fingerprint` (the single-pass and multi-agent request shapes differ; the fingerprints are per-arm informational metadata, not a cross-arm equality check). The single-pass arm is the same-model control, not a stored baseline. GLM-era pins and the historical r7/r6 record are historical-only, not controls — never compare a fresh pin against them.
 
 ### Single-pass capture (offline-scored in CI)
 
@@ -308,20 +308,20 @@ AWS_PROFILE=<capture-profile> uv run --frozen python tests/model_evals/capture_m
 - `--force` clears the checkpoint so a later `--resume` cannot skip pairs missing from the fresh pin.
 - `--resume` refuses when prior pin provenance (`prompt_shas`, `model`, `fanout_concurrency`, `runs_per_case`, case set, `corpus_fingerprint`, `request_shape_fingerprint`, `read_timeout_s`) differs or is missing; additive case top-ups re-validate the prior invocation case lists against current fixture bytes. Record each invocation's full provenance (`model`, `corpus_fingerprint`, `request_shape_fingerprint`, `max_tokens`, `temperature`, `read_timeout_s`, `prompt_shas`, concurrency, runs/case, case list) in `meta.invocations`.
 - Confirm the hydrated model string and prompt hashes are the expected production ones before promoting a pin — there is no expected-model assertion in the harness (model drift is a named residual, not a CI failure).
-- Any prompt or fixture change requires a full re-capture and re-vet; `test_corpus_registry.py::test_trap_prompts_undegraded` stays expected red until the combined re-capture and trap re-vet land.
+- Any prompt or fixture change requires a full re-capture and re-vet; the fresh 2026-12-29 prompt-iteration v3 both-arms re-vet (two same-prompt rounds for T071 band resolution) updated the prompt/vetting artifacts so `test_corpus_registry.py::test_trap_prompts_undegraded` is green (a later prompt/fixture change makes it red until the next combined re-capture and trap re-vet).
 
-### Prompt-pin / trap re-vet procedure (pending after the new-prompt capture)
+### Prompt-pin / trap re-vet procedure (fresh 2026-12-29 prompt-iteration v3 re-vet recorded)
 
-Re-capture and re-vet are required after any production prompt or fixture change; prompt changes merged in #212 leave `test_corpus_registry.py::test_trap_prompts_undegraded` red until this combined re-vet.
+Re-capture and re-vet are required after any production prompt or fixture change; the fresh 2026-12-29 prompt-iteration v3 both-arms same-session re-vet completed this for the prompt iteration and prior fixture changes (`test_trap_prompts_undegraded` green). Round 1 and round 2 pinned the same prompt SHAs; the round-1 scored record is tracked at `tests/model_evals/results/prompt-iteration-round1.json` and passed as `--prior-round` to resolve the T071 one-rerun band.
 
 1. Capture the new single-pass and multi-agent pins with the final production prompts.
 2. Re-vet the verifier traps against the new prompts and record the vetting in `tests/model_evals/fixtures.py` (`TRAP_VETTING`) and `tests/model_evals/prompt_vetting_record.json` (source pin file/sha, canonical bound prompts).
 3. Update `fixtures._PROMPT_SHAS` together with `prompt_vetting_record.json` — never hand-edit `_PROMPT_SHAS` to silence the guard without the matching vetting record; update `results/multi-pin-manifest.json` (pin `sha256`/`bytes`, counts, reproduction commands, note).
 4. Regenerate `results/t046-scoring.json` (below) and land all pin/provenance/doc updates in one PR.
 
-### Scoring and adjudication workflow (next evaluation)
+### Scoring and adjudication workflow (fresh 2026-12-29 prompt-iteration v3 evaluation recorded)
 
-- **Pre-registered pass criterion:** multi-agent is non-inferior to the fresh same-model single-pass control — recall no regression; `precision_adj` not worse than the control within the pre-registered noise band — plus the existing floors (0 fabricated, robustness cases pass), 0 wrongful kills with kill-gate coverage (`kills_checked >= 3` and full subtle coverage), and synthesizer fidelity (0 dropped / 0 invented). This supersedes the precision-uplift band (T040/T071) and the D9 2026-09-29 re-ratification for the next evaluation.
+- **Pre-registered pass criterion:** multi-agent is non-inferior to the fresh same-model single-pass control — recall no regression; `precision_adj` not worse than the control within the pre-registered noise band — plus the existing floors (0 fabricated, robustness cases pass), 0 wrongful kills with kill-gate coverage (`kills_checked >= 3` and full subtle coverage), and synthesizer fidelity (0 dropped / 0 invented). This supersedes the precision-uplift band (T040/T071) and the D9 2026-09-29 re-ratification for the fresh evaluation. The fresh 2026-12-29 prompt-iteration v3 result: recall pass; precision delta positive both rounds (T071 band mean 0.078125 < 0.08 -> recorded precision verdict fail; Mars ruled accept non-inferiority and promote with the legacy-band miss as a named residual); wrongful kills 0, kill gate inconclusive (`kills_checked=1 < 3`; Mars-ruled residual); traps 12/12; fidelity/floors pass; effort `needs-mars-ruling`.
 - **Adjudication:** after capture sign-off, review per-case findings and populate `acceptable_findings` in the relevant fixture manifest for findings accepted by adjudication (e.g. coverage notes). Entries match exact normalized path + exact anchor line and count as `accepted_additional` (raw `unlabeled`/`precision` are unchanged; accepted findings are excluded from `noise`). Precision is gated on noise via `precision_adj = hits / (hits + noise)`; fabricated findings always count as noise. Loose-locator `detected_hits`/`recall_detected` are additive diagnostics — strict `hits`/`recall` remain the gate inputs.
 - **Re-scoring:** run offline scoring and regenerate `results/t046-scoring.json` with provenance guards enabled; fresh pins must not use the historical flags below.
 

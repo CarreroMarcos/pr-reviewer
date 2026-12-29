@@ -22,7 +22,7 @@ MANIFEST_PATH = EVAL_DIR / "results" / "multi-pin-manifest.json"
 VETTING_RECORD_PATH = EVAL_DIR / "prompt_vetting_record.json"
 GITIGNORE_PATH = EVAL_DIR.parent.parent / ".gitignore"
 
-SOURCE_PIN_SHA256 = "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9"
+SOURCE_PIN_SHA256 = "f6b5324905345229e159b40f4a7669784c0bbe5af1ba1876c81b5cd8ff557311"
 _FANOUT_PROMPT_FILES = {
     "specialist_correctness": "specialist_correctness.md",
     "specialist_security": "specialist_security.md",
@@ -34,13 +34,15 @@ _EVAL_COMMAND_TOKEN_RE = re.compile(r"(?:^|[;&|\n])\s*eval(?:\s|$)", re.MULTILIN
 _PROFILE_PLACEHOLDER = "AWS_PROFILE=<capture-profile>"
 
 
-def _assert_capture_command_safe(command: str) -> None:
+def _assert_capture_command_safe(command: str, *, script: str) -> None:
     assert not _EVAL_COMMAND_TOKEN_RE.search(command), f"contains eval command token: {command!r}"
     assert "$(" not in command, "contains $( command substitution"
     assert "`" not in command, "contains backtick command substitution"
     assert "export-credentials" not in command, "exports creds via shell"
     assert _PROFILE_PLACEHOLDER in command, "missing explicit profile placeholder"
-    assert "capture_multi_agent.py" in command, "not a multi-agent capture command"
+    assert script in command, f"missing expected capture script {script!r}"
+    if script.endswith("capture.py"):
+        assert "capture_multi_agent.py" not in command, "control command names multi-agent script"
 
 
 def _assert_capture_policy(policy: str) -> None:
@@ -58,11 +60,13 @@ def _vetting_record() -> dict:
 
 
 def test_vetting_record_binds_prompt_registry():
-    """Vetting record pins the r7 source pin and the canonical prompt SHAs;
-    every frozen trap's vetting snapshot equals the same registry values."""
+    """Vetting record pins the fresh 2026-12-29 prompt-iteration v3 source
+    pin and the canonical prompt SHAs; every frozen trap's vetting snapshot
+    equals the same registry values."""
     record = _vetting_record()
-    assert record["source_pin_file"] == "multi-run-20260929-t073-r7-pin.json"
+    assert record["source_pin_file"] == "pinned_multi_agent.json"
     assert record["source_pin_sha256"] == SOURCE_PIN_SHA256
+    assert record["evaluated_at"] == "2026-12-29"
     assert record["bound_prompts"] == fixtures._PROMPT_SHAS
     assert set(record["bound_prompts"]) == {
         "specialist_correctness",
@@ -99,28 +103,39 @@ def test_fanout_prompts_declare_prompt_version():
 
 def test_manifest_pin_provenance_matches_vetting_record():
     """Manifest pointer integrity: pin sha256 equals the vetting record's
-    source pin sha (r7), corpus/case counts match CORPUS, and the
-    structured `kill_gate_ruling` fields pin the 2026-12-27 supersession
-    of the old capture-dependent kills_checked claim (caveat N5)."""
+    source pin sha (fresh 2026-12-29 prompt-iteration v3 round 2),
+    corpus/case counts match CORPUS, invocation provenance matches the
+    bound prompts, and the structured `kill_gate_ruling` fields pin the
+    2026-12-27 supersession of the old capture-dependent kills_checked claim
+    plus the fresh kill-coverage status (caveat N5)."""
     manifest = _manifest()
     record = _vetting_record()
     pin = manifest["pin"]
     assert manifest["tracked"] is False
-    assert manifest["fixtures_commit"] == "8b11b53"
+    assert manifest["fixtures_commit"] == "0c05f4a"
     assert pin["sha256"] == record["source_pin_sha256"] == SOURCE_PIN_SHA256
     assert len(pin["sha256"]) == 64
     assert isinstance(pin["bytes"], int) and pin["bytes"] > 0
+    assert pin["runs_errored"] == 0
+    assert pin["prior_record"]["sha256"] == (
+        "3a0c5a5ea4a38d1617d44043800ce63eb792026282d97c727dc6e85ea43f30a9"
+    )
+    assert pin["prior_record"]["bytes"] == 4687988
+    assert pin["prior_round"]["sha256"] == (
+        "e0955a41c0324b97def828481da1527d0f6b7d8a15a344e49ec9491039edfeb8"
+    )
+    assert pin["prior_round"]["scored_record"] == (
+        "tests/model_evals/results/prompt-iteration-round1.json"
+    )
     invocations = manifest["meta_invocations"]
-    assert invocations
+    assert len(invocations) == 1
     corpus_ids = set(fixtures.CORPUS)
     expected_runs_per_case = dict.fromkeys(fixtures.CORPUS, 0)
     covered_cases: set[str] = set()
     for invocation in invocations:
         cases = invocation["cases"]
         assert cases
-        assert set(cases) <= corpus_ids, (
-            f"unexpected invocation cases: {sorted(set(cases) - corpus_ids)}"
-        )
+        assert set(cases) == corpus_ids
         assert set(cases).isdisjoint(fixtures.HOLDOUT)
         assert invocation["runs_per_case"] == 3
         assert invocation["runs_completed"] == len(cases) * invocation["runs_per_case"]
@@ -129,34 +144,86 @@ def test_manifest_pin_provenance_matches_vetting_record():
             expected_runs_per_case[case_id] = max(
                 expected_runs_per_case[case_id], invocation["runs_per_case"]
             )
-    # Every CORPUS case is covered by some invocation at 3 runs (full pass
-    # covers all; a top-up invocation may run a subset), and the pin total
-    # equals the sum of expected final runs per case.
+        assert invocation["effort"] == "low"
+        assert invocation["model"] == "deepseek-v4.1-flash"
+        assert invocation["read_timeout_s"] == 240
+        assert invocation["max_tokens"] == 32768
+        assert invocation["temperature"] == 0.2
+        assert invocation["prompt_shas"] == record["bound_prompts"] == fixtures._PROMPT_SHAS
+        assert len(invocation["corpus_fingerprint"]) == 64
+        assert len(invocation["request_shape_fingerprint"]) == 64
     assert covered_cases == corpus_ids
     assert all(count == 3 for count in expected_runs_per_case.values())
     assert pin["runs_total"] == sum(expected_runs_per_case.values())
     assert pin["runs_total"] == len(fixtures.CORPUS) * 3
-    ruling = manifest["kill_gate_ruling"]
-    assert ruling == {
+    assert manifest["kill_gate_ruling"] == {
         "ruled_at": "2026-12-27",
         "ruling": "eval-harness-fixes ruling 3",
         "kills_checked_min": 3,
         "full_subtle_coverage_required": True,
         "r7_status": "inconclusive-pending-new-prompt-re-vet",
+        "fresh_status": "inconclusive-kills-checked-1-of-3",
     }
     assert manifest["note"].strip()
+
+
+def test_fresh_arms_share_provenance_fields():
+    """Fresh both-arms provenance: the single-pass control pin meta and the
+    multi-agent invocation pinned in the manifest must agree on the shared
+    model/config fields (`corpus_fingerprint`, model, timeout, max_tokens,
+    temperature); their per-arm `request_shape_fingerprint` values are
+    valid 64-hex hashes and differ (the request shapes differ); the control
+    prompt binding matches the live system prompt on disk."""
+    import hashlib
+
+    manifest = _manifest()
+    record = _vetting_record()
+    control = json.loads((EVAL_DIR / "pinned_outputs.json").read_text(encoding="utf-8"))["meta"]
+    invocation = manifest["meta_invocations"][0]
+
+    for field in ("corpus_fingerprint", "model", "read_timeout_s", "max_tokens", "temperature"):
+        assert control[field] == invocation[field], (
+            f"fresh arms disagree on {field}: single-pass={control[field]!r} "
+            f"multi-agent={invocation[field]!r}"
+        )
+    assert control["floors_passed"] is True
+    assert invocation["prompt_shas"] == record["bound_prompts"] == fixtures._PROMPT_SHAS
+
+    control_shape = control["request_shape_fingerprint"]
+    multi_shape = invocation["request_shape_fingerprint"]
+    for label, value in (
+        ("single-pass", control_shape),
+        ("multi-agent", multi_shape),
+    ):
+        assert isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value), (
+            f"{label} request_shape_fingerprint is not a 64-char hex hash: {value!r}"
+        )
+    assert control_shape != multi_shape, "arms are expected to differ on request shape"
+
+    system_prompt = EVAL_DIR.parent.parent / "prompts" / "system_prompt.md"
+    assert control["prompt_version"] == "v3"
+    assert control["prompt_sha256"] == hashlib.sha256(system_prompt.read_bytes()).hexdigest()
 
 
 def test_manifest_reproduction_commands_are_eval_free():
     """Reproduction recipes avoid `eval "$(aws configure export-credentials)"`
     shell interpolation and use an explicit profile placeholder; only
-    authorized operators run captures."""
+    authorized operators run captures. Both fresh arms are covered."""
     manifest = _manifest()
     passes = manifest["reproduction"]
-    assert set(passes) == {"full_corpus_pass", "topup_pass"}
-    for name in sorted(passes):
-        _assert_capture_command_safe(passes[name]["command"])
-    _assert_capture_policy(manifest["capture_authorization"])
+    assert set(passes) == {"full_corpus_pass", "single_pass_control"}
+    _assert_capture_command_safe(
+        passes["full_corpus_pass"]["command"], script="capture_multi_agent.py"
+    )
+    _assert_capture_command_safe(
+        passes["single_pass_control"]["command"], script="tests/model_evals/capture.py"
+    )
+    control = passes["single_pass_control"]
+    assert control["cases"] == len(fixtures.CORPUS)
+    assert control["errored"] == 0
+    assert control["floors_passed"] is True
+    assert control["model"] == "deepseek-v4.1-flash"
+    assert _assert_capture_policy(manifest["capture_authorization"]) is None
 
 
 def test_capture_safety_and_policy_checks_reject_unsafe_variants():
@@ -180,7 +247,14 @@ def test_capture_safety_and_policy_checks_reject_unsafe_variants():
     )
     for command in bad_commands:
         with pytest.raises(AssertionError):
-            _assert_capture_command_safe(command)
+            _assert_capture_command_safe(command, script="capture_multi_agent.py")
+    with pytest.raises(AssertionError, match="control command names multi-agent script"):
+        _assert_capture_command_safe(
+            "AWS_PROFILE=<capture-profile> uv run --frozen python "
+            "tests/model_evals/capture.py && uv run --frozen python "
+            "tests/model_evals/capture_multi_agent.py",
+            script="tests/model_evals/capture.py",
+        )
     bad_policies = (
         # "ci" inside "official" must not satisfy the word-boundary check.
         "authorized operators only: official pipeline never runs captures; "
