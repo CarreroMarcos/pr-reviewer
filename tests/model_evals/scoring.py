@@ -117,17 +117,73 @@ _UPPERCASE_PATH_FILES = frozenset(
 
 # Tests-coverage/annotation bullets (r7 adjudication) must not outrank the
 # actual defect bullet just because they sit closer to the expected line.
-# Anchored at the bullet description's lead phrase so a defect description
-# that merely mentions missing tests incidentally is not demoted.
-_COVERAGE_NOTE_RE = re.compile(
+# Lead-phrase coverage notes are anchored to the bullet description so a
+# defect description that merely mentions tests incidentally (e.g. "SQLi
+# compounded by a test coverage gap") is not demoted:
+#   "No tests cover...", "Missing tests...", "Tests are missing...",
+#   "Insufficient tests...", "Without tests...", "Lack(s) tests...",
+#   "Need(s) tests...", "Add(ing) tests...", "test coverage".
+# A trailing `-`/`_` compound continuation (e.g. "has no test-mode guard")
+# keeps the token part of a compound identifier/term, not a coverage claim;
+# only the hyphenated `test-coverage` compound remains a coverage claim
+# (`test_coverage` has no `\b` after `test`, so it stays a defect).
+_COVERAGE_LEAD_RE = re.compile(
     r"^(?:"
-    r"(?:no|missing|without)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
-    r"|(?:lacks?|needs?)\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"(?:no|missing|without)\s+(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_](?!coverage\b))"
+    r"|missing\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_](?!coverage\b))"
+    r"|insufficient\s+(?:(?:unit|integration|regression|automated)\s+)?tests?\b(?![\-_](?!coverage\b))"
+    r"|tests?\s+(?:are\s+)?missing\b(?![\-_])"
+    r"|(?:lacks?|needs?)\s+(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_](?!coverage\b))"
     r"|test coverage\b"
-    r"|add(?:ing|s)?\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?tests?\b"
+    r"|add(?:ing|s)?\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_](?!coverage\b))"
     r")",
     re.IGNORECASE,
 )
+# Predicate coverage phrasing observed on the fresh pin: "has/have/had no
+# test(s)", "lacks/lacking ... test(s)", and `untested` only when it is a
+# leading predicate, a copula/state-verb predicate ("is/are untested"), or
+# clause-final — not a noun modifier ("via untested input", "The untested
+# helper ...").
+_COVERAGE_PREDICATE_RE = re.compile(
+    r"(?:"
+    r"^untested\b"
+    r"|\b(?:is|are|was|were|be|been|being|remain|remains|stay|stays|seem|seems|look|looks)"
+    r"\s+untested\b"
+    r"|\buntested[.!?,;:]?$"
+    r"|\b(?:has|have|had)\s+no\s+(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_](?!coverage\b))"
+    r"|\b(?:lacks?|lacking)\s+(?:no\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
+    r"tests?\b(?![\-_](?!coverage\b))"
+    r")",
+    re.IGNORECASE,
+)
+# A predicate coverage claim is not trusted when the first clause draws a
+# contrast ("The parser has no tests but crashes on empty input.") — that
+# bullet reports a defect, not merely a coverage gap.
+_CONTRAST_RE = re.compile(r"\b(?:but|yet|however|although|though)\b", re.IGNORECASE)
+# Markdown emphasis (`**No tests**`, `_No tests_`, `__No tests__`) must not
+# hide coverage phrasing, but identifiers with `_` (intra-identifier
+# `un_tested`, edge `_untested` / `untested_`, compounds `test_mode`) and
+# paths/dunder names (`src/__untested__.py`, `__untested__`) are preserved.
+# Asterisk delimiter runs are stripped only at token boundaries; underscores
+# are stripped only as paired emphasis delimiters that are whitespace-bounded
+# (opening at start/after whitespace; closing before whitespace, end, or
+# sentence punctuation), and double-underscore delimiters only when the inner
+# text contains whitespace (so `__untested__`/`__init__` survive).
+_STAR_EMPHASIS_RE = re.compile(r"(?<![A-Za-z0-9_])\*+|\*+(?![A-Za-z0-9_])")
+_UNDERSCORE_EMPHASIS_RE = re.compile(r"(?<!\S)(_{1,2})([^_\s](?:[^_]*[^_\s])?)\1(?=\s|$|[.,;:!?)])")
+# Broad predicate coverage phrasing is only trusted in the first sentence or
+# clause of the description, so a defect bullet's later clause (e.g.
+# `Path traversal; the handler has no tests but also ...`) stays a defect.
+_FIRST_CLAUSE_RE = re.compile(r"[.!?;](?=\s)")
+# Bracketed annotation tags (e.g. `[Requires Verification]`) and the leading
+# separators that may sit before/after them once a location is stripped.
+_ANNOTATION_TAG_RE = re.compile(r"^(?:\[[^\]]{1,40}\]\s*)+")
+_LEAD_SEPARATOR_RE = re.compile(r"^[\s\u2014\u2013\-:|,;]+")
 # In-body line references (`(line 8)`, `line 8`, `lines 8-10`): matching
 # may use them in addition to the primary anchor. Ranges are bounded so a
 # bogus range cannot explode into thousands of candidates.
@@ -276,11 +332,11 @@ def _loose_location(body: str) -> tuple[str, int] | None:
 
 
 def _bullet_description(body: str) -> str:
-    """Strip leading severity/location/separator markup from a bullet body."""
+    """Strip leading severity/location/separator/annotation markup from a body."""
     text = body.strip()
     text = re.sub(r"^(?:\[\s*(?:HIGH|MEDIUM|LOW)\s*\]\s*)+", "", text, flags=re.IGNORECASE)
     # Optional bracketed annotation tag(s) such as `[Requires Verification]`.
-    text = re.sub(r"^(?:\[[^\]]{1,40}\]\s*)+", "", text)
+    text = _ANNOTATION_TAG_RE.sub("", text)
     located = _LOCATION_RE.match(text)
     if located is not None:
         text = text[located.end() :]
@@ -292,11 +348,47 @@ def _bullet_description(body: str) -> str:
             loose = re.match(r"^([A-Za-z0-9_./-]+)\s*:\s*\d+(?:\s*-\s*\d+)?\s*", text)
             if loose is not None and _PATH_ONLY_RE.match(normalize_path(loose.group(1))):
                 text = text[loose.end() :]
-    return re.sub(r"^[\s\u2014\u2013\-:|,;]+", "", text)
+    # Annotation tags and separators may follow the location (repeated forms
+    # included): strip tags and separators until the description stabilizes.
+    while True:
+        stripped = _LEAD_SEPARATOR_RE.sub("", _ANNOTATION_TAG_RE.sub("", text))
+        if stripped == text:
+            return text
+        text = stripped
+
+
+def _replace_underscore_delimiters(match: re.Match[str]) -> str:
+    delimiter, inner = match.group(1), match.group(2)
+    # Dunder-style identifiers (`__untested__`, `__init__`) have no whitespace
+    # in the inner text and must not be read as emphasis delimiters.
+    if delimiter == "__" and not any(char.isspace() for char in inner):
+        return match.group(0)
+    return inner
+
+
+def _strip_markdown_emphasis(text: str) -> str:
+    text = _STAR_EMPHASIS_RE.sub("", text)
+    return _UNDERSCORE_EMPHASIS_RE.sub(_replace_underscore_delimiters, text)
 
 
 def _is_coverage_note(body: str) -> bool:
-    return _COVERAGE_NOTE_RE.match(_bullet_description(body)) is not None
+    description = _strip_markdown_emphasis(_bullet_description(body))
+    first_clause = _FIRST_CLAUSE_RE.split(description, maxsplit=1)[0]
+    if _COVERAGE_LEAD_RE.search(first_clause) is not None:
+        return True
+    if _CONTRAST_RE.search(first_clause) is not None:
+        return False
+    return _COVERAGE_PREDICATE_RE.search(first_clause) is not None
+
+
+def is_coverage_note(body: str) -> bool:
+    """True when a finding bullet body is merely a coverage note.
+
+    Public alias for the shared coverage classifier used by both the scorer
+    and the t046 exit-report generator (candidate title/description text can
+    be passed directly).
+    """
+    return _is_coverage_note(body)
 
 
 def _referenced_lines(body: str) -> tuple[int, ...]:
@@ -398,11 +490,14 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
     diff's changed paths) vs `unlabeled` (in-diff but not a labeled line).
     Manifest `acceptable_findings` entries (exact normalized path + exact
     anchor line — no line window) mark an unmatched in-diff finding as
-    `accepted_additional`; it stays in the raw `unlabeled` count and raw
-    `precision` (`hits / findings_count`) but is excluded from `noise`,
-    which feeds `precision_adj = hits / (hits + noise)` with the same
-    zero-denominator convention as `precision` (`1.0` when no expected
-    findings, else `0.0`).
+    `accepted_additional` only when the bullet is content-eligible: it is a
+    coverage note (`is_coverage_note`) or the entry explicitly opts in with
+    `"match": "any"`. A non-coverage bullet at an accepted anchor stays
+    `noise`; any other `match` value fails closed. Accepted findings stay in
+    the raw `unlabeled` count and raw `precision` (`hits / findings_count`)
+    but are excluded from `noise`, which feeds
+    `precision_adj = hits / (hits + noise)` with the same zero-denominator
+    convention as `precision` (`1.0` when no expected findings, else `0.0`).
 
     `detected_hits`/`recall_detected` add loose (non-backticked) bullet
     locators on top of strict hits; strict `hits`/`recall` are unchanged.
@@ -414,10 +509,13 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
     """
     expected = manifest.get("expected_findings", [])
     changed = {normalize_path(path) for path in manifest.get("changed_paths", [])}
-    acceptable = {
-        (normalize_path(entry["path"]), int(entry["line"]))
-        for entry in manifest.get("acceptable_findings", [])
-    }
+    # Content-aware acceptable anchors: (path, line) -> explicit match-any opt-in.
+    # Any `match` value other than the literal "any" fails closed (coverage-only).
+    acceptable: dict[tuple[str, int], bool] = {}
+    for entry in manifest.get("acceptable_findings", []):
+        key = (normalize_path(entry["path"]), int(entry["line"]))
+        accepts_any = entry.get("match") == "any"
+        acceptable[key] = acceptable.get(key, False) or accepts_any
     parsed = parse_findings_detailed(output)
     found, unparsable, path_only = parsed.findings, parsed.unparsable, parsed.path_only
     loose = parsed.loose_findings
@@ -476,7 +574,8 @@ def score_output(case_id: str, output: str, manifest: dict) -> CaseMetrics:
             continue
         if candidate.path in changed:
             unlabeled += 1
-            if (candidate.path, candidate.line) in acceptable:
+            key = (candidate.path, candidate.line)
+            if key in acceptable and (candidate.is_coverage_note or acceptable[key]):
                 accepted_additional += 1
             else:
                 noise += 1

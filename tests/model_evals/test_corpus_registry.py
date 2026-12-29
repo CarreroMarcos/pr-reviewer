@@ -720,12 +720,15 @@ def _post_image_lines(diff_text: str, path: str) -> dict[int, str]:
 
 
 _ACCEPTABLE_KEYS = frozenset({"path", "line", "note"})
+_ACCEPTABLE_OPTIONAL_KEYS = frozenset({"match"})
+_ACCEPTABLE_MATCH_VALUES = frozenset({"any"})
 
 
 def test_manifest_acceptable_findings_shape_and_post_image_lines():
     """Every manifest `acceptable_findings` entry is well-formed and anchors
     a real rendered new-side line (exact path + exact positive line + note)
-    across CORPUS + HOLDOUT."""
+    across CORPUS + HOLDOUT. An optional `match` key is fail-closed: only the
+    explicit opt-in value `"any"` is allowed."""
 
     checked = 0
     attached_case_ids: set[str] = set()
@@ -738,7 +741,14 @@ def test_manifest_acceptable_findings_shape_and_post_image_lines():
         assert isinstance(entries, list) and entries, f"{case_id}: empty acceptable_findings"
         for entry in entries:
             assert isinstance(entry, dict), f"{case_id}: entry not a dict"
-            assert set(entry) == _ACCEPTABLE_KEYS, f"{case_id}: bad entry keys {sorted(entry)}"
+            assert _ACCEPTABLE_KEYS <= set(entry) <= _ACCEPTABLE_KEYS | _ACCEPTABLE_OPTIONAL_KEYS, (
+                f"{case_id}: bad entry keys {sorted(entry)}"
+            )
+            if "match" in entry:
+                assert entry["match"] in _ACCEPTABLE_MATCH_VALUES, (
+                    f"{case_id}: match must be one of {sorted(_ACCEPTABLE_MATCH_VALUES)}, "
+                    f"got {entry['match']!r}"
+                )
             assert isinstance(entry["path"], str) and entry["path"], f"{case_id}: empty path"
             assert entry["path"] in manifest["changed_paths"], (
                 f"{case_id}: acceptable path {entry['path']!r} outside changed_paths"

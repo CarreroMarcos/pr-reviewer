@@ -17,9 +17,11 @@ Usage (after `aws login` + exported creds)::
     python tests/model_evals/capture.py --rescore [--force]
 
 `--cases` selects `all` (default corpus), `seeded`, a named registry
-(e.g. `holdout`), or one explicit case id; ids resolve through
+(`corpus`, `holdout`), or one explicit case id; ids resolve through
 `fixtures.resolve` so holdout cases are reachable and unknown ids are
-refused clearly.
+refused clearly. Default-scoring selectors (`_DEFAULT_SCORING_SELECTORS`:
+omitted, `all`, `seeded`, `corpus`) all score the frozen
+`SEED_SCORING_IDS` vocabulary.
 
 Refuses to overwrite existing outputs unless `--force`. One mint of AWS
 creds (SSM read ONCE per process via `harness_creds.read_ssm`); no retry
@@ -42,7 +44,7 @@ eval arm that misses a defect leaves raw evidence.
 Variant (`--tag`) runs write raw per-case evidence (`output`/`error`,
 `payload_sha256`) to `results/NAME-pin.json` and share the same
 `_scorable_case_ids` selection as baseline captures (default `all`/
-`seeded` score the frozen seeded vocabulary; explicit non-default
+`seeded`/`corpus` score the frozen seeded vocabulary; explicit non-default
 selectors such as holdout score their captured scorable cases); variant
 errors are recorded without an `output` key in the results file (its
 aggregate counts errors separately). Per-case `latency_ms` and run
@@ -154,17 +156,24 @@ def _select_cases(selector: str) -> list[str]:
     return [selector]
 
 
+# Selector spellings that select the default live corpus and therefore share
+# the default scoring contract (frozen SEED_SCORING_IDS). `corpus` names the
+# same registry as `all`/omitted, so scoring must not depend on its spelling.
+_DEFAULT_SCORING_SELECTORS = (None, "all", "seeded", "corpus")
+
+
 def _scorable_case_ids(case_ids: Iterable[str], selector: str | None) -> list[str]:
     """Case ids scored for a capture/baseline under a `--cases` selector.
 
-    Default `all`/`seeded` captures keep the frozen seeded vocabulary
-    (`SEED_SCORING_IDS`), preserving the historical baseline contract.
-    Explicit non-default selections (e.g. `holdout` or one case id) score
-    the selected captured cases that carry ground-truth expectations, so a
+    Default `all`/`seeded`/`corpus` captures keep the frozen seeded
+    vocabulary (`SEED_SCORING_IDS`), preserving the historical baseline
+    contract regardless of which spelling names the corpus. Explicit
+    non-default selections (e.g. `holdout` or one case id) score the
+    selected captured cases that carry ground-truth expectations, so a
     holdout capture is gated on its own recall instead of passing vacuously
     with zero scored cases.
     """
-    if selector in (None, "all", "seeded"):
+    if selector in _DEFAULT_SCORING_SELECTORS:
         return list(fixtures.SEED_SCORING_IDS)
     scored: list[str] = []
     for case_id in case_ids:
@@ -271,7 +280,7 @@ def build_baseline_from_pin(pin: dict) -> tuple[dict | None, list[str]]:
     selector = payload.get("cases") if isinstance(payload, Mapping) else None
     if selector is not None and not isinstance(selector, str):
         return None, [f"pin meta payload.cases is not a string selector: {selector!r}"]
-    default_selection = selector in (None, "all", "seeded")
+    default_selection = selector in _DEFAULT_SCORING_SELECTORS
     if default_selection:
         scored_ids = list(fixtures.SEED_SCORING_IDS)
     else:
@@ -359,7 +368,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--cases",
         default=None,
-        help="case selection: all | seeded | holdout | <case-id> (default: all)",
+        help="case selection: all | seeded | holdout | corpus | <case-id> "
+        "(default: all; corpus behaves as all)",
     )
     parser.add_argument(
         "--timeout-s",
@@ -491,12 +501,14 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
     wall_s = time.perf_counter() - run_start
-    # Shared with non-variant baseline captures: default `all`/`seeded`
-    # variants score the frozen SEED_SCORING_IDS (historical aggregate
-    # semantics); explicit non-default selectors (e.g. holdout) score their
-    # captured scorable cases. Variant error entries omit `output` (counted
-    # separately in `errors`), so they are excluded here by the same filter
-    # that skips non-errored empty-output cases where applicable.
+    # Shared with non-variant baseline captures: selectors in
+    # `_DEFAULT_SCORING_SELECTORS` (omitted, `all`, `seeded`, `corpus`) score
+    # the frozen SEED_SCORING_IDS (historical aggregate semantics), so
+    # spelling-equivalent corpus selection cannot change scoring; explicit
+    # non-default selectors (e.g. holdout) score their captured scorable
+    # cases. Variant error entries omit `output` (counted separately in
+    # `errors`), so they are excluded here by the same filter that skips
+    # non-errored empty-output cases where applicable.
     scored = [
         name for name in _scorable_case_ids(wanted, selector) if "output" in cases.get(name, {})
     ]
@@ -522,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     lat_values = [latencies[name] for name in wanted]
     quality_violations = floor_violations(aggregate)
-    if selector not in ("all", "seeded") and not scored:
+    if selector not in _DEFAULT_SCORING_SELECTORS and not scored:
         quality_violations.append("no scorable captured cases")
     errored_names = sorted(name for name in wanted if "error" in cases.get(name, {}))
     completeness_violations = [f"errored cases: {errored_names}"] if errored_names else []

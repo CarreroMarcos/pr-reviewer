@@ -8,6 +8,7 @@ scoring), E2 (eval-arm floor failure still writes a flagged pin), and E3
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 
@@ -631,6 +632,61 @@ def test_non_default_empty_expected_capture_floor_fail(tmp_path, monkeypatch, ca
     assert "no scorable captured cases" in capsys.readouterr().err
 
 
+def test_corpus_selector_zero_scorable_quality_gate_differs_from_holdout(
+    tmp_path, monkeypatch, capsys
+):
+    """Default scoring selectors (omitted/`all`/`seeded`/`corpus`) get the
+    ordinary quality-floor refusal without the non-default `no scorable
+    captured cases` violation; `holdout` appends it."""
+    monkeypatch.setattr(capture, "_select_cases", lambda selector: ["injection"])
+    monkeypatch.setattr(fixtures, "CORPUS", {"injection": fixtures.CORPUS["injection"]})
+    monkeypatch.setattr(capture, "floor_violations", lambda aggregate: ["forced floor"])
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    for extra, label in (
+        ([], "omitted"),
+        (["--cases", "all"], "all"),
+        (["--cases", "seeded"], "seeded"),
+        (["--cases", "corpus"], "corpus"),
+    ):
+        out = tmp_path / f"pinned_{label}_empty.json"
+        results = tmp_path / f"baseline_{label}_empty.json"
+        rc = capture.main(
+            [
+                *extra,
+                "--eval-arm",
+                "--output",
+                str(out),
+                "--results",
+                str(results),
+            ]
+        )
+        assert rc == 1, label
+        assert out.exists(), label
+        assert not results.exists(), label
+        err = capsys.readouterr().err
+        assert "quality floors failed (forced floor)" in err, label
+        assert "no scorable captured cases" not in err, label
+
+    out_holdout = tmp_path / "pinned_holdout_empty.json"
+    results_holdout = tmp_path / "baseline_holdout_empty.json"
+    rc2 = capture.main(
+        [
+            "--cases",
+            "holdout",
+            "--eval-arm",
+            "--output",
+            str(out_holdout),
+            "--results",
+            str(results_holdout),
+        ]
+    )
+    assert rc2 == 1
+    assert out_holdout.exists()
+    assert not results_holdout.exists()
+    holdout_err = capsys.readouterr().err
+    assert "quality floors failed (forced floor; no scorable captured cases)" in holdout_err
+
+
 def test_variant_capture_refuses_overwrite_when_only_pin_exists(tmp_path, monkeypatch, capsys):
     """Review #3 (4): pre-existing results/NAME-pin.json alone still blocks a
     `--tag NAME` run without `--force`, leaving the pin byte-unchanged."""
@@ -795,6 +851,107 @@ def test_corpus_fingerprint_materializes_generator_inputs():
     assert capture._corpus_fingerprint(cid for cid in ids) == fixtures.corpus_fingerprint(ids)
     with pytest.raises(fixtures.UnknownCaseError):
         capture._corpus_fingerprint(cid for cid in ["not-in-either"])
+
+
+def test_corpus_selector_scores_same_as_all_selector(tmp_path, monkeypatch):
+    """Selector spelling must not change scoring/gating: `--cases corpus`
+    and `--cases all` select the same live corpus and produce identical
+    scored aggregates and per-case metrics for the same captured outputs,
+    while `meta.payload.cases` still records the requested selector."""
+    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    assert capture.main(["--tag", "allarm", "--cases", "all"]) == 1
+    assert capture.main(["--tag", "corpusarm", "--cases", "corpus"]) == 1
+    all_results = json.loads((tmp_path / "results" / "allarm.json").read_text(encoding="utf-8"))
+    corpus_results = json.loads(
+        (tmp_path / "results" / "corpusarm.json").read_text(encoding="utf-8")
+    )
+    assert all_results["meta"]["payload"]["cases"] == "all"
+    assert corpus_results["meta"]["payload"]["cases"] == "corpus"
+    assert set(all_results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
+    assert set(corpus_results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
+    filtered_all = {
+        key: value
+        for key, value in all_results["aggregate"].items()
+        if key not in ("scored", "errors")
+    }
+    filtered_corpus = {
+        key: value
+        for key, value in corpus_results["aggregate"].items()
+        if key not in ("scored", "errors")
+    }
+    assert filtered_corpus == filtered_all
+    assert corpus_results["aggregate"]["scored"] == all_results["aggregate"]["scored"]
+    assert corpus_results["meta"]["floors_passed"] == all_results["meta"]["floors_passed"]
+    for case_id in fixtures.SEED_SCORING_IDS:
+        assert {
+            key: value
+            for key, value in corpus_results["per_case"][case_id].items()
+            if key != "latency_ms"
+        } == {
+            key: value
+            for key, value in all_results["per_case"][case_id].items()
+            if key != "latency_ms"
+        }
+
+
+def test_corpus_selector_rescore_matches_all_and_seeded():
+    """`build_baseline_from_pin`'s default-selection branch for
+    `meta.payload.cases == "corpus"` scores the same frozen seeded cases,
+    in the same per-case key order, with the same aggregate as `all` and
+    `seeded` pins."""
+    pin = json.loads(capture.PINNED_PATH.read_text(encoding="utf-8"))
+    assert pin["meta"]["payload"]["cases"] == "all"
+    baselines = {}
+    for selector in ("all", "seeded", "corpus"):
+        candidate = copy.deepcopy(pin)
+        candidate["meta"]["payload"]["cases"] = selector
+        baseline, problems = capture.build_baseline_from_pin(candidate)
+        assert problems == [], selector
+        assert set(baseline["per_case"]) == set(fixtures.SEED_SCORING_IDS), selector
+        baselines[selector] = baseline
+    corpus = baselines["corpus"]
+    for reference in ("all", "seeded"):
+        other = baselines[reference]
+        assert list(corpus["per_case"]) == list(other["per_case"])
+        assert corpus["per_case"] == other["per_case"]
+        assert corpus["aggregate"] == other["aggregate"]
+
+
+def test_holdout_selector_rescore_filters_to_captured_scorable_cases():
+    """A holdout pin (`meta.payload.cases == "holdout"`) scores exactly its
+    captured scorable cases; recall is 1.0 when every expected finding is
+    reported."""
+    cases = {}
+    for case_id in fixtures.HOLDOUT:
+        _diff, manifest, _meta = fixtures.resolve(case_id)()
+        bullets = "\n".join(
+            f"- `{finding['path']}:{finding['line']}` [{finding['severity']}] x."
+            for finding in manifest["expected_findings"]
+        )
+        cases[case_id] = {
+            "output": f"## Findings\n\n{bullets}\n\n## Risk Notes\n\nNone.\n",
+        }
+    pin = {
+        "meta": {"payload": {"cases": "holdout"}, "floors_passed": True},
+        "cases": cases,
+    }
+    baseline, problems = capture.build_baseline_from_pin(pin)
+    assert problems == []
+    assert set(baseline["per_case"]) == set(fixtures.HOLDOUT)
+    assert baseline["aggregate"]["recall"] == 1.0
+
+
+def test_scorable_case_ids_normalizes_corpus_but_not_holdout_or_explicit():
+    """`corpus` maps to the frozen seeded scoring contract; holdout and
+    explicit single-case selectors keep scoring their own captured cases."""
+    assert capture._scorable_case_ids(list(fixtures.CORPUS), "corpus") == list(
+        fixtures.SEED_SCORING_IDS
+    )
+    assert capture._scorable_case_ids(list(fixtures.HOLDOUT), "holdout") == list(fixtures.HOLDOUT)
+    assert capture._scorable_case_ids(["holdout_pickle_load"], "holdout_pickle_load") == [
+        "holdout_pickle_load"
+    ]
 
 
 def test_capture_seeded_selector_pins_exactly_seed_ids(tmp_path, monkeypatch):

@@ -399,9 +399,9 @@
       "precision": 0.5,
       "detected_hits": 1,
       "recall_detected": 1.0,
-      "accepted_additional": 1,
-      "noise": 0,
-      "precision_adj": 1.0,
+      "accepted_additional": 0,
+      "noise": 1,
+      "precision_adj": 0.5,
       "severity_confusion": {
         "MEDIUM": {
           "HIGH": 1
@@ -426,9 +426,9 @@
     "avg_comment_length": 1002.7,
     "detected_hits": 13,
     "recall_detected": 1.0,
-    "accepted_additional": 1,
-    "noise": 1,
-    "precision_adj": 0.9286,
+    "accepted_additional": 0,
+    "noise": 2,
+    "precision_adj": 0.8667,
     "severity_confusion": {
       "HIGH": {
         "HIGH": 5
