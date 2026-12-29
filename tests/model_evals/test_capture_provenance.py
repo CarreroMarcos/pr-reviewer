@@ -8,6 +8,7 @@ scoring), E2 (eval-arm floor failure still writes a flagged pin), and E3
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 
@@ -837,6 +838,53 @@ def test_corpus_selector_scores_same_as_all_selector(tmp_path, monkeypatch):
             for key, value in all_results["per_case"][case_id].items()
             if key != "latency_ms"
         }
+
+
+def test_corpus_selector_rescore_matches_all_and_seeded():
+    """`build_baseline_from_pin`'s default-selection branch for
+    `meta.payload.cases == "corpus"` scores the same frozen seeded cases,
+    in the same per-case key order, with the same aggregate as `all` and
+    `seeded` pins."""
+    pin = json.loads(capture.PINNED_PATH.read_text(encoding="utf-8"))
+    assert pin["meta"]["payload"]["cases"] == "all"
+    baselines = {}
+    for selector in ("all", "seeded", "corpus"):
+        candidate = copy.deepcopy(pin)
+        candidate["meta"]["payload"]["cases"] = selector
+        baseline, problems = capture.build_baseline_from_pin(candidate)
+        assert problems == [], selector
+        assert set(baseline["per_case"]) == set(fixtures.SEED_SCORING_IDS), selector
+        baselines[selector] = baseline
+    corpus = baselines["corpus"]
+    for reference in ("all", "seeded"):
+        other = baselines[reference]
+        assert list(corpus["per_case"]) == list(other["per_case"])
+        assert corpus["per_case"] == other["per_case"]
+        assert corpus["aggregate"] == other["aggregate"]
+
+
+def test_holdout_selector_rescore_filters_to_captured_scorable_cases():
+    """A holdout pin (`meta.payload.cases == "holdout"`) scores exactly its
+    captured scorable cases; recall is 1.0 when every expected finding is
+    reported."""
+    cases = {}
+    for case_id in fixtures.HOLDOUT:
+        _diff, manifest, _meta = fixtures.resolve(case_id)()
+        bullets = "\n".join(
+            f"- `{finding['path']}:{finding['line']}` [{finding['severity']}] x."
+            for finding in manifest["expected_findings"]
+        )
+        cases[case_id] = {
+            "output": f"## Findings\n\n{bullets}\n\n## Risk Notes\n\nNone.\n",
+        }
+    pin = {
+        "meta": {"payload": {"cases": "holdout"}, "floors_passed": True},
+        "cases": cases,
+    }
+    baseline, problems = capture.build_baseline_from_pin(pin)
+    assert problems == []
+    assert set(baseline["per_case"]) == set(fixtures.HOLDOUT)
+    assert baseline["aggregate"]["recall"] == 1.0
 
 
 def test_scorable_case_ids_normalizes_corpus_but_not_holdout_or_explicit():

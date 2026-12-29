@@ -117,20 +117,17 @@ _UPPERCASE_PATH_FILES = frozenset(
 
 # Tests-coverage/annotation bullets (r7 adjudication) must not outrank the
 # actual defect bullet just because they sit closer to the expected line.
-# Two families, anchored to bullet descriptions so a defect description that
-# merely mentions tests incidentally (e.g. "SQLi compounded by a test coverage
-# gap") is not demoted:
-#   1. Lead-phrase coverage notes ("No tests cover...", "Missing tests...",
-#      "Tests are missing...", "Insufficient tests...").
-#   2. Predicate coverage phrasing observed on the fresh pin: a leading
-#      "Untested ...", or a subject clause asserting missing coverage via
-#      "has no test(s)", "lacks (no) test(s)", or "is/are untested".
+# Lead-phrase coverage notes are anchored to the bullet description so a
+# defect description that merely mentions tests incidentally (e.g. "SQLi
+# compounded by a test coverage gap") is not demoted:
+#   "No tests cover...", "Missing tests...", "Tests are missing...",
+#   "Insufficient tests...", "Without tests...", "Lack(s) tests...",
+#   "Need(s) tests...", "Add(ing) tests...", "test coverage".
 # A trailing `-`/`_` compound continuation (e.g. "has no test-mode guard")
 # keeps the token part of a compound identifier/term, not a coverage claim;
 # only the hyphenated `test-coverage` compound remains a coverage claim
 # (`test_coverage` has no `\b` after `test`, so it stays a defect).
-_COVERAGE_NOTE_RE = re.compile(
-    r"(?:"
+_COVERAGE_LEAD_RE = re.compile(
     r"^(?:"
     r"(?:no|missing|without)\s+(?:(?:unit|integration|regression|automated)\s+)?"
     r"tests?\b(?![\-_](?!coverage\b))"
@@ -143,8 +140,20 @@ _COVERAGE_NOTE_RE = re.compile(
     r"|test coverage\b"
     r"|add(?:ing|s)?\s+(?:a\s+|an\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
     r"tests?\b(?![\-_](?!coverage\b))"
-    r")"
-    r"|\buntested\b"
+    r")",
+    re.IGNORECASE,
+)
+# Predicate coverage phrasing observed on the fresh pin: "has/have/had no
+# test(s)", "lacks/lacking ... test(s)", and `untested` only when it is a
+# leading predicate, a copula/state-verb predicate ("is/are untested"), or
+# clause-final — not a noun modifier ("via untested input", "The untested
+# helper ...").
+_COVERAGE_PREDICATE_RE = re.compile(
+    r"(?:"
+    r"^untested\b"
+    r"|\b(?:is|are|was|were|be|been|being|remain|remains|stay|stays|seem|seems|look|looks)"
+    r"\s+untested\b"
+    r"|\buntested[.!?,;:]?$"
     r"|\b(?:has|have|had)\s+no\s+(?:(?:unit|integration|regression|automated)\s+)?"
     r"tests?\b(?![\-_](?!coverage\b))"
     r"|\b(?:lacks?|lacking)\s+(?:no\s+)?(?:(?:unit|integration|regression|automated)\s+)?"
@@ -152,16 +161,21 @@ _COVERAGE_NOTE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-# Markdown emphasis (`**No tests**`, `_No tests_`) must not hide coverage
-# phrasing, but identifiers with `_` (intra-identifier `un_tested`, edge
-# `_untested` / `untested_`, compounds `test_mode`) are preserved. Asterisk
-# delimiter runs are stripped only at token boundaries; underscores are
-# stripped only as paired emphasis delimiters around non-underscore text when
-# not flanked by word characters.
+# A predicate coverage claim is not trusted when the first clause draws a
+# contrast ("The parser has no tests but crashes on empty input.") — that
+# bullet reports a defect, not merely a coverage gap.
+_CONTRAST_RE = re.compile(r"\b(?:but|yet|however|although|though)\b", re.IGNORECASE)
+# Markdown emphasis (`**No tests**`, `_No tests_`, `__No tests__`) must not
+# hide coverage phrasing, but identifiers with `_` (intra-identifier
+# `un_tested`, edge `_untested` / `untested_`, compounds `test_mode`) and
+# paths/dunder names (`src/__untested__.py`, `__untested__`) are preserved.
+# Asterisk delimiter runs are stripped only at token boundaries; underscores
+# are stripped only as paired emphasis delimiters that are whitespace-bounded
+# (opening at start/after whitespace; closing before whitespace, end, or
+# sentence punctuation), and double-underscore delimiters only when the inner
+# text contains whitespace (so `__untested__`/`__init__` survive).
 _STAR_EMPHASIS_RE = re.compile(r"(?<![A-Za-z0-9_])\*+|\*+(?![A-Za-z0-9_])")
-_UNDERSCORE_EMPHASIS_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(_{1,2})([^_\s](?:[^_]*[^_\s])?)\1(?![A-Za-z0-9_])"
-)
+_UNDERSCORE_EMPHASIS_RE = re.compile(r"(?<!\S)(_{1,2})([^_\s](?:[^_]*[^_\s])?)\1(?=\s|$|[.,;:!?)])")
 # Broad predicate coverage phrasing is only trusted in the first sentence or
 # clause of the description, so a defect bullet's later clause (e.g.
 # `Path traversal; the handler has no tests but also ...`) stays a defect.
@@ -343,15 +357,28 @@ def _bullet_description(body: str) -> str:
         text = stripped
 
 
+def _replace_underscore_delimiters(match: re.Match[str]) -> str:
+    delimiter, inner = match.group(1), match.group(2)
+    # Dunder-style identifiers (`__untested__`, `__init__`) have no whitespace
+    # in the inner text and must not be read as emphasis delimiters.
+    if delimiter == "__" and not any(char.isspace() for char in inner):
+        return match.group(0)
+    return inner
+
+
 def _strip_markdown_emphasis(text: str) -> str:
     text = _STAR_EMPHASIS_RE.sub("", text)
-    return _UNDERSCORE_EMPHASIS_RE.sub(r"\2", text)
+    return _UNDERSCORE_EMPHASIS_RE.sub(_replace_underscore_delimiters, text)
 
 
 def _is_coverage_note(body: str) -> bool:
     description = _strip_markdown_emphasis(_bullet_description(body))
     first_clause = _FIRST_CLAUSE_RE.split(description, maxsplit=1)[0]
-    return _COVERAGE_NOTE_RE.search(first_clause) is not None
+    if _COVERAGE_LEAD_RE.search(first_clause) is not None:
+        return True
+    if _CONTRAST_RE.search(first_clause) is not None:
+        return False
+    return _COVERAGE_PREDICATE_RE.search(first_clause) is not None
 
 
 def is_coverage_note(body: str) -> bool:

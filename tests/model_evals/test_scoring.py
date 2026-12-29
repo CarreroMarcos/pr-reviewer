@@ -759,6 +759,26 @@ def test_coverage_note_preserves_edge_underscore_identifiers() -> None:
         assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
 
 
+def test_coverage_note_rejects_untested_noun_modifier_and_contrast_predicate() -> None:
+    for description in (
+        "SQL injection via untested input.",
+        "The untested helper crashes on bad input.",
+        "The parser has no tests but crashes on empty input.",
+        "Helper `__untested__` is called without validation.",
+        "Path `src/__untested__.py` is imported without validation.",
+        "The __untested__ helper is called without validation.",
+    ):
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+    for description in (
+        "Untested path-escape behavior after removing sanitize().",
+        "Ring wrap-around index change is untested at capacity boundary.",
+        "New slot boundary and false branch untested.",
+        "The path is _untested_.",
+        "__No tests__ cover this.",
+    ):
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
 def test_public_is_coverage_note_delegates_to_shared_classifier() -> None:
     assert (
         is_coverage_note("[MEDIUM] `src/app/x.py:6` — Tests are missing for this change.") is True
