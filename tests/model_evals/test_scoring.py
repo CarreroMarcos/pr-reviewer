@@ -664,12 +664,36 @@ def test_acceptable_findings_unknown_match_fails_closed_and_fabricated_noise() -
     output = _output(
         "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
         "- [HIGH] `src/app/db.py:40` — SQL injection duplicate. Fix: x.",
+        "- [LOW] `src/app/db.py:40` — No tests cover the helper. Fix: x.",
         "- [HIGH] `src/other/evil.py:1` — Fabricated. Fix: x.",
     )
     metrics = score_output("c", output, manifest)
-    assert (metrics.hits, metrics.unlabeled, metrics.fabricated) == (1, 1, 1)
-    assert (metrics.accepted_additional, metrics.noise) == (0, 2)
+    assert (metrics.hits, metrics.unlabeled, metrics.fabricated) == (1, 2, 1)
+    # Unknown match fails closed to coverage-only: coverage note accepted, non-coverage noise.
+    assert (metrics.accepted_additional, metrics.noise) == (1, 2)
     assert abs(metrics.precision_adj - 1 / 3) < 1e-9
+
+
+def test_acceptable_findings_duplicate_anchor_merges_match_any_order_independently() -> None:
+    for entries in (
+        [
+            {"path": "src/app/db.py", "line": 40, "note": "coverage default"},
+            {"path": "src/app/db.py", "line": 40, "note": "explicit any", "match": "any"},
+        ],
+        [
+            {"path": "src/app/db.py", "line": 40, "note": "explicit any", "match": "any"},
+            {"path": "src/app/db.py", "line": 40, "note": "coverage default"},
+        ],
+    ):
+        manifest = {**_MANIFEST, "acceptable_findings": entries}
+        output = _output(
+            "- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.",
+            "- [LOW] `src/app/db.py:40` — Surfaces suspicious comment. Fix: x.",
+        )
+        metrics = score_output("c", output, manifest)
+        assert (metrics.hits, metrics.unlabeled, metrics.fabricated) == (1, 1, 0)
+        assert (metrics.accepted_additional, metrics.noise) == (1, 0)
+        assert metrics.precision_adj == 1.0
 
 
 def test_coverage_note_recognizes_underclassified_missing_tests_phrasings() -> None:

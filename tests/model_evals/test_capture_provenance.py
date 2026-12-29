@@ -632,6 +632,55 @@ def test_non_default_empty_expected_capture_floor_fail(tmp_path, monkeypatch, ca
     assert "no scorable captured cases" in capsys.readouterr().err
 
 
+def test_corpus_selector_zero_scorable_quality_gate_differs_from_holdout(
+    tmp_path, monkeypatch, capsys
+):
+    """`corpus` is a default scoring selector: an empty scored selection
+    still gets the ordinary quality-floor refusal without the non-default
+    `no scorable captured cases` violation, while `holdout` appends it."""
+    monkeypatch.setattr(capture, "_select_cases", lambda selector: ["injection"])
+    monkeypatch.setattr(capture, "floor_violations", lambda aggregate: ["forced floor"])
+    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
+    out_corpus = tmp_path / "pinned_corpus_empty.json"
+    results_corpus = tmp_path / "baseline_corpus_empty.json"
+    rc = capture.main(
+        [
+            "--cases",
+            "corpus",
+            "--eval-arm",
+            "--output",
+            str(out_corpus),
+            "--results",
+            str(results_corpus),
+        ]
+    )
+    assert rc == 1
+    assert out_corpus.exists()
+    assert not results_corpus.exists()
+    corpus_err = capsys.readouterr().err
+    assert "quality floors failed (forced floor)" in corpus_err
+    assert "no scorable captured cases" not in corpus_err
+
+    out_holdout = tmp_path / "pinned_holdout_empty.json"
+    results_holdout = tmp_path / "baseline_holdout_empty.json"
+    rc2 = capture.main(
+        [
+            "--cases",
+            "holdout",
+            "--eval-arm",
+            "--output",
+            str(out_holdout),
+            "--results",
+            str(results_holdout),
+        ]
+    )
+    assert rc2 == 1
+    assert out_holdout.exists()
+    assert not results_holdout.exists()
+    holdout_err = capsys.readouterr().err
+    assert "quality floors failed (forced floor; no scorable captured cases)" in holdout_err
+
+
 def test_variant_capture_refuses_overwrite_when_only_pin_exists(tmp_path, monkeypatch, capsys):
     """Review #3 (4): pre-existing results/NAME-pin.json alone still blocks a
     `--tag NAME` run without `--force`, leaving the pin byte-unchanged."""
