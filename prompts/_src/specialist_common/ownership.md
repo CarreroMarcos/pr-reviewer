@@ -7,4 +7,5 @@ internal; a raced security control (auth, quota, lock, payment) is
 Security's.
 
 Report only the owned facet. Do not file a parallel finding for the
-other specialist's facet of the same defect.
+other specialist's facet of the same defect; the other specialist's
+finding already owns those lines.
