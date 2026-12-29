@@ -1251,6 +1251,21 @@ def test_severity_pairing_uses_coverage_note_when_only_candidate():
     assert out2["metrics"]["severity_flip_rate"] == 0.0
 
 
+def test_t046_coverage_classifier_shares_scoring_rules():
+    assert t046._is_coverage_note({"title": "Tests are missing for this change."}) is True
+    assert t046._is_coverage_note({"description": "Changed path has no test coverage."}) is True
+    assert (
+        t046._is_coverage_note({"title": "The writer has no test-mode guard and corrupts data."})
+        is False
+    )
+    assert (
+        t046._is_coverage_note(
+            {"description": "Path traversal; the handler has no tests but also unsanitized input."}
+        )
+        is False
+    )
+
+
 def _severity_case_pin(cases_spec):
     pin, base = _fixture_pin()
     for offset, (expected_sev, severities) in enumerate(cases_spec.items()):

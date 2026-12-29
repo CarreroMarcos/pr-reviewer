@@ -153,9 +153,19 @@ _COVERAGE_NOTE_RE = re.compile(
     re.IGNORECASE,
 )
 # Markdown emphasis (`**No tests**`, `_No tests_`) must not hide coverage
-# phrasing, but intra-identifier underscores (`un_tested`) are preserved:
-# strip delimiter runs only when not flanked by alphanumerics on both sides.
-_MARKDOWN_EMPHASIS_RE = re.compile(r"(?<![A-Za-z0-9])[*_]+|[*_]+(?![A-Za-z0-9])")
+# phrasing, but identifiers with `_` (intra-identifier `un_tested`, edge
+# `_untested` / `untested_`, compounds `test_mode`) are preserved. Asterisk
+# delimiter runs are stripped only at token boundaries; underscores are
+# stripped only as paired emphasis delimiters around non-underscore text when
+# not flanked by word characters.
+_STAR_EMPHASIS_RE = re.compile(r"(?<![A-Za-z0-9_])\*+|\*+(?![A-Za-z0-9_])")
+_UNDERSCORE_EMPHASIS_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(_{1,2})([^_\s](?:[^_]*[^_\s])?)\1(?![A-Za-z0-9_])"
+)
+# Broad predicate coverage phrasing is only trusted in the first sentence or
+# clause of the description, so a defect bullet's later clause (e.g.
+# `Path traversal; the handler has no tests but also ...`) stays a defect.
+_FIRST_CLAUSE_RE = re.compile(r"[.!?;](?=\s)")
 # Bracketed annotation tags (e.g. `[Requires Verification]`) and the leading
 # separators that may sit before/after them once a location is stripped.
 _ANNOTATION_TAG_RE = re.compile(r"^(?:\[[^\]]{1,40}\]\s*)+")
@@ -333,9 +343,25 @@ def _bullet_description(body: str) -> str:
         text = stripped
 
 
+def _strip_markdown_emphasis(text: str) -> str:
+    text = _STAR_EMPHASIS_RE.sub("", text)
+    return _UNDERSCORE_EMPHASIS_RE.sub(r"\2", text)
+
+
 def _is_coverage_note(body: str) -> bool:
-    description = _MARKDOWN_EMPHASIS_RE.sub("", _bullet_description(body))
-    return _COVERAGE_NOTE_RE.search(description) is not None
+    description = _strip_markdown_emphasis(_bullet_description(body))
+    first_clause = _FIRST_CLAUSE_RE.split(description, maxsplit=1)[0]
+    return _COVERAGE_NOTE_RE.search(first_clause) is not None
+
+
+def is_coverage_note(body: str) -> bool:
+    """True when a finding bullet body is merely a coverage note.
+
+    Public alias for the shared coverage classifier used by both the scorer
+    and the t046 exit-report generator (candidate title/description text can
+    be passed directly).
+    """
+    return _is_coverage_note(body)
 
 
 def _referenced_lines(body: str) -> tuple[int, ...]:

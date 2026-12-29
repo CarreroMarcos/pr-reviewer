@@ -25,7 +25,6 @@ so an accidental import never reorders a healthy path.
 import argparse
 import hashlib
 import json
-import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -240,24 +239,19 @@ def _expected_severities(case_id: str, manifest: Mapping) -> list[str | None]:
     return severities
 
 
-_COVERAGE_NOTE_RE = re.compile(
-    r"^\s*(?:no\s+tests?\b|missing\s+tests?\b|insufficient\s+tests?\b"
-    r"|tests?\s+(?:are\s+)?missing\b|no\s+test\s+coverage\b)",
-    re.IGNORECASE,
-)
-
-
 def _is_coverage_note(candidate: Mapping) -> bool:
     """Candidate whose claim is merely missing test coverage (not a defect
     severity claim). Ignored when a non-coverage candidate matches the
-    same expected defect so coverage-note severity noise cannot drive D2."""
+    same expected defect so coverage-note severity noise cannot drive D2.
+    Uses the shared scoring coverage classifier so candidate text and
+    bullet descriptions cannot drift apart."""
     title = candidate.get("title")
     description = candidate.get("description")
     return bool(
         isinstance(title, str)
-        and _COVERAGE_NOTE_RE.search(title)
+        and scoring.is_coverage_note(title)
         or isinstance(description, str)
-        and _COVERAGE_NOTE_RE.search(description)
+        and scoring.is_coverage_note(description)
     )
 
 

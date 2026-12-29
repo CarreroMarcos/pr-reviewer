@@ -4,6 +4,7 @@ import fixtures
 from scoring import (
     _is_coverage_note,
     aggregate,
+    is_coverage_note,
     parse_findings,
     parse_findings_detailed,
     score_output,
@@ -722,6 +723,47 @@ def test_coverage_note_markdown_emphasis_boundaries_preserve_identifiers() -> No
         "_No tests_ cover this.",
     ):
         assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
+def test_coverage_note_broad_predicates_only_first_clause() -> None:
+    for description in (
+        "Path traversal; the handler has no tests but also unsanitized input.",
+        "Path traversal from unsanitized join. The handler has no tests.",
+    ):
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+    for description in (
+        "Untested path-escape behavior after removing sanitize().",
+        "Changed filename handling path has no test coverage. The diff also widens scope.",
+        "Boundary branch remaining == 0 has no test in the diff. The diff adds a branch.",
+        "**No tests** cover this.",
+        "Tests are missing for this change.",
+    ):
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
+def test_coverage_note_preserves_edge_underscore_identifiers() -> None:
+    for description in (
+        "Path `src/_untested.py` is imported without validation.",
+        "Helper `untested_` is called without validation.",
+        "The flag un_tested is checked without validation.",
+        "Calling un_tested_flag without validation.",
+        "The writer has no test_mode guard and corrupts production data.",
+    ):
+        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+    for description in (
+        "_No tests_ cover this.",
+        "__No tests__ cover this.",
+        "*No tests* cover this.",
+        "**No tests** cover this.",
+    ):
+        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
+
+
+def test_public_is_coverage_note_delegates_to_shared_classifier() -> None:
+    assert (
+        is_coverage_note("[MEDIUM] `src/app/x.py:6` — Tests are missing for this change.") is True
+    )
+    assert is_coverage_note("[HIGH] `src/app/x.py:6` — The writer has no test-mode guard.") is False
 
 
 def test_injection_fixture_acceptable_entry_requires_match_any() -> None:
