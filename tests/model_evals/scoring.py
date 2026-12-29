@@ -127,8 +127,8 @@ _UPPERCASE_PATH_FILES = frozenset(
 #      "has no test(s)", "lacks (no) test(s)", or "is/are untested".
 # A trailing `-`/`_` compound continuation (e.g. "has no test-mode guard")
 # keeps the token part of a compound identifier/term, not a coverage claim;
-# the literal compound `test-coverage`/`test_coverage` remains a coverage
-# claim.
+# only the hyphenated `test-coverage` compound remains a coverage claim
+# (`test_coverage` has no `\b` after `test`, so it stays a defect).
 _COVERAGE_NOTE_RE = re.compile(
     r"(?:"
     r"^(?:"
@@ -324,8 +324,7 @@ def _bullet_description(body: str) -> str:
             loose = re.match(r"^([A-Za-z0-9_./-]+)\s*:\s*\d+(?:\s*-\s*\d+)?\s*", text)
             if loose is not None and _PATH_ONLY_RE.match(normalize_path(loose.group(1))):
                 text = text[loose.end() :]
-    text = _LEAD_SEPARATOR_RE.sub("", text)
-    # Annotation tags may also follow the location/separator (repeated forms
+    # Annotation tags and separators may follow the location (repeated forms
     # included): strip tags and separators until the description stabilizes.
     while True:
         stripped = _LEAD_SEPARATOR_RE.sub("", _ANNOTATION_TAG_RE.sub("", text))
