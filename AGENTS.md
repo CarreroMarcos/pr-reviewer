@@ -6,7 +6,7 @@ Autonomous serverless PR reviewer: a GitHub webhook triggers an AWS Lambda pipel
 
 - `lambda/` — code: thin `ingress_handler.py`, `worker_handler.py`, `viewer_handler.py`; shared contract in `lambda/common/`.
 - `terraform/` — all AWS infrastructure as code. `bootstrap/` — one-time OIDC trust stack.
-- `prompts/` — the reviewer's system/specialist prompts. `static/` — replay viewer assets.
+- `prompts/` — the reviewer's system/specialist prompts (`prompts/_src/` is the specialist source of truth; regenerate with `tools/render_prompts.py`). `static/` — replay viewer assets.
 - `tests/{unit,state_machine,contracts,model_evals,integration}/` — test tiers.
 - `specs/*/tasks.md` — task lists for the two Jira-synced specs (001 base reviewer, 004 multi-agent review).
 
@@ -17,6 +17,7 @@ uv sync --frozen --group dev
 uv run --frozen pytest -q --tb=short
 uv run --frozen ruff check .
 uv run --frozen ruff format --check .
+uv run --frozen python tools/render_prompts.py --check
 pre-commit run --all-files
 terraform -chdir=terraform init -backend=false && terraform -chdir=terraform fmt -check && terraform -chdir=terraform validate
 ```
