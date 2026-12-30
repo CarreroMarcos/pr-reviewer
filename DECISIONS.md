@@ -428,3 +428,12 @@ Supersedes the HIGH-kill clause of the evidence-gate entry above. `_route_verdic
 
 **Consequences:** test-only changes plus README snapshot/this entry; no runtime or prompt edits. Independent oracle audit found no concrete lost coverage; residuals: `CLAIM_LEASE_SECONDS` upper-bound literal pin and determinism byte-identity tests removed as §10 constant/self-comparison shapes, and registered-state viewer drift checking remains manual.
 **Current truth:** `tests/{unit,state_machine,contracts,model_evals,integration}/**` test files, `README.md` repo-stat snapshot.
+
+## 2026-12-30 — Raise LLM `max_tokens` to 65536
+
+**Context:** Post-deploy log audit (2026-12-26 → 2026-12-30) showed 11 `retry_queued` failures, all `error_class: length`, versus 150 `published` runs. Successful single-pass comments are ~2–3.5 KB (~700–1,000 output tokens), but the deepseek-v4.1-flash `reasoning_effort: "low"` call consumes most of the completion cap in reasoning tokens: PR CarreroMarcos/standards#127 reported `token_usage` 24–44k at ~155 s, then failed two heads at ~156 s when reasoning reached the `max_tokens: 32768` cap; the third attempt on the same head succeeded at 41,854 total tokens. The cap is client-set: OpenCode Go's model catalog lists `limit.output` 384,000 for `deepseek-v4.1-flash`, and DeepSeek documents `reasoning_effort` low/high/max with no hard reasoning-token budget.
+
+**Decision:** Raise `llm.MAX_TOKENS` from 32768 to 65536 (2×). Keep `reasoning_effort: "low"` unchanged so the accepted prompt-v3 evaluation profile is untouched; `finish_reason == "length"` remains a typed `LlmError("length")` retry/notice class. Update the `ARCHITECTURE.md` §2.7 value/table and the pinned `max_tokens` payload test.
+
+**Consequences:** Truncated single-pass reviews whose natural completion lands just above 32768 tokens can finish instead of being discarded by deterministic same-cap queue retries. Completions already under 32768 are unchanged because the model stops naturally. Existing eval pins record `max_tokens: 32768` as capture-time provenance (informational only; no gate compares it to production), so no prompt/fixture re-capture is triggered. Residual: a run that would genuinely need >~48k completion tokens still exceeds the 240 s read budget and surfaces as retryable `timeout`; raising the read budget is a separate env/wave-window change.
+**Current truth:** `lambda/common/llm.py`, `tests/unit/test_llm_multi_agent.py`, `ARCHITECTURE.md` §2.7 + config table.

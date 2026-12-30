@@ -1,6 +1,6 @@
 """T003: multi-agent `llm.py` contract tests (HLD-004 §9 items 2–6).
 
-Payload carries `max_tokens: 32768`; `finish_reason == "length"` raises
+Payload carries `max_tokens: 65536`; `finish_reason == "length"` raises
 `LlmError("length")`; `thinking_enabled=True` sends
 `thinking: {"type": "enabled"}` + `reasoning_effort`; `reasoning_content`
 is extracted onto `ReviewResult`; HTTP 429 with Z.AI code 1302 raises
@@ -122,11 +122,11 @@ def last_request():
 # --- §9 item 2: explicit max tokens -------------------------------------------
 
 
-def test_max_tokens_32768_sent():
+def test_max_tokens_65536_sent():
     invoke()
     _, request = last_request()
     body = json.loads(request["body"])
-    assert body["max_tokens"] == 32768
+    assert body["max_tokens"] == 65536
     assert body["max_tokens"] == llm.MAX_TOKENS
 
 
