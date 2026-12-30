@@ -52,9 +52,11 @@ TEMPERATURE = 0.2
 USER_AGENT = "serverless-pr-reviewer/1.0"
 # Provider `max_tokens` includes reasoning tokens on thinking-enabled models.
 # 16384 truncated multi-agent specialists (correctness/tests hit
-# `finish_reason: "length"`) after the DeepSeek switch; 32768 covers ~2x
-# observed completion usage while keeping generation inside the read budget.
-MAX_TOKENS = 32768
+# `finish_reason: "length"`) after the DeepSeek switch; 32768 then truncated
+# single-pass reviews whose reasoning alone reached ~29-32k tokens (the
+# published comment body is ~1k), so 65536 covers the observed reasoning
+# budget; the OpenCode Go model's output limit is 384k.
+MAX_TOKENS = 65536
 CONNECT_TIMEOUT_S = 2
 # Default server-wait budget (s): observed endpoint latency straddles a
 # 45 s budget, so the default covers the observed p99 with headroom.
