@@ -106,7 +106,7 @@ def stack(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     Table `pr-reviewer-state` (partition key `pk`, exactly as in
     `terraform/state.tf` — no GSIs exist there), queues
-    `pr-reviewer-work` (redrive to DLQ, maxReceiveCount 5, as in
+    `pr-reviewer-work` (redrive to DLQ, maxReceiveCount 3, as in
     `terraform/messaging.tf`) + `pr-reviewer-dlq`, and the five SSM
     parameters under the real names from `lambda/common/config.py`.
     """
@@ -129,7 +129,7 @@ def stack(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             # the 900 source of truth is terraform/compute.tf.
             "VisibilityTimeout": str(6 * 900),
             "MessageRetentionPeriod": "345600",
-            "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": "5"}),
+            "RedrivePolicy": json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": "3"}),
         },
     )["QueueUrl"]
     ssm = boto3.client("ssm", region_name=REGION)

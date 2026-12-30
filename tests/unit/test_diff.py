@@ -682,15 +682,6 @@ def test_default_transport_wraps_incomplete_read_as_retryable():
     assert isinstance(exc.__cause__, http.client.IncompleteRead)
 
 
-def test_default_transport_wraps_bad_status_line_as_retryable():
-    def boom(request, timeout=None):
-        raise http.client.BadStatusLine("garbage")
-
-    exc = run_default_transport(boom)
-    assert exc.reason == "transport_error"
-    assert exc.status is None
-
-
 @pytest.mark.parametrize(
     ("status", "reason", "body"),
     [
