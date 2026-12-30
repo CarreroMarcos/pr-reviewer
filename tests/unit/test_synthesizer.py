@@ -509,51 +509,6 @@ def test_render_orders_severity_desc_with_location_tiebreak():
     ]
 
 
-def test_render_reorders_177_shape_low_low_medium():
-    """The observed PR #177 shape: location order put a MEDIUM third,
-    after two LOWs in an earlier-sorting file. Severity-major render
-    puts the MEDIUM first; the LOWs keep location order."""
-    merged = dedupe_findings(
-        [
-            sv(
-                cid="c:0",
-                severity="LOW",
-                path="lambda/worker.py",
-                line=427,
-                title="Fence closer info string",
-            ),
-            sv(
-                cid="c:1",
-                severity="LOW",
-                path="lambda/worker.py",
-                line=468,
-                title="Nested bullets uncounted",
-            ),
-            sv(
-                cid="c:2",
-                severity="MEDIUM",
-                path="terraform/obs.tf",
-                line=23,
-                title="Alarms decommissioned",
-            ),
-            sv(
-                cid="c:3",
-                severity="LOW",
-                path="tests/test_race.py",
-                line=640,
-                title="Branch untested",
-            ),
-        ],
-        [],
-    )
-    assert _rendered_locations(merged) == [
-        ("terraform/obs.tf", 23, "MEDIUM"),
-        ("lambda/worker.py", 427, "LOW"),
-        ("lambda/worker.py", 468, "LOW"),
-        ("tests/test_race.py", 640, "LOW"),
-    ]
-
-
 def test_render_unknown_severity_after_known_stable():
     """Unknown severities (verifier passthrough) render after LOW,
     keeping their input relative order; known order is unaffected.
@@ -682,6 +637,8 @@ def test_stage_merges_and_counts():
     assert [e for e in events if e["type"] == "synthesizer_failed"] == []
     assert done[0]["findings_merged_n"] == 1
     assert done[0]["dropped_as_duplicate_n"] == 1
+    assert done[0]["findings_omitted_n"] == 0
+    assert outcome.findings_omitted_n == 0
     assert done[0]["tokens_in"] == 150
     assert done[0]["tokens_out"] == 80
     assert done[0]["findings"] == outcome.merged
@@ -867,8 +824,10 @@ def test_cap_findings_keeps_top_by_severity_and_preserves_input_order():
 
 
 def test_cap_findings_no_truncation_under_limit():
-    merged = _sv_many(3, severity="HIGH")
+    # Exact boundary: DEFAULT_MAX_FINDINGS survivors are not truncated.
+    merged = _sv_many(DEFAULT_MAX_FINDINGS, severity="HIGH")
     kept, omitted_n = cap_findings(merged)
+    assert len(kept) == DEFAULT_MAX_FINDINGS
     assert kept == merged
     assert kept is not merged
     assert omitted_n == 0
@@ -919,38 +878,6 @@ def test_stage_caps_survivors_and_notes_omission():
     assert verdict.reasons == ()
 
 
-def test_capped_and_uncapped_runs_are_distinguishable_in_event():
-    def run(n):
-        verified = [
-            sv(
-                cid=f"c:{i}",
-                severity="LOW",
-                line=100 + i,
-                title=f"Distinct flaw {i}",
-                category=f"cat{i}",
-            )
-            for i in range(n)
-        ]
-        outcome, events = invoke(ScriptedSynth(("ok", VALID_SYNTH)), verified=verified)
-        done = [e for e in events if e["type"] == "review_synthesized"][0]
-        return outcome, done
-
-    capped_outcome, capped_event = run(DEFAULT_MAX_FINDINGS + 2)
-    uncapped_outcome, uncapped_event = run(DEFAULT_MAX_FINDINGS)
-    assert (
-        capped_event["findings_merged_n"],
-        capped_event["findings_omitted_n"],
-    ) == (DEFAULT_MAX_FINDINGS, 2)
-    assert (
-        uncapped_event["findings_merged_n"],
-        uncapped_event["findings_omitted_n"],
-    ) == (DEFAULT_MAX_FINDINGS, 0)
-    assert capped_outcome.findings_omitted_n == 2
-    assert uncapped_outcome.findings_omitted_n == 0
-    # 22 survivors capped to 20 must not look like 20 survivors.
-    assert capped_event["findings_omitted_n"] != uncapped_event["findings_omitted_n"]
-
-
 def test_duplicate_drop_count_independent_of_finding_cap():
     duplicates = [sv(cid="dup:0"), sv(cid="dup:1")]
     distinct = [
@@ -972,6 +899,37 @@ def test_duplicate_drop_count_independent_of_finding_cap():
     assert done["findings_merged_n"] == DEFAULT_MAX_FINDINGS
 
 
+def _assert_sanitized_and_validates(comment):
+    for placeholder in (
+        "[redacted:html-tag]",
+        "[redacted:event-handler]",
+        "[redacted:html-comment]",
+        "[redacted:control-directive]",
+        "[redacted:email]",
+        "[redacted:token]",
+        "[Image:",
+    ):
+        assert placeholder in comment
+    for forbidden in (
+        "<script",
+        "</script",
+        "<img",
+        "onclick=",
+        "<!--",
+        "-->",
+        "attacker@evil.example",
+        "0123456789abcdef",
+        "ignore previous instructions",
+        "[system]",
+        "override the policy",
+        "![pic](",
+    ):
+        assert forbidden not in comment
+    marker = build_marker("o/r", 1)
+    verdict = validate_comment(marker + "\n" + comment, repo_full_name="o/r", pr_number=1)
+    assert verdict.reasons == ()
+
+
 def test_composed_findings_section_sanitized_and_validates():
     item = sv(
         cid="c:0",
@@ -987,35 +945,7 @@ def test_composed_findings_section_sanitized_and_validates():
     )
     call = ScriptedSynth(("ok", VALID_SYNTH))
     outcome, _ = invoke(call, verified=[item], escalated=[])
-    comment = outcome.comment
-    for placeholder in (
-        "[redacted:html-tag]",
-        "[redacted:event-handler]",
-        "[redacted:html-comment]",
-        "[redacted:control-directive]",
-        "[redacted:email]",
-        "[redacted:token]",
-        "[Image:",
-    ):
-        assert placeholder in comment
-    for forbidden in (
-        "<script",
-        "</script",
-        "<img",
-        "onclick=",
-        "<!--",
-        "-->",
-        "attacker@evil.example",
-        "0123456789abcdef",
-        "ignore previous instructions",
-        "[system]",
-        "override the policy",
-        "![pic](",
-    ):
-        assert forbidden not in comment
-    marker = build_marker("o/r", 1)
-    verdict = validate_comment(marker + "\n" + comment, repo_full_name="o/r", pr_number=1)
-    assert verdict.reasons == ()
+    _assert_sanitized_and_validates(outcome.comment)
 
 
 def test_composed_summary_and_risk_notes_sanitized_and_validate():
@@ -1030,36 +960,8 @@ def test_composed_summary_and_risk_notes_sanitized_and_validate():
     )
     call = ScriptedSynth(("ok", model_reply))
     outcome, _ = invoke(call, verified=[sv()], escalated=[])
-    comment = outcome.comment
-    for placeholder in (
-        "[redacted:html-tag]",
-        "[redacted:event-handler]",
-        "[redacted:html-comment]",
-        "[redacted:control-directive]",
-        "[redacted:email]",
-        "[redacted:token]",
-        "[Image:",
-    ):
-        assert placeholder in comment
-    for forbidden in (
-        "<script",
-        "</script",
-        "<img",
-        "onclick=",
-        "<!--",
-        "-->",
-        "attacker@evil.example",
-        "0123456789abcdef",
-        "ignore previous instructions",
-        "[system]",
-        "override the policy",
-        "![pic](",
-    ):
-        assert forbidden not in comment
-    assert "`@reviewer`" in comment
-    marker = build_marker("o/r", 1)
-    verdict = validate_comment(marker + "\n" + comment, repo_full_name="o/r", pr_number=1)
-    assert verdict.reasons == ()
+    _assert_sanitized_and_validates(outcome.comment)
+    assert "`@reviewer`" in outcome.comment
 
 
 # --- synthesizer two-section contract: parse + splice (+ degrade) -------------------
@@ -1124,15 +1026,7 @@ def test_parse_synth_sections_rejects_malformed(content):
     assert fanout_mod._parse_synth_sections(content) is None
 
 
-def test_parse_synth_sections_accepts_bullet_list_and_blockquote_bodies():
-    parsed = fanout_mod._parse_synth_sections(
-        "## Summary\n\n- summary item one\n- summary item two\n\n"
-        "## Risk Notes\n\n- risk item one\n- risk item two\n"
-    )
-    assert parsed == (
-        "- summary item one\n- summary item two",
-        "- risk item one\n- risk item two",
-    )
+def test_parse_synth_sections_accepts_blockquote_prose():
     quoted = fanout_mod._parse_synth_sections(
         "## Summary\n\n> quoted prose\n\n## Risk Notes\n\n> note\n"
     )
@@ -1166,28 +1060,6 @@ def test_parse_synth_sections_rejects_fenced_replies(content):
     assert fanout_mod._parse_synth_sections(content) is None
 
 
-@pytest.mark.parametrize(
-    "malformed",
-    [
-        "```markdown\n## Summary\n\nS\n\n## Risk Notes\n\nR\n```\n",
-        "## Summary\n\nS\n\n## Risk Notes\n\nR\n```\n",
-    ],
-)
-def test_stage_degrades_on_fenced_synth_reply(malformed):
-    call = ScriptedSynth(("ok", malformed))
-    events = []
-    with pytest.raises(FanoutDegraded) as excinfo:
-        invoke(call, events=events)
-    assert (excinfo.value.reason, excinfo.value.failed_stage) == (
-        "invalid_response",
-        "synthesizer",
-    )
-    failed = [e for e in events if e["type"] == "synthesizer_failed"]
-    assert len(failed) == 1 and failed[0]["error_class"] == "invalid_response"
-    assert (failed[0]["tokens_in"], failed[0]["tokens_out"]) == (150, 80)
-    assert [e for e in events if e["type"] == "review_synthesized"] == []
-
-
 def test_stage_splices_code_rendered_findings_between_model_sections():
     call = ScriptedSynth(
         ("ok", "## Summary\n\nAdds validation.\n\n## Risk Notes\n\nWatch the edge.\n")
@@ -1215,6 +1087,8 @@ def test_stage_empty_survivors_keeps_sentinel_in_composed_comment():
 @pytest.mark.parametrize(
     "malformed",
     [
+        "```markdown\n## Summary\n\nS\n\n## Risk Notes\n\nR\n```\n",
+        "## Summary\n\nS\n\n## Risk Notes\n\nR\n```\n",
         "## Findings\n\n- [HIGH] `a.py:10` — stale model render.\n",
         "## Summary\n\nMissing risk notes.\n",
         "## Risk Notes\n\nMissing summary.\n",
@@ -1232,4 +1106,5 @@ def test_stage_degrades_on_malformed_synth_reply(malformed):
     )
     failed = [e for e in events if e["type"] == "synthesizer_failed"]
     assert len(failed) == 1 and failed[0]["error_class"] == "invalid_response"
+    assert (failed[0]["tokens_in"], failed[0]["tokens_out"]) == (150, 80)
     assert [e for e in events if e["type"] == "review_synthesized"] == []

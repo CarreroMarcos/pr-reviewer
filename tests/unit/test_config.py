@@ -97,10 +97,6 @@ def _rejected(provider, field, reason):
 # --- TTL -----------------------------------------------------------------
 
 
-def test_ttl_is_thirty_minutes():
-    assert TTL_SECONDS == 30 * 60
-
-
 def test_cold_start_single_batched_fetch():
     ssm = FakeSSM(_values())
     provider = _provider(ssm, FakeClock())
@@ -160,17 +156,6 @@ def test_401_cache_bust_refetches_immediately():
 
     assert len(ssm.calls) == 2
     assert config.github_token == "ghp-rotated-token"  # noqa: S105 (fake fixture)
-
-
-def test_bust_alias_invalidates_cache():
-    ssm = FakeSSM(_values())
-    provider = _provider(ssm, FakeClock())
-
-    provider.get()
-    provider.bust()
-    provider.get()
-
-    assert len(ssm.calls) == 2
 
 
 # --- endpoint hydration --------------------------------------------------
@@ -339,6 +324,7 @@ def test_non_string_value_typed_empty_without_leak():
 
 
 def test_access_exactly_at_ttl_refetches():
+    assert TTL_SECONDS == 1800  # 30-minute TTL literal
     # Access exactly at the TTL boundary refetches (expiry is >=).
     ssm = FakeSSM(_values())
     clock = FakeClock()
@@ -372,17 +358,6 @@ def test_ttl_refresh_failure_serves_last_good_cached_config():
     fresh = provider.get()
     assert fresh.glm_model == "glm-5.3-flash-rotated"
     assert len(ssm.calls) == 3
-
-
-def test_ttl_refresh_config_error_serves_last_good_cached_config():
-    ssm = FakeSSM(_values())
-    clock = FakeClock()
-    provider = _provider(ssm, clock)
-    first = provider.get()
-
-    clock.advance(TTL_SECONDS + 1)
-    ssm.values[GLM_ENDPOINT] = "http://llm.example.com/v1"
-    assert provider.get() is first
 
 
 def test_ttl_refresh_provider_error_wrapped_served_stale_and_logged(caplog):

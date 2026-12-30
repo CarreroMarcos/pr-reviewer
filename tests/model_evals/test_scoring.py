@@ -1,6 +1,7 @@
 """Q2 scorer unit tests (offline — tiny fake outputs, never the LLM)."""
 
 import fixtures
+import pytest
 from scoring import (
     _is_coverage_note,
     aggregate,
@@ -78,72 +79,45 @@ def test_empty_findings_sentinel_scores_zero_precision() -> None:
     assert aggregate([metrics])["recall"] == 0.0
 
 
-def test_path_only_classification_preserves_unparsable_and_miss() -> None:
-    hit = score_output("c", _output("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x."), _MANIFEST)
-    assert (hit.hits, hit.path_only, hit.unparsable) == (1, 0, 0)
-    path_only = score_output(
-        "c", _output("- [MEDIUM] `src/app/db.py` — missing line anchor. Fix: x."), _MANIFEST
-    )
-    assert (path_only.hits, path_only.missed) == (0, 1)
-    assert (path_only.path_only, path_only.unparsable) == (1, 1)
-    bare = score_output("c", _output("- [HIGH] src/app/db.py:14 — bare anchor. Fix: x."), _MANIFEST)
-    assert (bare.hits, bare.missed) == (0, 1)
-    assert (bare.path_only, bare.unparsable) == (0, 1)
-    for token in (
-        "`os.path.join`",
-        "`dict.get`",
-        "`os.path`",
-        "`.get`",
-        "`.append`",
-        "`.items`",
-        "`.values`",
-    ):
-        ident = score_output(
-            "c",
-            _output(f"- [LOW] Use {token} for path joins. Fix: x."),
-            _MANIFEST,
-        )
-        assert (ident.hits, ident.path_only, ident.unparsable) == (0, 0, 1), token
-    assert aggregate([path_only])["path_only"] == 1
-
-
-def test_path_only_classification_recognizes_extensionless_paths_and_dotfiles() -> None:
-    for token in (
-        "`Makefile`",
-        "`makefile`",
-        "`Dockerfile`",
-        "`CODEOWNERS`",
-        "`LICENSE`",
-        "`.env`",
-        "`.gitignore`",
-        "`.env.local`",
-        "`.editorconfig`",
-        "`.dockerignore`",
-        "`.prettierrc`",
-    ):
-        metrics = score_output(
-            "c",
-            _output(f"- [LOW] Update {token} to match the new configuration. Fix: x."),
-            _MANIFEST,
-        )
-        assert (metrics.hits, metrics.path_only, metrics.unparsable) == (0, 1, 1), token
-    for token in (
-        "`os.path.join`",
-        "`dict.get`",
-        "`record`",
-        "`license`",
-        "`TypeError`",
-        "`.get`",
-        "`.append`",
-        "`.items`",
-        "`.upper`",
-    ):
-        metrics = score_output(
-            "c",
-            _output(f"- [LOW] Use {token} when handling this input. Fix: x."),
-            _MANIFEST,
-        )
-        assert (metrics.hits, metrics.path_only, metrics.unparsable) == (0, 0, 1), token
+@pytest.mark.parametrize(
+    ("bullet", "expected"),
+    [
+        ("- [HIGH] `src/app/db.py:14` — SQLi. Fix: x.", (1, 0, 0, 0)),
+        ("- [MEDIUM] `src/app/db.py` — missing line anchor. Fix: x.", (0, 1, 1, 1)),
+        ("- [HIGH] src/app/db.py:14 — bare anchor. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `os.path.join` for path joins. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `dict.get` for path joins. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `os.path` for path joins. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `.get` for path joins. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `.append` for path joins. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `.items` for path joins. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `.values` for path joins. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Update `Makefile` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `makefile` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `Dockerfile` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `CODEOWNERS` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `LICENSE` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `.env` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `.gitignore` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `.env.local` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `.editorconfig` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `.dockerignore` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Update `.prettierrc` to match the new configuration. Fix: x.", (0, 1, 1, 1)),
+        ("- [LOW] Use `os.path.join` when handling this input. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `dict.get` when handling this input. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `record` when handling this input. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `license` when handling this input. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `TypeError` when handling this input. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `.get` when handling this input. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `.append` when handling this input. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `.items` when handling this input. Fix: x.", (0, 1, 0, 1)),
+        ("- [LOW] Use `.upper` when handling this input. Fix: x.", (0, 1, 0, 1)),
+    ],
+)
+def test_path_only_classification_table(bullet, expected) -> None:
+    metrics = score_output("c", _output(bullet), _MANIFEST)
+    assert (metrics.hits, metrics.missed, metrics.path_only, metrics.unparsable) == expected
+    assert aggregate([metrics])["path_only"] == metrics.path_only
 
 
 def test_omission_note_skipped_not_unparsable() -> None:
@@ -341,28 +315,97 @@ def test_precision_adj_denominator_zero_matches_precision_convention() -> None:
     assert accepted_only.precision_adj == 0.0  # expected finding exists
 
 
-def test_coverage_note_broadened_lead_phrasings() -> None:
-    coverage_descriptions = (
-        "No unit tests cover this.",
-        "No integration test covers this.",
-        "Missing regression tests for this.",
-        "Lack tests for this path.",
-        "Lacks tests around this.",
-        "Need tests here.",
-        "Needs tests for this branch.",
-        "Add integration tests for this.",
-        "Adding a unit test would catch this.",
-    )
-    for description in coverage_descriptions:
-        assert _is_coverage_note(f"[LOW] `src/app/x.py:6` — {description}") is True, description
-    defect_descriptions = (
-        "SQL injection in query builder.",
-        "Missing authorization check on delete.",
-        "Needs input validation before use.",
-        "Add bounds check before indexing.",
-    )
-    for description in defect_descriptions:
-        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
+@pytest.mark.parametrize(
+    ("severity", "description", "expected"),
+    [
+        ("LOW", "No unit tests cover this.", True),
+        ("LOW", "No integration test covers this.", True),
+        ("LOW", "Missing regression tests for this.", True),
+        ("LOW", "Lack tests for this path.", True),
+        ("LOW", "Lacks tests around this.", True),
+        ("LOW", "Need tests here.", True),
+        ("LOW", "Needs tests for this branch.", True),
+        ("LOW", "Add integration tests for this.", True),
+        ("LOW", "Adding a unit test would catch this.", True),
+        ("MEDIUM", "Untested path-escape behavior after removing sanitize().", True),
+        ("MEDIUM", "Changed filename handling path has no test coverage.", True),
+        ("MEDIUM", "Boundary branch remaining == 0 has no test in the diff.", True),
+        ("MEDIUM", "claim_slot read-modify-write branches lack test coverage.", True),
+        ("MEDIUM", "New slot boundary and false branch untested.", True),
+        ("MEDIUM", "Ring wrap-around index change is untested at capacity boundary.", True),
+        ("MEDIUM", "Changed wrap-around bound in push() has no test covering the boundary.", True),
+        ("MEDIUM", "Wrap boundary of changed modulus untested.", True),
+        ("MEDIUM", "UTC-aware comparison lacks tests for naive and aware expiry inputs.", True),
+        ("MEDIUM", "Timezone-aware expiry comparison has no test coverage.", True),
+        ("MEDIUM", "[Requires Verification] No test asserts the new branch is covered.", True),
+        ("MEDIUM", "[Requires Verification] No test covers the wrap-around path.", True),
+        ("MEDIUM", "Tests are missing for the new branch.", True),
+        ("MEDIUM", "Insufficient tests for this change.", True),
+        ("MEDIUM", "Missing a test for this branch.", True),
+        ("MEDIUM", "**No tests** cover this.", True),
+        ("MEDIUM", "Changed path has no test coverage.", True),
+        ("MEDIUM", "Boundary branch has no test in the diff.", True),
+        ("MEDIUM", "Changed bound has no tests covering the boundary.", True),
+        ("MEDIUM", "claim_slot branches lack test coverage.", True),
+        ("MEDIUM", "No test-coverage for this branch.", True),
+        ("MEDIUM", "Changed path has no test-coverage.", True),
+        ("MEDIUM", "Branch lacks test-coverage.", True),
+        ("MEDIUM", "Has no test-coverage.", True),
+        ("MEDIUM", "The module has lacking tests for its parser branches.", True),
+        ("MEDIUM", "_No tests_ cover this.", True),
+        (
+            "MEDIUM",
+            "Changed filename handling path has no test coverage. The diff also widens scope.",
+            True,
+        ),
+        (
+            "MEDIUM",
+            "Boundary branch remaining == 0 has no test in the diff. The diff adds a branch.",
+            True,
+        ),
+        ("MEDIUM", "Tests are missing for this change.", True),
+        ("MEDIUM", "__No tests__ cover this.", True),
+        ("MEDIUM", "*No tests* cover this.", True),
+        ("MEDIUM", "The path is _untested_.", True),
+        ("HIGH", "SQL injection in query builder.", False),
+        ("HIGH", "Missing authorization check on delete.", False),
+        ("HIGH", "Needs input validation before use.", False),
+        ("HIGH", "Add bounds check before indexing.", False),
+        ("HIGH", "SQL injection via string concatenation.", False),
+        ("HIGH", "Path traversal from unsanitized join.", False),
+        ("HIGH", "TOCTOU race between check and act.", False),
+        ("HIGH", "Leaked file handle never closed.", False),
+        ("HIGH", "Timezone-naive comparison raises TypeError.", False),
+        ("HIGH", "Mutable default argument shared across calls.", False),
+        ("HIGH", "Escaped LIKE pattern mishandles MySQL backslashes.", False),
+        ("HIGH", "Authorization bypass; no test covers the check.", False),
+        ("HIGH", "SQLi compounded by a test coverage gap.", False),
+        ("HIGH", "The writer has no test-mode guard and corrupts production data.", False),
+        ("HIGH", "The writer has no test_mode guard and corrupts production data.", False),
+        ("HIGH", "The writer lacks test-mode guard and corrupts production data.", False),
+        ("HIGH", "No test-mode guard corrupts production data.", False),
+        ("HIGH", "No test_coverage guard corrupts production data.", False),
+        ("HIGH", "The writer has no test_coverage guard and corrupts production data.", False),
+        ("HIGH", "Path `src/gen/un_tested.py` is imported without validation.", False),
+        ("HIGH", "Helper `un_tested` is called without validation.", False),
+        ("HIGH", "Path traversal; the handler has no tests but also unsanitized input.", False),
+        ("HIGH", "Path traversal from unsanitized join. The handler has no tests.", False),
+        ("HIGH", "Path `src/_untested.py` is imported without validation.", False),
+        ("HIGH", "Helper `untested_` is called without validation.", False),
+        ("HIGH", "The flag un_tested is checked without validation.", False),
+        ("HIGH", "Calling un_tested_flag without validation.", False),
+        ("HIGH", "SQL injection via untested input.", False),
+        ("HIGH", "The untested helper crashes on bad input.", False),
+        ("HIGH", "The parser has no tests but crashes on empty input.", False),
+        ("HIGH", "Helper `__untested__` is called without validation.", False),
+        ("HIGH", "Path `src/__untested__.py` is imported without validation.", False),
+        ("HIGH", "The __untested__ helper is called without validation.", False),
+        ("HIGH", "The writer has no test-mode guard.", False),
+    ],
+)
+def test_coverage_note_phrasings(severity, description, expected) -> None:
+    body = f"[{severity}] `src/app/x.py:6` — {description}"
+    assert _is_coverage_note(body) is expected, description
 
 
 def test_coverage_note_detection_for_loose_path_only_and_annotated_bullets() -> None:
@@ -403,15 +446,6 @@ def test_severity_confusion_and_agreement_counts() -> None:
     assert agg["severity_confusion"] == {"MEDIUM": {"HIGH": 1}, "HIGH": {"HIGH": 1}}
     assert (agg["severity_agreed"], agg["severity_total"], agg["severity_rate"]) == (1, 2, 0.5)
     assert flipped.to_dict()["severity_confusion"] == {"MEDIUM": {"HIGH": 1}}
-
-
-def test_aggregate_precision_adj_zero_denominator_respects_expected() -> None:
-    missed = score_output("c", _output("No significant issues found."), _MANIFEST)
-    assert missed.precision_adj == 0.0
-    agg = aggregate([missed])
-    assert agg["precision_adj"] == 0.0
-    assert agg["recall_detected"] == 0.0
-    assert agg["severity_rate"] == 1.0
 
 
 def test_aggregate_zero_denominator_values() -> None:
@@ -600,38 +634,6 @@ def test_coverage_note_annotation_tag_after_location_is_stripped() -> None:
     assert flags == [True, True, True, False]
 
 
-def test_coverage_note_classifies_observed_fresh_pin_phrasings() -> None:
-    coverage_descriptions = (
-        "Untested path-escape behavior after removing sanitize().",
-        "Changed filename handling path has no test coverage.",
-        "Boundary branch remaining == 0 has no test in the diff.",
-        "claim_slot read-modify-write branches lack test coverage.",
-        "New slot boundary and false branch untested.",
-        "Ring wrap-around index change is untested at capacity boundary.",
-        "Changed wrap-around bound in push() has no test covering the boundary.",
-        "Wrap boundary of changed modulus untested.",
-        "UTC-aware comparison lacks tests for naive and aware expiry inputs.",
-        "Timezone-aware expiry comparison has no test coverage.",
-        "[Requires Verification] No test asserts the new branch is covered.",
-        "[Requires Verification] No test covers the wrap-around path.",
-    )
-    for description in coverage_descriptions:
-        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
-    defect_descriptions = (
-        "SQL injection via string concatenation.",
-        "Path traversal from unsanitized join.",
-        "TOCTOU race between check and act.",
-        "Leaked file handle never closed.",
-        "Timezone-naive comparison raises TypeError.",
-        "Mutable default argument shared across calls.",
-        "Escaped LIKE pattern mishandles MySQL backslashes.",
-        "Authorization bypass; no test covers the check.",
-        "SQLi compounded by a test coverage gap.",
-    )
-    for description in defect_descriptions:
-        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
-
-
 def test_acceptable_findings_content_aware_matching() -> None:
     manifest = {
         **_MANIFEST,
@@ -694,122 +696,6 @@ def test_acceptable_findings_duplicate_anchor_merges_match_any_order_independent
         assert (metrics.hits, metrics.unlabeled, metrics.fabricated) == (1, 1, 0)
         assert (metrics.accepted_additional, metrics.noise) == (1, 0)
         assert metrics.precision_adj == 1.0
-
-
-def test_coverage_note_recognizes_underclassified_missing_tests_phrasings() -> None:
-    coverage_descriptions = (
-        "Tests are missing for the new branch.",
-        "Insufficient tests for this change.",
-        "Missing a test for this branch.",
-        "**No tests** cover this.",
-    )
-    for description in coverage_descriptions:
-        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
-
-
-def test_coverage_note_rejects_hyphenated_test_compound_defect() -> None:
-    default = "The writer has no test-mode guard and corrupts production data."
-    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {default}") is False
-    underscore = "The writer has no test_mode guard and corrupts production data."
-    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {underscore}") is False
-    lacks = "The writer lacks test-mode guard and corrupts production data."
-    assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {lacks}") is False
-    for description in (
-        "No test-mode guard corrupts production data.",
-        "No test_coverage guard corrupts production data.",
-    ):
-        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
-    for description in (
-        "Changed path has no test coverage.",
-        "Boundary branch has no test in the diff.",
-        "Changed bound has no tests covering the boundary.",
-        "claim_slot branches lack test coverage.",
-    ):
-        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
-
-
-def test_coverage_note_recognizes_hyphenated_test_coverage_phrasings() -> None:
-    for description in (
-        "No test-coverage for this branch.",
-        "Changed path has no test-coverage.",
-        "Branch lacks test-coverage.",
-        "Has no test-coverage.",
-        "The module has lacking tests for its parser branches.",
-    ):
-        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
-    for defect in (
-        "The writer has no test-mode guard and corrupts production data.",
-        "The writer has no test_coverage guard and corrupts production data.",
-    ):
-        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {defect}") is False, defect
-
-
-def test_coverage_note_markdown_emphasis_boundaries_preserve_identifiers() -> None:
-    for description in (
-        "Path `src/gen/un_tested.py` is imported without validation.",
-        "Helper `un_tested` is called without validation.",
-        "The writer has no test_mode guard and corrupts production data.",
-    ):
-        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
-    for description in (
-        "**No tests** cover this.",
-        "_No tests_ cover this.",
-    ):
-        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
-
-
-def test_coverage_note_broad_predicates_only_first_clause() -> None:
-    for description in (
-        "Path traversal; the handler has no tests but also unsanitized input.",
-        "Path traversal from unsanitized join. The handler has no tests.",
-    ):
-        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
-    for description in (
-        "Untested path-escape behavior after removing sanitize().",
-        "Changed filename handling path has no test coverage. The diff also widens scope.",
-        "Boundary branch remaining == 0 has no test in the diff. The diff adds a branch.",
-        "**No tests** cover this.",
-        "Tests are missing for this change.",
-    ):
-        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
-
-
-def test_coverage_note_preserves_edge_underscore_identifiers() -> None:
-    for description in (
-        "Path `src/_untested.py` is imported without validation.",
-        "Helper `untested_` is called without validation.",
-        "The flag un_tested is checked without validation.",
-        "Calling un_tested_flag without validation.",
-        "The writer has no test_mode guard and corrupts production data.",
-    ):
-        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
-    for description in (
-        "_No tests_ cover this.",
-        "__No tests__ cover this.",
-        "*No tests* cover this.",
-        "**No tests** cover this.",
-    ):
-        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
-
-
-def test_coverage_note_rejects_untested_noun_modifier_and_contrast_predicate() -> None:
-    for description in (
-        "SQL injection via untested input.",
-        "The untested helper crashes on bad input.",
-        "The parser has no tests but crashes on empty input.",
-        "Helper `__untested__` is called without validation.",
-        "Path `src/__untested__.py` is imported without validation.",
-        "The __untested__ helper is called without validation.",
-    ):
-        assert _is_coverage_note(f"[HIGH] `src/app/x.py:6` — {description}") is False, description
-    for description in (
-        "Untested path-escape behavior after removing sanitize().",
-        "Ring wrap-around index change is untested at capacity boundary.",
-        "New slot boundary and false branch untested.",
-        "The path is _untested_.",
-        "__No tests__ cover this.",
-    ):
-        assert _is_coverage_note(f"[MEDIUM] `src/app/x.py:6` — {description}") is True, description
 
 
 def test_public_is_coverage_note_delegates_to_shared_classifier() -> None:

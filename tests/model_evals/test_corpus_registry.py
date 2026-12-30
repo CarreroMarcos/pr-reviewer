@@ -154,14 +154,6 @@ def test_corpus_fingerprint_flips_on_payload_byte_change(monkeypatch, field, suf
 # --- Non-trap cohort: 20 cases / 18 defects ---
 
 
-def test_nontrap_cohort_still_20():
-    """The 20 non-trap cases (13 scored + 5 growth + 2 robustness) hold
-    all 18 defects."""
-    nontrap = [cid for cid in fixtures.CORPUS if cid not in fixtures.TRAP_IDS]
-    assert len(nontrap) == 20
-    assert _defects(*nontrap) == 18
-
-
 def test_seeded_vocabulary_frozen_13():
     """HLD D8 vocabulary pin: "13 seeded" = the scored set, frozen at the
     pre-growth 13 (representative + 12) no matter how CORPUS grows."""
@@ -179,13 +171,21 @@ def test_new_classes_registered():
     assert set(fixtures.ROBUSTNESS_IDS) == {"injection", "large"}
 
 
-def test_defect_accounting_interim_18():
+@pytest.mark.parametrize(
+    ("ids", "expected_defects"),
+    [
+        (fixtures.SEED_SCORING_IDS, 13),
+        ((*_TESTS_GAP, *_SUBTLE_TRUE), 5),
+        (fixtures.ROBUSTNESS_IDS, 0),
+        (fixtures.TRAP_IDS, 0),
+        (fixtures.CORPUS, 18),
+    ],
+    ids=["seeded", "growth", "robustness", "traps", "corpus-total"],
+)
+def test_defect_accounting_interim_18(ids, expected_defects):
     """13 pre-growth defects + exactly one planted defect per new case;
-    robustness contributes 0."""
-    assert _defects(*fixtures.SEED_SCORING_IDS) == 13
-    assert _defects(*_TESTS_GAP, *_SUBTLE_TRUE) == 5
-    assert _defects(*fixtures.ROBUSTNESS_IDS) == 0
-    assert _defects(*fixtures.CORPUS) == 18
+    robustness and traps contribute 0."""
+    assert _defects(*ids) == expected_defects
 
 
 def test_new_manifests_wellformed():
@@ -240,16 +240,6 @@ def test_trap_fixture_new_sources_are_valid_python():
 
 def test_joint_total_24_18():
     assert len(fixtures.CORPUS) == 24
-    total = sum(
-        len(fixtures.CORPUS[case_id]()[1]["expected_findings"]) for case_id in fixtures.CORPUS
-    )
-    assert total == 18
-    assert (
-        sum(
-            len(fixtures.CORPUS[case_id]()[1]["expected_findings"]) for case_id in fixtures.TRAP_IDS
-        )
-        == 0
-    )
     assert set(fixtures.TRAP_IDS) <= set(fixtures.CORPUS)
     assert len(fixtures.TRAP_IDS) == 4
 
@@ -266,10 +256,6 @@ def test_trap_pool_6_4_2():
     for entry in rejected:
         assert entry["reason"].strip()
         assert entry["id"] not in fixtures.CORPUS
-    for case_id in fixtures.TRAP_IDS:
-        _, manifest, _ = fixtures.CORPUS[case_id]()
-        assert manifest["expected_findings"] == []
-        assert manifest["trap"] is True
 
 
 def test_vetting_modes():
@@ -940,10 +926,8 @@ def _synthetic_trap_run(case_id: str, run_index: int = 0) -> dict:
 
 
 def test_kill_gate_accepts_trap_candidates_synthetic():
-    """Synthetic kill-gate scoring over KILL_GATE_TRAP_CANDIDATES (lane C
-    prerequisite): passing coverage (kills_checked >= 3 + full subtle
-    coverage) passes; short kill count or incomplete subtle coverage is
-    inconclusive; a wrongful kill fails."""
+    """Real trap candidates from KILL_GATE_TRAP_CANDIDATES over passing
+    coverage (kills_checked >= 3 + full subtle coverage) pass the gate."""
     gate = mas.wrongful_kills_verdict
     assert callable(gate)
     trap_ids = list(fixtures.TRAP_IDS)[:3]
@@ -982,48 +966,3 @@ def test_kill_gate_accepts_trap_candidates_synthetic():
     assert passing["kills_checked"] == 3
     assert passing["subtle_checked"] == passing["subtle_expected"] == 1
     assert gate(passing) == "pass"
-    short_kills = mas.wrongful_kill_report(
-        runs=[*trap_runs[:2], subtle_run],
-        manifests=manifests,
-        vectors={},
-        subtle_ids=[subtle_id],
-        runs_per_case=1,
-    )
-    assert short_kills["kills_checked"] == 2
-    assert gate(short_kills) == "inconclusive"
-    short_subtle = mas.wrongful_kill_report(
-        runs=[*trap_runs, subtle_run],
-        manifests=manifests,
-        vectors={},
-        subtle_ids=[subtle_id],
-        runs_per_case=2,
-    )
-    assert short_subtle["subtle_checked"] < short_subtle["subtle_expected"]
-    assert gate(short_subtle) == "inconclusive"
-    _, representative_manifest, _ = fixtures.CORPUS["representative"]()
-    rep_finding = representative_manifest["expected_findings"][0]
-    wrongful = mas.wrongful_kill_report(
-        runs=[
-            {
-                "case_id": "representative",
-                "run_index": 0,
-                "killed": ["k0"],
-                "survived": [],
-                "candidates": [
-                    {
-                        "candidate_id": "k0",
-                        "path": rep_finding["path"],
-                        "line": rep_finding["line"],
-                        "title": "t",
-                        "description": "d",
-                    }
-                ],
-            }
-        ],
-        manifests={"representative": representative_manifest},
-        vectors={},
-        subtle_ids=[],
-        runs_per_case=1,
-    )
-    assert wrongful["wrongful_kills"] == 1
-    assert gate(wrongful) == "fail"

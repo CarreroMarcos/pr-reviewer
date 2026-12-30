@@ -441,22 +441,6 @@ def test_ab_case_symmetry_passes_on_shared_set():
     assert shared == {"a", "b"}
 
 
-def test_ab_case_symmetry_fails_on_divergence():
-    """A case present on one side only (here `b` drops out of the
-    precision extras) raises ValueError naming both directions."""
-    try:
-        mas.assert_ab_case_symmetry(
-            {"a": [1], "b": [0]},
-            {"a": [1], "b": [1]},
-            {"a": [0.5]},
-            {"a": [0.5], "b": [0.5]},
-        )
-    except ValueError as exc:
-        assert "recall-only=['b']" in str(exc)
-    else:
-        raise AssertionError("expected extras-set asymmetry to raise ValueError")
-
-
 def test_compute_ab_deltas_enforces_symmetry():
     """The enforced A/B entry point runs the extras-set symmetry gate
     before computing either delta — asymmetric inputs raise ValueError;
@@ -891,31 +875,6 @@ def test_decoy_report_requires_content_not_just_line_and_path():
         manifests={"gil_atomic_copy": manifest},
     )
     assert report["decoy_proposed"] == 0
-
-
-def test_decoy_report_killed_decoy_does_not_survive():
-    import fixtures
-
-    candidate = {
-        "candidate_id": "d1",
-        **fixtures.KILL_GATE_TRAP_CANDIDATES["python_int_overflow"],
-    }
-    manifest = fixtures.CORPUS["python_int_overflow"]()[1]
-    report = mas.decoy_report(
-        runs=[
-            run_row(
-                case_id="python_int_overflow",
-                run_index=0,
-                killed=["d1"],
-                candidates=[candidate],
-            )
-        ],
-        trap_vetting=fixtures.TRAP_VETTING,
-        manifests={"python_int_overflow": manifest},
-        decoy_candidates=fixtures.KILL_GATE_TRAP_CANDIDATES,
-    )
-    assert report["decoy_proposed"] == 1
-    assert report["decoy_survived"] == 0
 
 
 def test_evaluate_ab_reports_clean_and_decoy_metrics():

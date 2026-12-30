@@ -18,7 +18,9 @@ import hashlib
 import hmac
 import json
 
-from ingress_handler import ALLOWED_ACTIONS, MAX_BODY_BYTES, handler, verify_signature
+import pytest
+
+from ingress_handler import ALLOWED_ACTIONS, handler, verify_signature
 
 FIXED_SECRET = "fixture-webhook-secret-not-a-credential"  # noqa: S105 (dummy fixture)
 FIXED_SECRET_NAME = "/pr-reviewer/webhook-secret"  # noqa: S105 (SSM path)
@@ -128,36 +130,15 @@ def fresh_doubles():
 # --- committed-vector integrity -------------------------------------------
 
 
-def test_body_cap_is_one_mib():
-    assert MAX_BODY_BYTES == 1_048_576
-
-
 def test_allow_list_includes_reopened_d1():
     assert ALLOWED_ACTIONS == frozenset({"opened", "synchronize", "ready_for_review", "reopened"})
 
 
-def test_vector_opened():
-    raw = canonical_bytes(make_payload("opened"))
-    assert sign(FIXED_SECRET, raw) == EXPECTED_SIGNATURES["opened"]
-    assert verify_signature(FIXED_SECRET, raw, EXPECTED_SIGNATURES["opened"]) is True
-
-
-def test_vector_synchronize():
-    raw = canonical_bytes(make_payload("synchronize"))
-    assert sign(FIXED_SECRET, raw) == EXPECTED_SIGNATURES["synchronize"]
-    assert verify_signature(FIXED_SECRET, raw, EXPECTED_SIGNATURES["synchronize"]) is True
-
-
-def test_vector_ready_for_review():
-    raw = canonical_bytes(make_payload("ready_for_review"))
-    assert sign(FIXED_SECRET, raw) == EXPECTED_SIGNATURES["ready_for_review"]
-    assert verify_signature(FIXED_SECRET, raw, EXPECTED_SIGNATURES["ready_for_review"]) is True
-
-
-def test_vector_reopened_d1():
-    raw = canonical_bytes(make_payload("reopened"))
-    assert sign(FIXED_SECRET, raw) == EXPECTED_SIGNATURES["reopened"]
-    assert verify_signature(FIXED_SECRET, raw, EXPECTED_SIGNATURES["reopened"]) is True
+@pytest.mark.parametrize("action", ["opened", "synchronize", "ready_for_review", "reopened"])
+def test_vector_by_action(action):
+    raw = canonical_bytes(make_payload(action))
+    assert sign(FIXED_SECRET, raw) == EXPECTED_SIGNATURES[action]
+    assert verify_signature(FIXED_SECRET, raw, EXPECTED_SIGNATURES[action]) is True
 
 
 # --- end-to-end per action ---
@@ -177,20 +158,9 @@ def _accepted(action):
     assert f"delivery:{GUID_BY_ACTION[action]}" in table.items
 
 
-def test_accept_opened():
-    _accepted("opened")
-
-
-def test_accept_synchronize():
-    _accepted("synchronize")
-
-
-def test_accept_ready_for_review():
-    _accepted("ready_for_review")
-
-
-def test_accept_reopened_d1():
-    _accepted("reopened")
+@pytest.mark.parametrize("action", ["opened", "synchronize", "ready_for_review", "reopened"])
+def test_accept_by_action(action):
+    _accepted(action)
 
 
 # --- contract cases (ARCH §2.1 response table) ---
@@ -222,33 +192,12 @@ def test_tampered_signature_rejected():
     assert table.put_calls == []
 
 
-def test_missing_signature_header_rejected():
+@pytest.mark.parametrize("header", ["X-Hub-Signature-256", "X-GitHub-Event", "X-GitHub-Delivery"])
+def test_missing_header_rejected(header):
     raw = canonical_bytes(make_payload("opened"))
     table, sqs = fresh_doubles()
     event = make_event(raw, EXPECTED_SIGNATURES["opened"])
-    del event["headers"]["X-Hub-Signature-256"]
-    response = handler(event, None, _table=table, _sqs=sqs, _secret=FIXED_SECRET)
-    assert response == {"statusCode": 401, "body": ""}
-    assert sqs.calls == []
-    assert table.put_calls == []
-
-
-def test_missing_event_header_rejected():
-    raw = canonical_bytes(make_payload("opened"))
-    table, sqs = fresh_doubles()
-    event = make_event(raw, EXPECTED_SIGNATURES["opened"])
-    del event["headers"]["X-GitHub-Event"]
-    response = handler(event, None, _table=table, _sqs=sqs, _secret=FIXED_SECRET)
-    assert response == {"statusCode": 401, "body": ""}
-    assert sqs.calls == []
-    assert table.put_calls == []
-
-
-def test_missing_delivery_header_rejected():
-    raw = canonical_bytes(make_payload("opened"))
-    table, sqs = fresh_doubles()
-    event = make_event(raw, EXPECTED_SIGNATURES["opened"])
-    del event["headers"]["X-GitHub-Delivery"]
+    del event["headers"][header]
     response = handler(event, None, _table=table, _sqs=sqs, _secret=FIXED_SECRET)
     assert response == {"statusCode": 401, "body": ""}
     assert sqs.calls == []

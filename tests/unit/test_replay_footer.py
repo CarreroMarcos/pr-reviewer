@@ -9,6 +9,8 @@ re-publish (a body already carrying the mark is never re-appended).
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from common import config
 from common.envelope import Envelope
 from worker_handler import (
@@ -251,110 +253,135 @@ FAKE_FOOTER_RAW = (
 )
 
 
-def test_strip_model_footer_raw_parens_form_with_separator():
-    """Standards #61, live: the model reproduced a footer block with a
-    raw-parens URL to a hallucinated `/runs/61/re-review` path and an
-    invented `re-review` label. The strip takes the fake line AND its
-    own `---` separator, so the code footer does not stack on a
-    leftover rule."""
-    body = BODY + "\n\n---\n" + FAKE_FOOTER_RAW + "\n"
+@pytest.mark.parametrize(
+    "text",
+    [
+        # info-string fence: footer quoted inside ```python survives
+        BODY + "\n\n```python\n" + FAKE_FOOTER_RAW + "\n```\n",
+        # tilde fence with backticks in info string
+        BODY + "\n\n~~~ ```json sample\n" + FAKE_FOOTER_RAW + "\n~~~\n",
+        # closing fence carries no info string: "``` end" is content
+        BODY + "\n\n```\ncontent\n``` end\n" + FAKE_FOOTER_RAW + "\n```\n",
+        # 4-space-indented fence line is indented code, not a delimiter
+        BODY + "\n\n```\ncontent\n    ```\n" + FAKE_FOOTER_RAW + "\n```\n",
+        # footer indented inside an indented-opened fence
+        BODY + "\n\n ```\n  " + FAKE_FOOTER_RAW + "\n```\n",
+        # plain fenced footer quote
+        BODY + "\n\n```\n" + FAKE_FOOTER_RAW + "\n```\n",
+        # plain tilde-fenced footer quote
+        BODY + "\n\n~~~\n" + FAKE_FOOTER_RAW + "\n~~~\n",
+        # unclosed fence disables stripping to end of body
+        BODY + "\n\n```\n" + FAKE_FOOTER_RAW + "\n",
+        # shorter same-char line does not close a longer fence
+        BODY + "\n\n````\ncontent\n```\n" + FAKE_FOOTER_RAW + "\n````\n",
+        # cross-char fence line does not close or open
+        BODY + "\n\n```\ncontent\n~~~\n" + FAKE_FOOTER_RAW + "\n```\n",
+    ],
+)
+def test_strip_preserves_quoted_or_fence_guarded_footer(text):
+    assert _strip_model_footers(text) == text
+
+
+@pytest.mark.parametrize(
+    ("body", "expected", "absent", "present"),
+    [
+        (
+            # raw-parens form with --- separator: footer, label, and rule removed
+            BODY + "\n\n---\n" + FAKE_FOOTER_RAW + "\n",
+            BODY + "\n\n",
+            (FAKE_FOOTER_RAW, "re-review"),
+            (),
+        ),
+        (
+            # markdown-link decoy (emoji-led) for a different run strips
+            BODY
+            + "\n\n🔬 [Full agent replay](https://viewer.example.test/runs/999/"
+            + "c" * 40
+            + "/)\n",
+            BODY + "\n\n",
+            ("viewer.example.test",),
+            (),
+        ),
+        (
+            # bare-link form (no emoji) with label suffix strips
+            BODY
+            + "\n\n[Full agent replay](https://viewer.example.test/runs/998/"
+            + "c" * 40
+            + "/) — re-review · glm-5.3-flash\n",
+            BODY + "\n\n",
+            ("viewer.example.test", "re-review"),
+            (),
+        ),
+        (
+            # bare footer without label suffix, both markdown and raw-parens
+            BODY
+            + "\n\n[Full agent replay](https://viewer.example.test/runs/996/"
+            + "c" * 40
+            + "/)\n\nFull agent replay (https://viewer.example.test/runs/996/"
+            + "c" * 40
+            + "/)\n",
+            BODY + "\n\n\n",
+            ("viewer.example.test",),
+            (),
+        ),
+        (
+            # separator as first body line still pops
+            "---\n" + FAKE_FOOTER_RAW + "\n",
+            "",
+            (FAKE_FOOTER_RAW,),
+            (),
+        ),
+        (
+            # 2-space-indented fake footer still strips and pops separator
+            BODY + "\n\n---\n  " + FAKE_FOOTER_RAW + "\n",
+            BODY + "\n\n",
+            (FAKE_FOOTER_RAW,),
+            (),
+        ),
+        (
+            # 4-space-indented footer after a closed fence strips; fence survives
+            BODY + "\n\n```\ncontent\n```\n    " + FAKE_FOOTER_RAW + "\n",
+            BODY + "\n\n```\ncontent\n```\n",
+            (FAKE_FOOTER_RAW,),
+            ("content",),
+        ),
+        (
+            # setext heading underline survives; footer line still dropped
+            "Some heading text\n---\n" + FAKE_FOOTER_RAW + "\n",
+            "Some heading text\n---\n",
+            (FAKE_FOOTER_RAW,),
+            (),
+        ),
+        (
+            # separator pop only for the --- directly before the footer
+            "A\n\n---\n\nprose\n\n---\n\n" + FAKE_FOOTER_RAW + "\n",
+            "A\n\n---\n\nprose\n\n---\n\n",
+            (FAKE_FOOTER_RAW,),
+            (),
+        ),
+        (
+            # body-internal --- survives; touching --- pops with the footer
+            BODY + "\n\n---\n\nprose\n\n---\n" + FAKE_FOOTER_RAW + "\n",
+            BODY + "\n\n---\n\nprose\n\n",
+            (FAKE_FOOTER_RAW,),
+            (),
+        ),
+        (
+            # mid-body footer removed with separator; surrounding prose survives
+            BODY + "\n\n---\n" + FAKE_FOOTER_RAW + "\nTrailing prose survives.\n",
+            BODY + "\n\nTrailing prose survives.\n",
+            (FAKE_FOOTER_RAW, "re-review"),
+            ("Trailing prose survives.",),
+        ),
+    ],
+)
+def test_strip_model_footers_removes_fake_blocks(body, expected, absent, present):
     out = _strip_model_footers(body)
-    assert FAKE_FOOTER_RAW not in out
-    assert "re-review" not in out
-    # the strip removes the footer block, not whitespace policy: the
-    # blank line the block sat in may remain, so compare rstripped.
-    assert out.rstrip() == BODY
-
-
-def test_strip_model_footer_markdown_link_form():
-    """A markdown-link imitation for a different run (the PR #169 decoy
-    shape) is stripped too — it is still model content, never the
-    code footer, even though it looks well-formed."""
-    decoy = (
-        BODY
-        + "\n\n🔬 [Full agent replay](https://viewer.example.test/runs/999/"
-        + "c" * 40
-        + "/)\n"
-    )
-    out = _strip_model_footers(decoy)
-    assert "viewer.example.test" not in out
-    assert out.startswith(BODY)
-
-
-def test_strip_model_footer_bare_link_form():
-    """The bare-link branch needs its own case: a footer link with no
-    leading 🔬 (the exact code-footer markdown shape, minus the emoji)
-    must strip — the emoji-prefixed cases above never exercise it."""
-    bare = (
-        BODY
-        + "\n\n[Full agent replay](https://viewer.example.test/runs/998/"
-        + "c" * 40
-        + "/) — re-review · glm-5.3-flash\n"
-    )
-    out = _strip_model_footers(bare)
-    assert "viewer.example.test" not in out
-    assert "re-review" not in out
-    assert out.rstrip() == BODY
-
-
-def test_strip_bare_footer_without_label_suffix():
-    """The label suffix is optional in the shape: a bare footer link
-    with NO ` — label` suffix strips too, in both the markdown form
-    (exactly the plain code-footer shape) and the raw-parens form."""
-    body = (
-        BODY
-        + "\n\n[Full agent replay](https://viewer.example.test/runs/996/"
-        + "c" * 40
-        + "/)\n\nFull agent replay (https://viewer.example.test/runs/996/"
-        + "c" * 40
-        + "/)\n"
-    )
-    out = _strip_model_footers(body)
-    assert "viewer.example.test" not in out
-    assert out.rstrip() == BODY
-
-
-def test_strip_preserves_info_string_fenced_footer_quote():
-    """Fences with info strings are fences: a footer quoted inside a
-    ```python block survives, so an info-string regression in the
-    fence regex would fail loudly instead of stripping quotes."""
-    quoted = BODY + "\n\n```python\n" + FAKE_FOOTER_RAW + "\n```\n"
-    assert _strip_model_footers(quoted) == quoted
-
-
-def test_strip_preserves_tilde_fence_with_backticks_in_info():
-    """Tilde fences allow backticks in the info string (CommonMark) —
-    a `~~~ ```json sample` opener still toggles fence tracking and
-    protects its contents, pinning the backtick rule to backtick
-    fences only."""
-    block = BODY + "\n\n~~~ ```json sample\n" + FAKE_FOOTER_RAW + "\n~~~\n"
-    assert _strip_model_footers(block) == block
-
-
-def test_strip_text_bearing_fence_line_does_not_close():
-    """A closing fence carries no info string: a text-bearing
-    fence-looking line (``` end) inside a block is content, not a
-    closer, so the quoted footer after it stays protected until the
-    real bare closer."""
-    block = BODY + "\n\n```\ncontent\n``` end\n" + FAKE_FOOTER_RAW + "\n```\n"
-    assert _strip_model_footers(block) == block
-
-
-def test_strip_indented_fence_line_does_not_toggle():
-    """A 4-space-indented fence-looking line is indented code content
-    (CommonMark allows at most 3 leading spaces on a fence), not a
-    delimiter — it neither opens nor closes fence tracking."""
-    block = BODY + "\n\n```\ncontent\n    ```\n" + FAKE_FOOTER_RAW + "\n```\n"
-    assert _strip_model_footers(block) == block
-
-
-def test_strip_pops_separator_as_first_body_line():
-    """First-line branch of the separator-pop guard: a footer whose
-    preceding `---` is the body's first line (no kept[-2]) still pops
-    it — the guard must not IndexError or refuse the pop there."""
-    out = _strip_model_footers("---\n" + FAKE_FOOTER_RAW + "\n")
-    assert FAKE_FOOTER_RAW not in out
-    assert out.strip() == ""
+    assert out == expected
+    for token in absent:
+        assert token not in out
+    for token in present:
+        assert token in out
 
 
 def test_strip_preserves_parens_prose_with_em_dash():
@@ -367,44 +394,6 @@ def test_strip_preserves_parens_prose_with_em_dash():
         + " — see section 4 for details.\n"
     )
     assert _strip_model_footers(prose) == prose
-
-
-def test_strip_indented_fake_footer_with_separator():
-    """Strip matches on the stripped line: a 2-space-indented fake
-    footer is still a footer, and its preceding `---` still pops."""
-    body = BODY + "\n\n---\n  " + FAKE_FOOTER_RAW + "\n"
-    out = _strip_model_footers(body)
-    assert FAKE_FOOTER_RAW not in out
-    assert out.rstrip() == BODY
-
-
-def test_strip_indented_fence_protects_indented_footer():
-    """Fence/strip interplay at the indent boundary: a footer line
-    indented inside an indented-opened fence (1-space opener) is
-    quoted content, so it survives."""
-    block = BODY + "\n\n ```\n  " + FAKE_FOOTER_RAW + "\n```\n"
-    assert _strip_model_footers(block) == block
-
-
-def test_strip_indented_footer_after_closed_fence():
-    """A 4-space-indented footer-looking line after a closed fence
-    is body text to the strip (only ``` fences track) — it strips,
-    while the closed fence block itself survives."""
-    body = BODY + "\n\n```\ncontent\n```\n    " + FAKE_FOOTER_RAW + "\n"
-    out = _strip_model_footers(body)
-    assert FAKE_FOOTER_RAW not in out
-    assert "content" in out
-
-
-def test_strip_preserves_setext_heading_underline():
-    """The `---` pop only fires for a standalone thematic break: a
-    `---` directly under a text line is a setext level-2 heading
-    underline, and popping it would demote the heading — so it
-    survives while the footer line itself is still dropped."""
-    body = "Some heading text\n---\n" + FAKE_FOOTER_RAW + "\n"
-    out = _strip_model_footers(body)
-    assert FAKE_FOOTER_RAW not in out
-    assert out == "Some heading text\n---\n"
 
 
 def test_strip_preserves_bare_mark_without_link():
@@ -443,72 +432,6 @@ def test_strip_preserves_inline_backtick_span_line():
     out = _strip_model_footers(body)
     assert FAKE_FOOTER_RAW not in out
     assert "```code``` note" in out
-
-
-def test_strip_separator_pop_is_only_immediately_preceding():
-    """The `---` pop fires only for a separator directly before the
-    footer line: a body-internal `---` with prose after it survives,
-    a `---` separated from the footer by a blank line survives, and
-    only the `---` directly before the footer goes with it."""
-    body = "A\n\n---\n\nprose\n\n---\n\n" + FAKE_FOOTER_RAW + "\n"
-    out = _strip_model_footers(body)
-    assert FAKE_FOOTER_RAW not in out
-    # blank-separated separator preserved, body-internal one preserved
-    assert out.count("\n---\n") == 2
-    body2 = BODY + "\n\n---\n\nprose\n\n---\n" + FAKE_FOOTER_RAW + "\n"
-    out2 = _strip_model_footers(body2)
-    assert FAKE_FOOTER_RAW not in out2
-    assert out2.count("---") == 1  # only the body-internal separator left
-
-
-def test_strip_preserves_fenced_footer_quote():
-    """A footer line inside a fenced block is documentation, not a
-    footer — the strip never touches fenced content."""
-    quoted = BODY + "\n\n```\n" + FAKE_FOOTER_RAW + "\n```\n"
-    assert _strip_model_footers(quoted) == quoted
-
-
-def test_strip_preserves_tilde_fenced_footer_quote():
-    """The `~~~` fence delimiter gets the same protection as backticks
-    — the toggle covers both, and only a test pins the tilde branch."""
-    quoted = BODY + "\n\n~~~\n" + FAKE_FOOTER_RAW + "\n~~~\n"
-    assert _strip_model_footers(quoted) == quoted
-
-
-def test_strip_preserves_footer_after_unclosed_fence():
-    """Documented tradeoff, pinned: an unclosed fence disables
-    stripping for the rest of the body — a footer line after it is
-    possibly-quoted content, so it survives."""
-    unclosed = BODY + "\n\n```\n" + FAKE_FOOTER_RAW + "\n"
-    assert _strip_model_footers(unclosed) == unclosed
-
-
-def test_strip_shorter_same_char_line_does_not_close_fence():
-    """CommonMark pairing: a closing fence must run at least as long
-    as its opener — a 3-backtick line inside a 4-backtick block
-    neither closes it nor exposes the quoted footer to the strip."""
-    block = BODY + "\n\n````\ncontent\n```\n" + FAKE_FOOTER_RAW + "\n````\n"
-    assert _strip_model_footers(block) == block
-
-
-def test_strip_cross_char_line_does_not_close_fence():
-    """Pairing is by marker char too: a `~~~` line inside an open ```
-    block neither closes it nor opens a new one, so the quoted footer
-    after it stays protected."""
-    block = BODY + "\n\n```\ncontent\n~~~\n" + FAKE_FOOTER_RAW + "\n```\n"
-    assert _strip_model_footers(block) == block
-
-
-def test_strip_mid_body_footer_preserves_surrounding_prose():
-    """Footers are not always last: a footer block sandwiched between
-    prose lines is removed (separator included) while the prose
-    around it survives verbatim."""
-    body = BODY + "\n\n---\n" + FAKE_FOOTER_RAW + "\nTrailing prose survives.\n"
-    out = _strip_model_footers(body)
-    assert FAKE_FOOTER_RAW not in out
-    assert "re-review" not in out
-    assert "Trailing prose survives." in out
-    assert out.rstrip().endswith("Trailing prose survives.")
 
 
 def test_strip_preserves_prose_mentions_of_replay():

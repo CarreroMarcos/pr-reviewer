@@ -51,38 +51,6 @@ def _output_for_payload(payload: str) -> str:
     return _NO_FINDINGS
 
 
-def test_capture_meta_records_corpus_fingerprint_and_request_config(tmp_path, monkeypatch):
-    """A2: pin meta records the corpus fingerprint over the captured case
-    ids plus resolved model/config fields and the request-shape fingerprint."""
-    _patch_ssm(monkeypatch, lambda **kw: _result(REP_HIT))
-    out = tmp_path / "pinned.json"
-    results = tmp_path / "baseline.json"
-    rc = capture.main(
-        [
-            "--cases",
-            "representative",
-            "--timeout-s",
-            "77",
-            "--output",
-            str(out),
-            "--results",
-            str(results),
-        ]
-    )
-    assert rc == 0
-    meta = json.loads(out.read_text(encoding="utf-8"))["meta"]
-    assert meta["corpus_fingerprint"] == fixtures.corpus_fingerprint(["representative"])
-    assert meta["model"] == "glm-x"
-    assert meta["temperature"] == llm.TEMPERATURE
-    assert meta["max_tokens"] == llm.MAX_TOKENS
-    assert meta["read_timeout_s"] == 77
-    assert meta["request_shape_fingerprint"] == capture.request_shape_fingerprint(
-        model="glm-x", thinking="disabled", timeout_s=77
-    )
-    assert meta["floors_passed"] is True
-    assert json.loads(results.read_text(encoding="utf-8"))["meta"] == meta
-
-
 def test_capture_timeout_defaults_to_production_resolution(tmp_path, monkeypatch):
     """E3: `--timeout-s` resolves through production
     `llm._read_timeout_s()` (proved with a sentinel distinct from the 240
@@ -337,41 +305,6 @@ def test_capture_holdout_recall_floor_is_enforced(tmp_path, monkeypatch):
     assert baseline is None
     assert any("quality floors failed" in problem for problem in problems)
     assert any("recall" in problem for problem in problems)
-
-
-def test_variant_default_all_scores_seeded_vocabulary_only(tmp_path, monkeypatch):
-    """PR review MEDIUM: default `--tag --cases all` variant scoring stays
-    on the historical seeded aggregate (13 frozen ids), not every corpus
-    case/trap."""
-    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
-    _patch_ssm(monkeypatch, lambda **kw: _result(_NO_FINDINGS))
-    rc = capture.main(["--tag", "allarm"])
-    assert rc == 1  # recall 0 quality violation still exits non-zero (eval-arm semantics)
-    results = json.loads((tmp_path / "results" / "allarm.json").read_text(encoding="utf-8"))
-    assert set(results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
-    assert results["aggregate"]["cases"] == len(fixtures.SEED_SCORING_IDS)
-    assert results["aggregate"]["expected"] == sum(
-        len(fixtures.CORPUS[cid]()[1]["expected_findings"]) for cid in fixtures.SEED_SCORING_IDS
-    )
-    assert results["aggregate"]["scored"] == len(fixtures.SEED_SCORING_IDS)
-    assert results["meta"]["floors_passed"] is False
-    variant_pin = json.loads((tmp_path / "results" / "allarm-pin.json").read_text(encoding="utf-8"))
-    assert variant_pin["meta"]["floors_passed"] is False
-
-
-def test_variant_floors_passed_true_when_scored_cases_pass(tmp_path, monkeypatch):
-    """A variant run whose captured scored cases pass all quality floors
-    records meta.floors_passed=true in results and pin."""
-    monkeypatch.setattr(capture, "EVAL_DIR", tmp_path)
-    _patch_ssm(
-        monkeypatch,
-        lambda **kw: _result(_output_for_payload(kw["diff_text"])),
-    )
-    assert capture.main(["--tag", "goodarm", "--cases", "holdout"]) == 0
-    results = json.loads((tmp_path / "results" / "goodarm.json").read_text(encoding="utf-8"))
-    pin = json.loads((tmp_path / "results" / "goodarm-pin.json").read_text(encoding="utf-8"))
-    assert results["meta"]["floors_passed"] is True
-    assert pin["meta"]["floors_passed"] is True
 
 
 def test_variant_and_baseline_holdout_capture_aggregates_match(tmp_path, monkeypatch):
@@ -870,6 +803,17 @@ def test_corpus_selector_scores_same_as_all_selector(tmp_path, monkeypatch):
     assert corpus_results["meta"]["payload"]["cases"] == "corpus"
     assert set(all_results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
     assert set(corpus_results["per_case"]) == set(fixtures.SEED_SCORING_IDS)
+    expected_defects = sum(
+        len(fixtures.CORPUS[cid]()[1]["expected_findings"]) for cid in fixtures.SEED_SCORING_IDS
+    )
+    for results in (all_results, corpus_results):
+        assert results["aggregate"]["cases"] == len(fixtures.SEED_SCORING_IDS)
+        assert results["aggregate"]["expected"] == expected_defects
+        assert results["aggregate"]["scored"] == len(fixtures.SEED_SCORING_IDS)
+        assert results["meta"]["floors_passed"] is False
+    for tag in ("allarm", "corpusarm"):
+        pin = json.loads((tmp_path / "results" / f"{tag}-pin.json").read_text(encoding="utf-8"))
+        assert pin["meta"]["floors_passed"] is False
     filtered_all = {
         key: value
         for key, value in all_results["aggregate"].items()

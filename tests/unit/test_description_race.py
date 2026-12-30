@@ -19,6 +19,8 @@ import os
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
+import pytest
+
 import worker_handler
 from common.assemble import EMPTY_FINDINGS_SENTINEL
 from common.config import ConfigProvider
@@ -259,14 +261,6 @@ def _run(
 # Pure filter
 
 
-def test_filter_drops_only_description_findings():
-    text, dropped = _drop_stale_description_findings(REVIEW_WITH_BOTH)
-    assert dropped == 1
-    assert DESC_FINDING not in text
-    assert CODE_FINDING in text
-    assert text.startswith("## Summary\nAdds input validation.")
-
-
 def test_filter_drop_path_renders_exact_expected_text():
     # Pin the full rendered output, not just fragments —
     # separator blank lines preserved, no sentinel alongside survivors.
@@ -279,42 +273,35 @@ def test_filter_drop_path_renders_exact_expected_text():
     )
 
 
-def test_filter_heading_case_variants_enter_filtering_mode():
-    # The model controls the heading text; variants must
-    # still enter filtering mode or the race guard is bypassed.
-    for heading in ("## findings", "## FINDINGS", "## Findings"):
-        body = (
-            "## Summary\nAdds input validation.\n\n"
-            + heading
-            + "\n"
-            + DESC_FINDING
-            + "\n"
-            + CODE_FINDING
-            + "\n\n## Risk Notes\nNone.\n"
-        )
-        text, dropped = _drop_stale_description_findings(body)
-        assert dropped == 1, heading
-        assert DESC_FINDING not in text, heading
-        assert CODE_FINDING in text, heading
-
-
-def test_filter_heading_no_space_and_suffix_variants():
-    # `##Findings` (no space) and `## Findings (note)`
-    # must still enter filtering mode.
-    for heading in ("##Findings", "## Findings (stale)"):
-        body = (
-            "## Summary\nAdds input validation.\n\n"
-            + heading
-            + "\n"
-            + DESC_FINDING
-            + "\n"
-            + CODE_FINDING
-            + "\n\n## Risk Notes\nNone.\n"
-        )
-        text, dropped = _drop_stale_description_findings(body)
-        assert dropped == 1, heading
-        assert DESC_FINDING not in text, heading
-        assert CODE_FINDING in text, heading
+@pytest.mark.parametrize(
+    "heading",
+    [
+        pytest.param("## findings", id="lower"),
+        pytest.param("## FINDINGS", id="upper"),
+        pytest.param("## Findings", id="canonical"),
+        pytest.param("##Findings", id="no-space"),
+        pytest.param("## Findings (stale)", id="suffix"),
+        pytest.param("### Findings", id="h3"),
+        pytest.param("# Findings", id="h1"),
+    ],
+)
+def test_filter_findings_heading_variants_enter_filtering_mode(heading):
+    # The model controls the heading text; variants (case, spacing, level)
+    # must still enter filtering mode or the race guard is bypassed.
+    body = (
+        "## Summary\nAdds input validation.\n\n"
+        + heading
+        + "\n"
+        + DESC_FINDING
+        + "\n"
+        + CODE_FINDING
+        + "\n\n## Risk Notes\nNone.\n"
+    )
+    text, dropped = _drop_stale_description_findings(body)
+    assert dropped == 1
+    assert DESC_FINDING not in text
+    assert CODE_FINDING in text
+    assert EMPTY_FINDINGS_SENTINEL not in text
 
 
 def test_filter_regex_alternation_branches():
@@ -467,13 +454,6 @@ def test_normalize_ws_tab_vs_space_is_not_a_change():
     assert _normalize_ws("\tindented") == _normalize_ws("    indented")
 
 
-def test_normalize_ws_added_word_is_a_change():
-    # A genuinely reflowed body (word added) IS a change.
-    from worker_handler import _normalize_ws
-
-    assert _normalize_ws("line one\nline two") != _normalize_ws("line one\nline two plus")
-
-
 def test_guard_no_findings_section_passes_through_byte_identical():
     # Model text with no Findings heading at all — the
     # filter must not alter it or insert a sentinel.
@@ -525,127 +505,87 @@ def test_filter_indented_heading_like_line_is_not_a_section_boundary():
     assert CODE_FINDING in text
 
 
-def test_filter_h3_findings_heading_enters_filtering_mode():
-    # `### Findings` (h3) must enter filtering mode —
-    # _HEADING_RE matches it, so the findings check must too.
-    body = "### Findings\n" + DESC_FINDING + "\n" + CODE_FINDING + "\n"
+@pytest.mark.parametrize(
+    ("body", "expected_dropped", "present", "absent"),
+    [
+        pytest.param(
+            "## Findings\n```\n## not a heading\n- [LOW] example bullet\n```\n"
+            + DESC_FINDING
+            + "\n"
+            + CODE_FINDING
+            + "\n",
+            1,
+            ("## not a heading", "- [LOW] example bullet", CODE_FINDING),
+            (DESC_FINDING,),
+            id="heading-inside-balanced-fence-is-content",
+        ),
+        pytest.param(
+            "## Findings\n"
+            + DESC_FINDING
+            + "\n```python\n- [MEDIUM] example: the description says foo\n"
+            + "    indented continuation\n```\n"
+            + CODE_FINDING
+            + "\n",
+            1,
+            (
+                "- [MEDIUM] example: the description says foo",
+                "    indented continuation",
+                CODE_FINDING,
+            ),
+            (DESC_FINDING,),
+            id="fenced-code-block-passes-through-verbatim",
+        ),
+        pytest.param(
+            "## Findings\n"
+            + DESC_FINDING
+            + "\n~~~\n- [MEDIUM] example: the description says foo\n~~~\n"
+            + CODE_FINDING
+            + "\n",
+            1,
+            ("- [MEDIUM] example: the description says foo", CODE_FINDING),
+            (),
+            id="tilde-fence-passes-through-verbatim",
+        ),
+        pytest.param(
+            "## Findings\n"
+            + DESC_FINDING
+            + "\n```\ncode\n```\n    indented after fence\n"
+            + CODE_FINDING
+            + "\n",
+            1,
+            ("indented after fence", "```\ncode\n```", CODE_FINDING),
+            (EMPTY_FINDINGS_SENTINEL,),
+            id="fence-inside-dropped-span-ends-span",
+        ),
+        pytest.param(
+            "## Findings\n   ```\n   - [MEDIUM] example: the description says foo\n   ```\n"
+            + DESC_FINDING
+            + "\n"
+            + CODE_FINDING
+            + "\n",
+            1,
+            ("- [MEDIUM] example: the description says foo", CODE_FINDING),
+            (DESC_FINDING,),
+            id="indented-fence-passes-through-verbatim",
+        ),
+        pytest.param(
+            "## Findings\n````\n```\n- [MEDIUM] The PR description says nested fence.\n````\n"
+            + CODE_FINDING
+            + "\n",
+            0,
+            ("The PR description", CODE_FINDING),
+            (),
+            id="nested-longer-fence-content-passes-through",
+        ),
+    ],
+)
+def test_filter_fence_verbatim_shapes(body, expected_dropped, present, absent):
     text, dropped = _drop_stale_description_findings(body)
-    assert dropped == 1
-    assert DESC_FINDING not in text
-    assert CODE_FINDING in text
-    assert EMPTY_FINDINGS_SENTINEL not in text
-
-
-def test_filter_h1_findings_heading_enters_filtering_mode():
-    # `# Findings` (h1) must also enter filtering mode.
-    body = "# Findings\n" + DESC_FINDING + "\n" + CODE_FINDING + "\n"
-    text, dropped = _drop_stale_description_findings(body)
-    assert dropped == 1
-    assert DESC_FINDING not in text
-    assert CODE_FINDING in text
-    assert EMPTY_FINDINGS_SENTINEL not in text
-
-
-def test_filter_heading_inside_balanced_fence_is_content():
-    # A `##` line inside a balanced fence is content,
-    # not a section boundary — the fence must not be disabled mid-block.
-    body = (
-        "## Findings\n"
-        + "```\n"
-        + "## not a heading\n"
-        + "- [LOW] example bullet\n"
-        + "```\n"
-        + DESC_FINDING
-        + "\n"
-        + CODE_FINDING
-        + "\n"
-    )
-    text, dropped = _drop_stale_description_findings(body)
-    assert dropped == 1
-    assert "## not a heading" in text
-    assert "- [LOW] example bullet" in text
-    assert DESC_FINDING not in text
-    assert CODE_FINDING in text
-
-
-def test_filter_fenced_code_block_passes_through_verbatim():
-    # Fenced code inside Findings is not scanned —
-    # a fenced line matching _BULLET_RE must not be dropped.
-    body = (
-        "## Findings\n"
-        + DESC_FINDING
-        + "\n"
-        + "```python\n"
-        + "- [MEDIUM] example: the description says foo\n"
-        + "    indented continuation\n"
-        + "```\n"
-        + CODE_FINDING
-        + "\n"
-    )
-    text, dropped = _drop_stale_description_findings(body)
-    assert dropped == 1
-    assert DESC_FINDING not in text
-    # Fenced content survives byte-identical.
-    assert "- [MEDIUM] example: the description says foo" in text
-    assert "    indented continuation" in text
-    assert CODE_FINDING in text
-
-
-def test_filter_tilde_fence_passes_through_verbatim():
-    # ~~~ fences get the same verbatim treatment as ```.
-    body = (
-        "## Findings\n"
-        + DESC_FINDING
-        + "\n"
-        + "~~~\n"
-        + "- [MEDIUM] example: the description says foo\n"
-        + "~~~\n"
-        + CODE_FINDING
-        + "\n"
-    )
-    text, dropped = _drop_stale_description_findings(body)
-    assert dropped == 1
-    assert "- [MEDIUM] example: the description says foo" in text
-    assert CODE_FINDING in text
-
-
-def test_filter_fence_inside_dropped_span_ends_span():
-    # A fence boundary ends the dropped span — content
-    # after the fence (even indented) survives.
-    body = (
-        "## Findings\n"
-        + DESC_FINDING
-        + "\n```\ncode\n```\n"
-        + "    indented after fence\n"
-        + CODE_FINDING
-        + "\n"
-    )
-    text, dropped = _drop_stale_description_findings(body)
-    assert dropped == 1
-    assert "indented after fence" in text
-    assert "```\ncode\n```" in text
-    assert CODE_FINDING in text
-    assert EMPTY_FINDINGS_SENTINEL not in text
-
-
-def test_filter_indented_fence_passes_through_verbatim():
-    # Fences indented up to 3 spaces (CommonMark) also
-    # toggle — their content must not be scanned as findings.
-    body = (
-        "## Findings\n"
-        + "   ```\n"
-        + "   - [MEDIUM] example: the description says foo\n"
-        + "   ```\n"
-        + DESC_FINDING
-        + "\n"
-        + CODE_FINDING
-        + "\n"
-    )
-    text, dropped = _drop_stale_description_findings(body)
-    assert dropped == 1
-    assert "- [MEDIUM] example: the description says foo" in text
-    assert DESC_FINDING not in text
-    assert CODE_FINDING in text
+    assert dropped == expected_dropped
+    for needle in present:
+        assert needle in text
+    for needle in absent:
+        assert needle not in text
 
 
 def test_filter_unbalanced_fence_opener_passes_through_to_end():
@@ -688,10 +628,10 @@ def test_filter_loose_continuation_limited_to_single_blank():
     assert CODE_FINDING in text
 
 
-def test_refetch_non_401_status_degrades_without_refresh(caplog):
-    # Non-401 HTTP errors (403, 500) on the re-fetch must
+def test_refetch_error_status_degrades_without_refresh(caplog):
+    # HTTP error statuses (403, 500, 401) on the re-fetch must
     # also degrade gracefully without spending the refresh budget.
-    for status in (403, 500):
+    for status in (403, 500, 401):
         with caplog.at_level("WARNING", logger="worker_handler"):
             with patch.object(worker_handler._Credentials, "refresh_once", Mock()) as mock_refresh:
                 content, _ = _run(review_body=REVIEW_WITH_BOTH, changed=True, fail_status=status)
@@ -702,8 +642,9 @@ def test_refetch_non_401_status_degrades_without_refresh(caplog):
         caplog.clear()
 
 
-def test_meta_changed_drops_description_finding():
-    content, _ = _run(review_body=REVIEW_WITH_BOTH, changed=True)
+@pytest.mark.parametrize("change_mode", ["both", "title", "body"])
+def test_meta_changed_drops_description_finding(change_mode):
+    content, _ = _run(review_body=REVIEW_WITH_BOTH, changed=True, change_mode=change_mode)
     assert DESC_FINDING not in content
     assert CODE_FINDING in content
     assert "## Summary" in content
@@ -742,6 +683,7 @@ def test_meta_changed_no_match_emits_no_suppression_log(caplog):
     with caplog.at_level("INFO", logger="worker_handler"):
         content, _ = _run(review_body=body, changed=True)
     assert CODE_FINDING in content
+    assert EMPTY_FINDINGS_SENTINEL not in content
     assert [r for r in caplog.records if r.getMessage() == "pr_meta_changed_mid_review"]
     assert not [r for r in caplog.records if r.getMessage() == "description_findings_suppressed"]
 
@@ -755,18 +697,6 @@ def test_refetch_never_consumes_401_refresh_budget():
         with patch.object(worker_handler._Credentials, "refresh_once", Mock()) as mock_refresh:
             _run(review_body=REVIEW_WITH_BOTH, changed=True, fail_refetch=fail)
             mock_refresh.assert_not_called()
-
-
-def test_refetch_401_status_degrades_without_refresh(caplog):
-    # A 401 STATUS (not just a raised exception) on the
-    # re-fetch must also degrade gracefully without spending the budget.
-    with caplog.at_level("WARNING", logger="worker_handler"):
-        with patch.object(worker_handler._Credentials, "refresh_once", Mock()) as mock_refresh:
-            content, _ = _run(review_body=REVIEW_WITH_BOTH, changed=True, fail_status=401)
-    assert DESC_FINDING in content
-    assert CODE_FINDING in content
-    mock_refresh.assert_not_called()
-    assert [r for r in caplog.records if r.getMessage() == "meta_refetch_unavailable"]
 
 
 def test_fanout_path_drops_description_finding_on_meta_change():
@@ -805,31 +735,6 @@ def test_fanout_path_refetch_failure_degrades():
     assert DESC_FINDING in content
     assert CODE_FINDING in content
     mock_refresh.assert_not_called()
-
-
-def test_meta_title_only_change_drops_description_finding():
-    content, _ = _run(review_body=REVIEW_WITH_BOTH, changed=True, change_mode="title")
-    assert DESC_FINDING not in content
-    assert CODE_FINDING in content
-
-
-def test_meta_body_only_change_drops_description_finding():
-    content, _ = _run(review_body=REVIEW_WITH_BOTH, changed=True, change_mode="body")
-    assert DESC_FINDING not in content
-    assert CODE_FINDING in content
-
-
-def test_meta_changed_without_description_findings_passes_through():
-    # No description-judging findings + confirmed meta change: the review
-    # must publish with its findings intact and no sentinel.
-    body = (
-        "## Summary\nAdds input validation.\n\n"
-        "## Findings\n" + CODE_FINDING + "\n\n"
-        "## Risk Notes\nNone.\n"
-    )
-    content, _ = _run(review_body=body, changed=True)
-    assert CODE_FINDING in content
-    assert EMPTY_FINDINGS_SENTINEL not in content
 
 
 # Block-span accounting, sentinel discipline, log sanitization,
@@ -976,22 +881,6 @@ def test_filter_sanitizes_logged_finding(caplog):
     assert "\r" not in finding
     assert not any(ord(c) < 0x20 for c in finding)
     assert len(finding) == 160
-
-
-def test_filter_nested_longer_fence_content_passes_through():
-    # Four-backtick fence containing a three-backtick line: inner fence does
-    # not toggle in_fence OFF, so the bullet inside remains fenced content.
-    body = (
-        "## Findings\n"
-        "````\n"
-        "```\n"
-        "- [MEDIUM] The PR description says nested fence.\n"
-        "````\n" + CODE_FINDING + "\n"
-    )
-    text, dropped = _drop_stale_description_findings(body)
-    assert dropped == 0
-    assert "The PR description" in text
-    assert CODE_FINDING in text
 
 
 def test_filter_nested_ordered_child_drops_with_parent():

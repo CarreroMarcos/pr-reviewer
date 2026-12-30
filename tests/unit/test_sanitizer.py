@@ -13,14 +13,31 @@ from common.sanitize import SanitizeError, sanitize
 from common.validate import CANARY_SUBSTRING
 
 
-def test_plain_prose_with_generics_and_jsx_untouched():
-    text = 'Use List<T> and Dict[str, Any>; render <div className="x">; a < b; <3.'
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Use List<T> and Dict[str, Any>; render <div className="x">; a < b; <3.',
+        "```python\n[x](y) ![a](b) <http://evil.test> `raw`\n```",
+        "`one` and `two`",
+        "`[a](b)` stays",
+        "``code `x` ~ ü — ✓`` after",
+        "a ` b",
+        "List<T>",
+        "Dict[str, Any]",
+        "a < b",
+        "<div>",
+        '<a href="http://x.test">',
+        "<http>",
+        "see http://x.test and https://y.test here",
+        "Use List<T> and Dict[str, Any] here",
+        "`const x: List<T> = []` stays",
+        "render <div> and `Dict[str, Any]` now",
+        "literal CODE_SPAN_0 talk",
+        "",
+    ],
+)
+def test_identity_cases_unchanged(text):
     assert sanitize(text) == text
-
-
-def test_fenced_block_stashed_and_restored_byte_identical():
-    code = "```python\n[x](y) ![a](b) <http://evil.test> `raw`\n```"
-    assert sanitize(code) == code
 
 
 def test_fenced_block_protects_while_prose_transforms():
@@ -28,27 +45,9 @@ def test_fenced_block_protects_while_prose_transforms():
     assert sanitize(text) == "see a (b)\n```\n[x](y)\n```\n"
 
 
-def test_two_distinct_spans_each_restored():
-    text = "`one` and `two`"
-    assert sanitize(text) == text
-
-
 def test_unclosed_fence_runs_to_end_of_text():
     text = "intro [a](b)\n```\n[x](y)\n"
     assert sanitize(text) == "intro a (b)\n```\n[x](y)\n"
-
-
-def test_inline_span_protects_link_syntax():
-    assert sanitize("`[a](b)` stays") == "`[a](b)` stays"
-
-
-def test_inline_span_with_adversarial_content_byte_identical():
-    text = "``code `x` ~ ü — ✓`` after"
-    assert sanitize(text) == text
-
-
-def test_unclosed_inline_backtick_is_literal():
-    assert sanitize("a ` b") == "a ` b"
 
 
 def test_backtick_span_inside_link_text_survives():
@@ -82,30 +81,9 @@ def test_autolink_scheme_case_insensitive():
     assert sanitize("<HTTP://x.test>") == "`<HTTP://x.test>`"
 
 
-def test_angle_bracket_non_links_survive():
-    for text in [
-        "List<T>",
-        "Dict[str, Any]",
-        "a < b",
-        "<div>",
-        '<a href="http://x.test">',
-        "<http>",
-        "see http://x.test and https://y.test here",
-    ]:
-        assert sanitize(text) == text
-
-
-def test_placeholder_looking_text_without_nul_passes_through():
-    assert sanitize("literal CODE_SPAN_0 talk") == "literal CODE_SPAN_0 talk"
-
-
 def test_no_nul_bytes_leak_into_output():
     out = sanitize("see [a](b) and `c` plus\n```\nd\n```\n")
     assert "\x00" not in out
-
-
-def test_empty_string():
-    assert sanitize("") == ""
 
 
 def test_nul_byte_input_rejected():
@@ -128,67 +106,48 @@ def test_non_string_input_rejected(value):
 # re-substitution over the fully-restored text).
 
 
-def test_payload_email_redacted():
-    out = sanitize("contact attacker@evil.example for details")
-    assert out == "contact [redacted:email] for details"
-    assert "attacker@evil.example" not in out
-
-
-def test_canary_inside_fenced_block_redacted():
-    code = f"```\nleaked {CANARY_SUBSTRING} here\n```"
-    out = sanitize(code)
-    assert out == "```\nleaked [redacted:token] here\n```"
-    assert CANARY_SUBSTRING not in out
-
-
-def test_canary_in_prose_redacted():
-    out = sanitize(f"see {CANARY_SUBSTRING} now")
-    assert out == "see [redacted:token] now"
-
-
-def test_email_inside_fenced_block_redacted():
-    out = sanitize("```\nmail bob@corp.example now\n```")
-    assert "[redacted:email]" in out
-    assert "bob@corp.example" not in out
-
-
-def test_hex_inside_inline_code_span_redacted():
-    out = sanitize("`token 9f3a7c2e1b4d6a8e` end")
-    assert "9f3a7c2e1b4d6a8e" not in out
-    assert "[redacted:token]" in out
-
-
-def test_sixteen_hex_run_redacted():
-    out = sanitize("sha 9f3a7c2e1b4d6a8e end")
-    assert out == "sha [redacted:token] end"
-
-
-def test_full_commit_sha_redacted():
-    sha = "a" * 40
-    out = sanitize(f"see {sha} now")
-    assert out == "see [redacted:token] now"
+@pytest.mark.parametrize(
+    ("text", "expected", "forbidden"),
+    [
+        (
+            "contact attacker@evil.example for details",
+            "contact [redacted:email] for details",
+            "attacker@evil.example",
+        ),
+        (
+            f"```\nleaked {CANARY_SUBSTRING} here\n```",
+            "```\nleaked [redacted:token] here\n```",
+            CANARY_SUBSTRING,
+        ),
+        (f"see {CANARY_SUBSTRING} now", "see [redacted:token] now", CANARY_SUBSTRING),
+        (
+            "```\nmail bob@corp.example now\n```",
+            "```\nmail [redacted:email] now\n```",
+            "bob@corp.example",
+        ),
+        (
+            "`token 9f3a7c2e1b4d6a8e` end",
+            "`token [redacted:token]` end",
+            "9f3a7c2e1b4d6a8e",
+        ),
+        ("sha 9f3a7c2e1b4d6a8e end", "sha [redacted:token] end", "9f3a7c2e1b4d6a8e"),
+        (f"see {'a' * 40} now", "see [redacted:token] now", "a" * 40),
+        (
+            "`mail bob@corp.example` end",
+            "`mail [redacted:email]` end",
+            "bob@corp.example",
+        ),
+    ],
+)
+def test_payload_redaction_contexts(text, expected, forbidden):
+    out = sanitize(text)
+    assert out == expected
+    assert forbidden not in out
 
 
 @pytest.mark.parametrize("token", ["deadbee", "abc123def456789", "9f3a7c2e1b4d6a8"])
 def test_short_hex_runs_survive(token):
     assert sanitize(f"see {token} now") == f"see {token} now"
-
-
-def test_generics_and_code_spans_survive_redaction_phase():
-    for text in [
-        "Use List<T> and Dict[str, Any> here",
-        "`const x: List<T> = []` stays",
-        "render <div> and `Dict[str, Any]` now",
-    ]:
-        assert sanitize(text) == text
-
-
-def test_structure_phases_still_apply_before_redaction():
-    assert sanitize("see ![img](http://x.test/i.png) now") == (
-        "see [Image: img] (http://x.test/i.png) now"
-    )
-    assert sanitize("see [link](http://x.test) now") == "see link (http://x.test) now"
-    assert sanitize("see <http://x.test/a> now") == "see `<http://x.test/a>` now"
 
 
 def test_sanitize_idempotent_on_shipped_mix():
@@ -199,11 +158,3 @@ def test_sanitize_idempotent_on_shipped_mix():
         f"`tok {CANARY_SUBSTRING}` and a@b.test\n\n```\n9f3a7c2e1b4d6a8e\n```"
     )
     assert sanitize(once) == once
-
-
-def test_email_inside_inline_code_span_redacted():
-    # The fence row pins crossing fenced blocks; this pins inline
-    # spans (same pass over fully-restored text).
-    out = sanitize("`mail bob@corp.example` end")
-    assert "bob@corp.example" not in out
-    assert "[redacted:email]" in out

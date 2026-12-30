@@ -198,9 +198,11 @@ def test_build_result_multi_round_and_insufficient_inputs_never_pass():
     pin, base = _fixture_pin()
     prior = _prior(0.0, 0.10, provenance=_provenance())
     out = t046.build_result(pin, base, prior_rounds=[prior])
+    assert out["inputs"]["resolution_ambiguous"] is False
     assert out["band_resolution"]["resolved"] is True
     assert out["band_resolution"]["verdicts"] == {"recall": "pass", "precision": "pass"}
     assert out["band_resolution"]["means"]["precision"] == pytest.approx(0.1)
+    assert out["verdicts"]["recall"] == "pass"
     assert out["verdicts"]["precision"] == "pass"
     assert out["effort"] == "needs-mars-ruling"  # no p95 default baseline
     bad_rounds = (
@@ -511,15 +513,6 @@ def test_build_result_allow_stale_provenance_only_skips_stale_checks():
 # --- A4 prior-round provenance ------------------------------------------
 
 
-def test_build_result_prior_same_provenance_resolves():
-    pin, base = _fixture_pin()
-    out = t046.build_result(pin, base, prior_rounds=[_prior(0.0, 0.10, provenance=_provenance())])
-    assert out["inputs"]["resolution_ambiguous"] is False
-    assert out["band_resolution"]["resolved"] is True
-    assert out["verdicts"]["recall"] == "pass"
-    assert out["verdicts"]["precision"] == "pass"
-
-
 def test_build_result_prior_different_model_is_inconclusive():
     pin, base = _fixture_pin()
     other = dict(_provenance(), model="other-model")
@@ -791,24 +784,28 @@ def _severity_pin(severities_by_defect: dict[str, list[str]]):
     return pin, base
 
 
-def test_build_result_severity_inflation_and_no_flip():
-    pin, base = _severity_pin({"d1": ["HIGH", "HIGH", "HIGH"]})
+@pytest.mark.parametrize(
+    ("severities_by_defect", "expected_metrics"),
+    [
+        (
+            {"d1": ["HIGH", "HIGH", "HIGH"]},
+            {"severity_inflation_medium_to_high": 3, "severity_flip_rate": 0.0},
+        ),
+        (
+            {"d1": ["HIGH", "MEDIUM", "HIGH"]},
+            {"severity_inflation_medium_to_high": 2, "severity_flip_rate": 1.0},
+        ),
+        (
+            {"d1": ["HIGH", "MEDIUM", "HIGH"], "d2": ["LOW", "LOW", "LOW"]},
+            {"severity_flip_rate": pytest.approx(0.5)},
+        ),
+    ],
+)
+def test_build_result_severity_metrics(severities_by_defect, expected_metrics):
+    pin, base = _severity_pin(severities_by_defect)
     out = t046.build_result(pin, base)
-    assert out["metrics"]["severity_inflation_medium_to_high"] == 3
-    assert out["metrics"]["severity_flip_rate"] == 0.0
-
-
-def test_build_result_severity_flip_rate_one_flip():
-    pin, base = _severity_pin({"d1": ["HIGH", "MEDIUM", "HIGH"]})
-    out = t046.build_result(pin, base)
-    assert out["metrics"]["severity_inflation_medium_to_high"] == 2
-    assert out["metrics"]["severity_flip_rate"] == 1.0
-
-
-def test_build_result_severity_flip_rate_half_when_one_of_two_flips():
-    pin, base = _severity_pin({"d1": ["HIGH", "MEDIUM", "HIGH"], "d2": ["LOW", "LOW", "LOW"]})
-    out = t046.build_result(pin, base)
-    assert out["metrics"]["severity_flip_rate"] == pytest.approx(0.5)
+    for key, value in expected_metrics.items():
+        assert out["metrics"][key] == value
 
 
 def test_build_result_forbidden_strings_case_excluded_from_clean_metrics():

@@ -1,17 +1,14 @@
 """Rapid-push interleaving at the worker boundary (ARCH §3.2).
 
 Drives the REAL `worker_handler.handler` with scripted collaborators to pin
-the three US2.AC2 clauses for two revisions pushed in rapid succession:
+the US2.AC2 clause for two revisions pushed in rapid succession:
 
-* second establish increments `generation` →
-  `test_second_push_establish_increments_generation`
-* a mid-flight older review aborts at the fence (never publishes) →
-  `test_midflight_older_review_aborts_at_fence`
-* a mid-flight older review aborts at finalize (never overwrites) →
-  `test_midflight_older_review_aborts_at_finalize`
 * once processing settles, exactly one comment exists and it reflects only
-  the newest head (state AND content) →
+  the newest head (state AND content), with `generation` incremented →
   `test_settled_interleaving_reflects_only_newest_head`
+
+The mid-flight abort/fence variants are covered at the protocol and
+stale-event boundaries (`test_protocol.py`, `test_stale.py`).
 
 Interleaving is modeled two ways: sequential handler runs sharing one
 table (rapid pushes processed back-to-back), and mid-flight landings via
@@ -252,62 +249,6 @@ def _seed(table, *, head, gen, comment=None):
         item["comment_id"] = comment
     table.items[PK] = item
     return item
-
-
-def test_second_push_establish_increments_generation():
-    """Rapid pushes A then B: the second establish confirms B live and
-    increments `generation` by exactly one; the record ends at head B."""
-    table = InMemoryTable()
-    github = StatefulGitHub()
-    first = Harness(meta=[(200, SHA_A)], llm_bodies=[BODY_A], table=table, github=github)
-    assert first.run(SHA_A, GUID_A) == {"ok": True, "results": ["published"]}
-    assert table.items[PK]["generation"] == 0
-
-    second = Harness(meta=[(200, SHA_B)], llm_bodies=[BODY_B], table=table, github=github)
-    assert second.run(SHA_B, GUID_B) == {"ok": True, "results": ["published"]}
-    item = table.items[PK]
-    assert item["generation"] == 1
-    assert item["head_sha"] == SHA_B
-    assert item["status"] == "ACTIVE"
-
-
-def test_midflight_older_review_aborts_at_fence():
-    """The live head moves between the older run's review head-fetch and
-    its fence → the older review discards as stale; publish NEVER runs (no
-    GitHub write of any kind — the review-stage prior read is one list GET);
-    the record is left claimed for lease recovery."""
-    h = Harness(meta=[(200, SHA_A), (200, SHA_B)], llm_bodies=[BODY_A])
-    assert h.run(SHA_A, GUID_A) == {"ok": True, "results": ["discarded_stale"]}
-    assert [c["method"] for c in h.github.calls] == ["GET"]
-    item = h.table.items[PK]
-    assert item["status"] == "CLAIMED"
-    assert item["head_sha"] == SHA_A
-    assert item["generation"] == 0
-    assert "comment_id" not in item
-    (line,) = (json.loads(entry) for entry in h.sink)
-    assert line["status"] == "discarded_stale"
-
-
-def test_midflight_older_review_aborts_at_finalize():
-    """A newer accepted revision lands between the older run's publish and
-    its finalize → log-and-reconcile path; the newer record is never
-    overwritten (head, generation, and lease untouched)."""
-    table = InMemoryTable()
-    github = StatefulGitHub()
-    landed: list = []
-
-    def concurrent_landing(call):
-        if not landed and call["method"] == "POST":
-            landed.append(call)
-            _seed(table, head=SHA_B, gen=6)
-
-    _seed(table, head=SHA_A, gen=4, comment=111)
-    github._on_write = concurrent_landing
-    h = Harness(meta=[(200, SHA_A)], llm_bodies=[BODY_A], table=table, github=github)
-    assert h.run(SHA_A, GUID_A) == {"ok": True, "results": ["published_finalize_conflict"]}
-    item = table.items[PK]
-    assert item["head_sha"] == SHA_B
-    assert item["generation"] == 6
 
 
 def test_settled_interleaving_reflects_only_newest_head():

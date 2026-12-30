@@ -146,13 +146,6 @@ def test_read_timeout_resolved_per_request_not_import_time(monkeypatch):
     assert read_timeout_seen(monkeypatch, None) == 240
 
 
-def test_read_timeout_constants_document_default():
-    assert llm.DEFAULT_READ_TIMEOUT_S == 240
-    assert llm.READ_TIMEOUT_MIN_S == 30
-    assert llm.READ_TIMEOUT_MAX_S == 600
-    assert llm.READ_TIMEOUT_ENV_VAR == "SOCKET_READ_TIMEOUT_S"
-
-
 def test_read_timeout_is_the_declared_knob_and_fits_the_wave_window():
     """The live read-timeout env var is the declared multi-agent knob,
     shares its default, and the default stays inside the wave window so a

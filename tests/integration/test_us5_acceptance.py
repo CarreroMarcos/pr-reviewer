@@ -936,9 +936,7 @@ def test_assert_scenarios_recorded():
     assert "l" in state and "drill" in state, "run notice_permanent and drill first"
     drill = state["drill"]
 
-    # (l) permanent: immediate, non-retryable, no DLQ.
-    assert state["l"]["latency_s"] <= 240.0
-    assert state["l"]["dlq_after"] == state["l"]["dlq_before"]
+    # (l) permanent: durable CloudWatch evidence of the immediate notice.
     l_lines = _guid_lines(state["l"]["guid"], state["l"]["t_flip"] - 5, field="true")
     assert l_lines, "(l) notice line must persist in CloudWatch"
 

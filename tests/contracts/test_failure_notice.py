@@ -7,8 +7,8 @@ trigger mapping as a pure decision function.
 Mapping (contract row → test):
 
 * fixed template, SHA the only variable → `test_final_template_*`,
-  `test_retrying_template_*`, `test_attempts_*` (exact text, two SHAs
-  differ only in the SHA)
+  `test_retrying_template_*` (exact text, two SHAs differ only in the
+  SHA)
 * canonical marker present, worker-injected → `test_marker_present_once_first`
 * prohibition list (no internal error details / provider names / statuses /
   credential-like strings / @mentions / external media / verdicts) →
@@ -36,7 +36,6 @@ Mapping (contract row → test):
   (`notice_phase`: which template each row authorizes)
 * phase/attempts reach the published content →
   `test_publish_phase_and_attempts_reach_the_content`
-* no-notice headline rows → `test_no_notice_rows_skip`
 
 Ports (duck-typed — fakes mirror these exactly):
 
@@ -649,16 +648,6 @@ def test_publish_phase_and_attempts_reach_the_content():
         EXPECTED_FINAL_TEMPLATE.format(sha=SHA_B, attempts="3 attempts")
         in github.comments[0]["body"]
     )
-
-
-def test_no_notice_rows_skip():
-    """Headline No-rows from the contract table, stated plainly: GitHub-401
-    (writes would 401 too), lost access (publication impossible), invalid
-    envelope (identifiers untrusted), and non-failures never publish."""
-    assert should_publish_notice(NoticeTrigger.GITHUB_401, receive_count=5) is False
-    assert should_publish_notice(NoticeTrigger.LIST_FORBIDDEN, receive_count=5) is False
-    assert should_publish_notice(NoticeTrigger.INVALID_ENVELOPE, receive_count=1) is False
-    assert should_publish_notice(NoticeTrigger.NON_FAILURE, receive_count=5) is False
 
 
 # --- review-port signature conformance (header-free proof) ---

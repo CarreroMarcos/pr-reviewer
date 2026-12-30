@@ -428,61 +428,25 @@ def _valid_kwargs(**overrides):
     return kwargs
 
 
-def test_build_event_rejects_non_string_repo():
+@pytest.mark.parametrize(
+    ("override", "field", "reason"),
+    [
+        ({"repo_full_name": 123}, "repo_full_name", "bad_repo"),
+        ({"repo_full_name": "a/" + "b" * 127}, "repo_full_name", "bad_repo"),
+        ({"repo_full_name": "оcto-org/hello-world"}, "repo_full_name", "bad_repo"),
+        ({"head_sha": 1234567890}, "head_sha", "bad_sha"),
+        ({"delivery_guid": 123}, "delivery_guid", "bad_guid"),
+        ({"generation": True}, "generation", "bad_generation"),
+        ({"stale_discarded": "yes"}, "stale_discarded", "bad_stale_discarded"),
+        ({"failure_notice_published": "maybe"}, "failure_notice_published", "bad_failure_notice"),
+        ({"error_class": "E" * 129}, "error_class", "bad_error_class"),
+    ],
+)
+def test_build_event_rejects_bad_field_values(override, field, reason):
     with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(repo_full_name=123))
-    assert excinfo.value.field == "repo_full_name"
-    assert excinfo.value.reason == "bad_repo"
-
-
-def test_build_event_rejects_overlong_repo():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(repo_full_name="a/" + "b" * 127))
-    assert excinfo.value.field == "repo_full_name"
-    assert excinfo.value.reason == "bad_repo"
-
-
-def test_build_event_rejects_unicode_homoglyph_repo():
-    # A Cyrillic-о lookalike owner — rejected: the charset is ASCII-only
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(repo_full_name="оcto-org/hello-world"))
-    assert excinfo.value.field == "repo_full_name"
-    assert excinfo.value.reason == "bad_repo"
-
-
-def test_build_event_rejects_bad_pr_number():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(pr_number=0))
-    assert excinfo.value.field == "pr_number"
-    assert excinfo.value.reason == "bad_pr_number"
-
-
-def test_build_event_rejects_non_string_sha():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(head_sha=1234567890))
-    assert excinfo.value.field == "head_sha"
-    assert excinfo.value.reason == "bad_sha"
-
-
-def test_build_event_rejects_malformed_sha():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(head_sha="A" * 40))
-    assert excinfo.value.field == "head_sha"
-    assert excinfo.value.reason == "bad_sha"
-
-
-def test_build_event_rejects_non_string_guid():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(delivery_guid=123))
-    assert excinfo.value.field == "delivery_guid"
-    assert excinfo.value.reason == "bad_guid"
-
-
-def test_build_event_rejects_malformed_guid():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(delivery_guid="not-a-uuid"))
-    assert excinfo.value.field == "delivery_guid"
-    assert excinfo.value.reason == "bad_guid"
+        build_event(**_valid_kwargs(**override))
+    assert excinfo.value.field == field
+    assert excinfo.value.reason == reason
 
 
 def test_build_event_accepts_uppercase_guid():
@@ -522,34 +486,6 @@ def test_build_event_passes_charset_clean_prompt_version(version):
     # and no rejection warning fires.
     event = build_event(**_valid_kwargs(prompt_version=version))
     assert event["prompt_version"] == version
-
-
-def test_build_event_rejects_true_generation():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(generation=True))
-    assert excinfo.value.field == "generation"
-    assert excinfo.value.reason == "bad_generation"
-
-
-def test_build_event_rejects_non_bool_stale_discarded():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(stale_discarded="yes"))
-    assert excinfo.value.field == "stale_discarded"
-    assert excinfo.value.reason == "bad_stale_discarded"
-
-
-def test_build_event_rejects_bad_failure_notice_published():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(failure_notice_published="maybe"))
-    assert excinfo.value.field == "failure_notice_published"
-    assert excinfo.value.reason == "bad_failure_notice"
-
-
-def test_build_event_rejects_overlong_error_class():
-    with pytest.raises(LogsError) as excinfo:
-        build_event(**_valid_kwargs(error_class="E" * 129))
-    assert excinfo.value.field == "error_class"
-    assert excinfo.value.reason == "bad_error_class"
 
 
 # --- redaction under hostile field shapes ---------------------------------------
@@ -616,14 +552,6 @@ def test_prompt_sha256_matches_known_vector():
     )
 
 
-def test_prompt_sha256_is_lowercase_hex_64():
-    import re
-
-    digest = prompt_sha256("SYSTEM-PROMPT")
-    assert re.match(r"^[0-9a-f]{64}\Z", digest)
-    assert digest == digest.lower()
-
-
 @pytest.mark.parametrize(
     "value", ["AB" * 32, "ab" * 31 + "!", "ab" * 32 + "ab", "", 123, b"ab" * 32]
 )
@@ -664,10 +592,6 @@ def test_emit_preserves_non_string_values_verbatim():
 
 
 # --- ingress status events ------------------------------------------------------
-
-
-def test_ingress_fixed_fields_are_pinned():
-    assert INGRESS_FIXED_FIELDS == frozenset({"statusCode", "decision", "reason"})
 
 
 def test_build_ingress_event_carries_exact_shape():

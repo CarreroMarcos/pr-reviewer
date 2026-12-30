@@ -127,38 +127,64 @@ def test_valid_signature_verifies():
     assert verify_signature(FIXED_SECRET, raw, sign(raw)) is True
 
 
-def test_tampered_suffix_rejected():
+def _tampered_suffix(raw, good):
+    return good[:-1] + ("0" if good[-1] != "0" else "1")
+
+
+def _all_zero_hex(raw, good):
+    return "sha256=" + "0" * 64
+
+
+def _truncated(raw, good):
+    return good[:20]
+
+
+def _missing(raw, good):
+    return None
+
+
+def _malformed_prefix(raw, good):
+    return "md5=" + "0" * 32
+
+
+def _uppercase(raw, good):
+    return good.upper()
+
+
+def _non_string_int(raw, good):
+    return 12345
+
+
+def _non_string_list(raw, good):
+    return ["sha256=" + "0" * 64]
+
+
+def _empty_hex(raw, good):
+    return "sha256="
+
+
+def _whitespace_padded(raw, good):
+    return " " + good + " "
+
+
+@pytest.mark.parametrize(
+    "forge",
+    [
+        _tampered_suffix,
+        _all_zero_hex,
+        _truncated,
+        _missing,
+        _malformed_prefix,
+        _uppercase,
+        _non_string_int,
+        _non_string_list,
+        _empty_hex,
+        _whitespace_padded,
+    ],
+)
+def test_malformed_or_wrong_signature_rejected(forge):
     raw = raw_of(make_payload())
-    good = sign(raw)
-    bad = good[:-1] + ("0" if good[-1] != "0" else "1")
-    assert verify_signature(FIXED_SECRET, raw, bad) is False
-
-
-def test_correct_prefix_wrong_suffix_rejected():
-    """A prefix-only compare would accept this; the full-string compare rejects."""
-    raw = raw_of(make_payload())
-    forged = "sha256=" + "0" * 64
-    assert forged.startswith("sha256=")
-    assert verify_signature(FIXED_SECRET, raw, forged) is False
-
-
-def test_truncated_signature_rejected():
-    raw = raw_of(make_payload())
-    assert verify_signature(FIXED_SECRET, raw, sign(raw)[:20]) is False
-
-
-def test_missing_signature_rejected():
-    assert verify_signature(FIXED_SECRET, raw_of(make_payload()), None) is False
-
-
-def test_malformed_prefix_rejected():
-    raw = raw_of(make_payload())
-    assert verify_signature(FIXED_SECRET, raw, "md5=" + "0" * 32) is False
-
-
-def test_uppercase_hex_rejected():
-    raw = raw_of(make_payload())
-    assert verify_signature(FIXED_SECRET, raw, sign(raw).upper()) is False
+    assert verify_signature(FIXED_SECRET, raw, forge(raw, sign(raw))) is False
 
 
 def test_compare_digest_called_with_full_strings(monkeypatch):
@@ -189,110 +215,83 @@ def test_wrong_secret_rejected_end_to_end():
     assert len(sqs.calls) == 1
 
 
-def test_every_disposition_logs_structured_status_line(capsys):
+# --- hostile envelope shapes discard with 200, never raise ---------------------
+
+
+def _disposition_event_bad_signature():
+    raw = raw_of(make_payload())
+    return make_event(raw, "sha256=" + "0" * 64)
+
+
+def _disposition_event_accepted():
+    raw = raw_of(make_payload())
+    return make_event(raw, sign(raw))
+
+
+def _disposition_event_oversized():
+    return make_event(b"x" * (MAX_BODY_BYTES + 1), "sha256=" + "0" * 64)
+
+
+def _disposition_event_non_pr():
+    raw = raw_of(make_payload())
+    return make_event(raw, sign(raw), event_type="ping")
+
+
+def _disposition_event_duplicate():
+    raw = raw_of(make_payload())
+    return make_event(raw, sign(raw), delivery=GUID_SEEN)
+
+
+def _disposition_event_undecodable_body():
+    event = make_event(b"!!!-not-base64-!!!", "sha256=" + "0" * 64)
+    event["isBase64Encoded"] = True
+    return event
+
+
+def _disposition_event_missing_auth_headers():
+    event = _disposition_event_bad_signature()
+    del event["headers"]["X-Hub-Signature-256"]
+    return event
+
+
+@pytest.mark.parametrize(
+    ("event_builder", "seed_guid", "sqs_fail", "expected"),
+    [
+        (_disposition_event_bad_signature, None, False, (401, "rejected", "bad_signature")),
+        (_disposition_event_accepted, None, False, (202, "allowed", "enqueued")),
+        (_disposition_event_oversized, None, False, (413, "rejected", "body_too_large")),
+        (_disposition_event_non_pr, None, False, (200, "discarded", "non_pr_event")),
+        (_disposition_event_duplicate, GUID_SEEN, False, (200, "discarded", "duplicate_delivery")),
+        (_disposition_event_undecodable_body, None, False, (401, "rejected", "undecodable_body")),
+        (
+            _disposition_event_missing_auth_headers,
+            None,
+            False,
+            (401, "rejected", "missing_auth_headers"),
+        ),
+        (_disposition_event_accepted, None, True, (500, "error", "dispatch_failed")),
+    ],
+)
+def test_every_disposition_logs_one_structured_status_line(
+    capsys, event_builder, seed_guid, sqs_fail, expected
+):
     """Every ingress disposition emits exactly one structured
     status line (`statusCode` + `decision` + `reason` via `common.logs`), so
     the 401-spike alarm's filter { $.statusCode = 401 } has signal to match
     and gate decisions are queryable."""
-    raw = raw_of(make_payload())
-    bad_sig = handler(
-        make_event(raw, "sha256=" + "0" * 64),
-        None,
-        _table=FakeTable(),
-        _sqs=FakeSQS(),
-        _secret=FIXED_SECRET,
-    )
-    assert bad_sig == {"statusCode": 401, "body": ""}
-    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
-    assert [json.loads(line) for line in lines] == [
-        {"statusCode": 401, "decision": "rejected", "reason": "bad_signature"}
-    ]
-
-    accepted = handler(
-        make_event(raw, sign(raw)),
-        None,
-        _table=FakeTable(),
-        _sqs=FakeSQS(),
-        _secret=FIXED_SECRET,
-    )
-    assert accepted == {"statusCode": 202, "body": ""}
-    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
-    assert [json.loads(line) for line in lines] == [
-        {"statusCode": 202, "decision": "allowed", "reason": "enqueued"}
-    ]
-
-
-def test_ingress_status_lines_cover_gate_branches(capsys):
-    """Each gate branch logs its own decision/reason token (one line per
-    request, no secrets or payload content)."""
-    raw = raw_of(make_payload())
-
-    oversized = handler(
-        make_event(b"x" * (MAX_BODY_BYTES + 1), "sha256=" + "0" * 64),
-        None,
-        _table=FakeTable(),
-        _sqs=FakeSQS(),
-        _secret=FIXED_SECRET,
-    )
-    assert oversized == {"statusCode": 413, "body": ""}
-
-    non_pr = handler(
-        make_event(raw, sign(raw), event_type="ping"),
-        None,
-        _table=FakeTable(),
-        _sqs=FakeSQS(),
-        _secret=FIXED_SECRET,
-    )
-    assert non_pr == {"statusCode": 200, "body": ""}
-
-    seed = {f"delivery:{GUID_SEEN}": {"pk": f"delivery:{GUID_SEEN}", "ttl": 123}}
-    duplicate = handler(
-        make_event(raw, sign(raw), delivery=GUID_SEEN),
+    seed = None
+    if seed_guid is not None:
+        seed = {f"delivery:{seed_guid}": {"pk": f"delivery:{seed_guid}", "ttl": 123}}
+    response = handler(
+        event_builder(),
         None,
         _table=FakeTable(seed=seed),
-        _sqs=FakeSQS(),
+        _sqs=FakeSQS(fail=sqs_fail),
         _secret=FIXED_SECRET,
     )
-    assert duplicate == {"statusCode": 200, "body": ""}
-
-    dispatch_failed = handler(
-        make_event(raw, sign(raw)),
-        None,
-        _table=FakeTable(),
-        _sqs=FakeSQS(fail=True),
-        _secret=FIXED_SECRET,
-    )
-    assert dispatch_failed == {"statusCode": 500, "body": ""}
-
+    assert response == {"statusCode": expected[0], "body": ""}
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    assert lines == [
-        {"statusCode": 413, "decision": "rejected", "reason": "body_too_large"},
-        {"statusCode": 200, "decision": "discarded", "reason": "non_pr_event"},
-        {"statusCode": 200, "decision": "discarded", "reason": "duplicate_delivery"},
-        {"statusCode": 500, "decision": "error", "reason": "dispatch_failed"},
-    ]
-
-
-def test_ingress_401_lines_match_alarm_filter_shape(capsys):
-    """The alarm filter `{ $.statusCode = 401 }` needs a NUMERIC statusCode:
-    every 401 branch emits one, with distinct rejected reasons."""
-    raw = raw_of(make_payload())
-    cases = [
-        (make_event(b"!!!-not-base64-!!!", "sha256=" + "0" * 64), True, "undecodable_body"),
-    ]
-    event = make_event(raw, "sha256=" + "0" * 64)
-    del event["headers"]["X-Hub-Signature-256"]
-    cases.append((event, False, "missing_auth_headers"))
-    cases.append((make_event(raw, "sha256=" + "0" * 64), False, "bad_signature"))
-    for event, use_base64, _ in cases:
-        if use_base64:
-            event["isBase64Encoded"] = True
-        response = handler(event, None, _table=FakeTable(), _sqs=FakeSQS(), _secret=FIXED_SECRET)
-        assert response == {"statusCode": 401, "body": ""}
-    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
-    assert [(line["statusCode"], line["decision"], line["reason"]) for line in lines] == [
-        (401, "rejected", reason) for _, _, reason in cases
-    ]
+    assert lines == [{"statusCode": expected[0], "decision": expected[1], "reason": expected[2]}]
     assert all(isinstance(line["statusCode"], int) for line in lines)
 
 
@@ -394,26 +393,6 @@ def test_draft_pr_skipped():
 # --- dedup / schema / SQS failure -------------------------------------------
 
 
-def test_processed_guid_is_idempotent_noop():
-    seed = {f"delivery:{GUID_SEEN}": {"pk": f"delivery:{GUID_SEEN}", "ttl": 123}}
-    table = FakeTable(seed=seed)
-    raw = raw_of(make_payload())
-    event = make_event(raw, sign(raw), delivery=GUID_SEEN)
-    response = handler(event, None, _table=table, _sqs=FakeSQS(), _secret=FIXED_SECRET)
-    assert response == {"statusCode": 200, "body": ""}
-    assert table.put_calls == []  # no re-mark; SQS double is the caller's FakeSQS
-
-
-def test_processed_guid_sends_nothing():
-    seed = {f"delivery:{GUID_SEEN}": {"pk": f"delivery:{GUID_SEEN}", "ttl": 123}}
-    table, sqs = FakeTable(seed=seed), FakeSQS()
-    raw = raw_of(make_payload())
-    event = make_event(raw, sign(raw), delivery=GUID_SEEN)
-    response = handler(event, None, _table=table, _sqs=sqs, _secret=FIXED_SECRET)
-    assert response == {"statusCode": 200, "body": ""}
-    assert sqs.calls == []
-
-
 def test_unparseable_body_discarded():
     raw = b"{not json"
     event = make_event(raw, sign(raw))
@@ -432,16 +411,6 @@ def test_schema_invalid_body_discarded():
     assert table.put_calls == []
 
 
-def test_sqs_failure_returns_500_without_marking():
-    raw = raw_of(make_payload())
-    event = make_event(raw, sign(raw))
-    table, sqs = FakeTable(), FakeSQS(fail=True)
-    response = handler(event, None, _table=table, _sqs=sqs, _secret=FIXED_SECRET)
-    assert response == {"statusCode": 500, "body": ""}
-    assert f"delivery:{GUID_NEW}" not in table.items  # never mark undelivered
-    assert table.put_calls == []
-
-
 # --- hostile envelope shapes discard with 200, never raise ---------------------
 
 
@@ -451,62 +420,23 @@ def _signed_hostile_event(payload):
     return make_event(raw, sign(raw))
 
 
-def test_unhashable_action_discarded():
-    # An HMAC-valid payload whose action is unhashable (list)
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("action",), ["opened"]),
+        (("repository",), "evil-string"),
+        (("sender",), "octocat"),
+        (("pull_request", "head"), HEAD_SHA),
+        (("pull_request", "base"), [BASE_SHA]),
+    ],
+)
+def test_hostile_envelope_shapes_discarded(path, value):
+    # An HMAC-valid payload with a hostile shape at `path` → 200 discard.
     payload = make_payload()
-    payload["action"] = ["opened"]
-    table, sqs = FakeTable(), FakeSQS()
-    response = handler(
-        _signed_hostile_event(payload), None, _table=table, _sqs=sqs, _secret=FIXED_SECRET
-    )
-    assert response == {"statusCode": 200, "body": ""}
-    assert sqs.calls == []
-    assert table.put_calls == []
-
-
-def test_string_repository_discarded():
-    # An HMAC-valid payload with a string where the repository object belongs
-    payload = make_payload()
-    payload["repository"] = "evil-string"
-    table, sqs = FakeTable(), FakeSQS()
-    response = handler(
-        _signed_hostile_event(payload), None, _table=table, _sqs=sqs, _secret=FIXED_SECRET
-    )
-    assert response == {"statusCode": 200, "body": ""}
-    assert sqs.calls == []
-    assert table.put_calls == []
-
-
-def test_string_sender_discarded():
-    # An HMAC-valid payload with a string where the sender object belongs
-    payload = make_payload()
-    payload["sender"] = "octocat"
-    table, sqs = FakeTable(), FakeSQS()
-    response = handler(
-        _signed_hostile_event(payload), None, _table=table, _sqs=sqs, _secret=FIXED_SECRET
-    )
-    assert response == {"statusCode": 200, "body": ""}
-    assert sqs.calls == []
-    assert table.put_calls == []
-
-
-def test_string_head_discarded():
-    # An HMAC-valid payload with a string where the head object belongs
-    payload = make_payload()
-    payload["pull_request"]["head"] = HEAD_SHA
-    table, sqs = FakeTable(), FakeSQS()
-    response = handler(
-        _signed_hostile_event(payload), None, _table=table, _sqs=sqs, _secret=FIXED_SECRET
-    )
-    assert response == {"statusCode": 200, "body": ""}
-    assert sqs.calls == []
-    assert table.put_calls == []
-
-
-def test_list_base_discarded():
-    # An HMAC-valid payload with a list where the base object belongs
-    payload = make_payload()
-    payload["pull_request"]["base"] = [BASE_SHA]
+    target = payload
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
     table, sqs = FakeTable(), FakeSQS()
     response = handler(
         _signed_hostile_event(payload), None, _table=table, _sqs=sqs, _secret=FIXED_SECRET
@@ -528,25 +458,6 @@ def test_get_header_rejects_non_dict_headers():
 def test_get_header_rejects_non_string_value():
     # A numeric header value — lookup yields nothing (→ 401 downstream)
     assert get_header({"X-GitHub-Event": 123}, "x-github-event") is None
-
-
-def test_non_string_signature_rejected():
-    # Non-string signature shapes — verification fails closed
-    raw = raw_of(make_payload())
-    assert verify_signature(FIXED_SECRET, raw, 12345) is False
-    assert verify_signature(FIXED_SECRET, raw, ["sha256=" + "0" * 64]) is False
-
-
-def test_empty_hex_suffix_rejected():
-    # A bare prefix with no hex — verification fails closed
-    assert verify_signature(FIXED_SECRET, raw_of(make_payload()), "sha256=") is False
-
-
-def test_whitespace_padded_signature_rejected():
-    # A valid signature padded with whitespace — it fails closed:
-    # the gate never strips — exact full-string match or 401.
-    raw = raw_of(make_payload())
-    assert verify_signature(FIXED_SECRET, raw, " " + sign(raw) + " ") is False
 
 
 def test_bytes_secret_verifies():

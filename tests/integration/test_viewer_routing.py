@@ -211,14 +211,9 @@ def test_non_absent_s3_errors_take_the_reraise_branch(aws, monkeypatch, code):
 # --- /api/runs/{pr}/latest (public GSI) --------------------------------
 
 
-def test_api_latest_served_public(aws):
-    """No credentials: the latest-run lookup serves without any token."""
-    r = _call(f"/api/runs/{PR}/latest")
-    assert r["statusCode"] == 200
-    assert json.loads(r["body"])["run_id"] == RUN_ID
-
-
 def test_api_latest_returns_latest_run_exact_shape(aws):
+    """No credentials: the latest-run lookup serves publicly without any
+    token, returning exactly the projected shape."""
     r = _call(f"/api/runs/{PR}/latest")
     assert r["statusCode"] == 200
     body = json.loads(r["body"])
@@ -235,16 +230,14 @@ def test_api_latest_unknown_pr_404(aws):
 # --- archive objects (public, strict regex) -----------------------------
 
 
-def test_archive_events_jsonl_served(aws):
-    r = _call(f"/runs/{PR}/{SHA}/{RUN_ID}/events.jsonl")
+@pytest.mark.parametrize(
+    ("filename", "expected_body"),
+    [("events.jsonl", '{"e":1}\n'), ("meta.json", '{"m":1}')],
+)
+def test_archive_object_served(aws, filename, expected_body):
+    r = _call(f"/runs/{PR}/{SHA}/{RUN_ID}/{filename}")
     assert r["statusCode"] == 200
-    assert r["body"] == '{"e":1}\n'
-
-
-def test_archive_meta_json_served(aws):
-    r = _call(f"/runs/{PR}/{SHA}/{RUN_ID}/meta.json")
-    assert r["statusCode"] == 200
-    assert r["body"] == '{"m":1}'
+    assert r["body"] == expected_body
 
 
 @pytest.mark.parametrize(

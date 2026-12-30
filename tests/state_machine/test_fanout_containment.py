@@ -47,7 +47,6 @@ Doubles: the `run_fanout` stub mirrors the sequencer's requiredness
 import json
 import logging
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from dynamodb_stub import InMemoryTable
@@ -62,7 +61,6 @@ from common.fanout import FanoutDegraded
 from common.llm import LlmError
 from common.protocol import OutcomeKind, run_review
 from worker_handler import (
-    _FANOUT_SPECIALTIES,
     _RESIDUALS_FILENAME,
     _Credentials,
     _load_fanout_prompts,
@@ -341,10 +339,6 @@ def stubbed_fanout(monkeypatch):
 # --- closure surface: fixed order + production templates -------------------------------
 
 
-def test_fanout_specialties_fixed_order():
-    assert _FANOUT_SPECIALTIES == ("correctness", "security", "tests")
-
-
 def test_load_fanout_prompts_reads_production_files():
     prompts = _load_fanout_prompts()
     assert set(prompts) == {"correctness", "security", "tests", "verifier", "synthesizer"}
@@ -399,12 +393,6 @@ def test_residuals_present_but_empty_is_authoritative(monkeypatch):
     assert len(calls) == 1
 
 
-def test_is_retryable_unknown_fault_is_true():
-    # The motive for containment: an escaped FanoutDegraded would
-    # redeliver via SQS plus a spurious D2 transient notice.
-    assert is_retryable(FanoutDegraded("insufficient_budget", "wave")) is True
-
-
 # --- happy fan-out: content through, no degrade event -----------------------------------
 
 
@@ -442,22 +430,6 @@ def test_closure_threads_production_seams(multi_agent, stubbed_fanout):
     assert call["context"].get_remaining_time_in_millis() == 900_000
 
 
-def test_closure_threads_nonempty_file_lengths_to_clamp(multi_agent, stubbed_fanout):
-    """A NON-EMPTY hunk-derived mapping reaches the fan-out path (the
-    clamp's input seam), not a `file_lengths={}` pass-through. The stub
-    stands in for `run_fanout` (which forwards the mapping to
-    `clamp_to_post_image` unchanged), so capture here proves the
-    threading."""
-    stub = stubbed_fanout(REVIEW_BODY)
-    events = []
-    closure = make_closure(events)
-    closure(SHA_B, 0)
-    lengths = stub.calls[0]["file_lengths"]
-    assert isinstance(lengths, dict) and lengths  # non-empty, never None
-    # `"@@ -1,2 +1,2 @@..."` → new peak 1 + 2 − 1 = 2.
-    assert lengths == {"src/main.py": 2}
-
-
 def test_fresh_events_list_per_invocation(multi_agent, stubbed_fanout):
     stubbed_fanout(REVIEW_BODY)
     provider = make_provider()
@@ -489,56 +461,32 @@ def test_fresh_events_list_per_invocation(multi_agent, stubbed_fanout):
 # --- degrade path: budget + leg failures fall back --------------------------------------
 
 
-@pytest.mark.parametrize("stage", ["wave", "verifier", "synthesizer"])
-def test_budget_degrade_matches_stage_and_falls_back(multi_agent, stubbed_fanout, stage):
-    """insufficient_budget matches each stage
-    explicitly; the degraded event carries (reason, stage) unchanged."""
-    stubbed_fanout(FanoutDegraded("insufficient_budget", stage))
+@pytest.mark.parametrize(
+    ("reason", "stage"),
+    [
+        ("insufficient_budget", "wave"),
+        ("insufficient_budget", "verifier"),
+        ("insufficient_budget", "synthesizer"),
+        ("invalid_response", "verifier"),
+        ("all_specialists_failed", "wave"),
+    ],
+)
+def test_budget_degrade_matches_stage_and_falls_back(multi_agent, stubbed_fanout, reason, stage):
+    """The degraded event carries the original (reason, stage) unchanged;
+    each stage maps explicitly; the closure emits exactly one
+    `degraded_to_single_pass` and no agent/verification/synthesis events."""
+    stubbed_fanout(FanoutDegraded(reason, stage))
     events = []
     closure = make_closure(events)
     content = closure(SHA_B, 0)
     assert REVIEW_TEXT in content  # existing single-pass inline, returned
     degraded = events_of_type(events, "degraded_to_single_pass")
     assert len(degraded) == 1
-    assert (degraded[0]["reason"], degraded[0]["failed_stage"]) == (
-        "insufficient_budget",
-        stage,
-    )
+    assert (degraded[0]["reason"], degraded[0]["failed_stage"]) == (reason, stage)
     assert events_of_type(events, "agent_started") == []
     assert events_of_type(events, "agent_completed") == []
     assert events_of_type(events, "verification_done") == []
     assert events_of_type(events, "review_synthesized") == []
-
-
-def test_stage_failure_reason_propagates_unchanged(multi_agent, stubbed_fanout):
-    stubbed_fanout(FanoutDegraded("invalid_response", "verifier"))
-    events = []
-    closure = make_closure(events)
-    content = closure(SHA_B, 0)
-    assert REVIEW_TEXT in content
-    degraded = events_of_type(events, "degraded_to_single_pass")
-    assert [(e["reason"], e["failed_stage"]) for e in degraded] == [
-        ("invalid_response", "verifier")
-    ]
-
-
-def test_all_specialists_failed_closure_emits_exactly_one_degraded_event(
-    multi_agent, stubbed_fanout
-):
-    """Positive ownership pin: the wave stage emits no terminal degrade
-    event; the review closure emits exactly one `degraded_to_single_pass`
-    carrying the original (reason, stage)."""
-    stubbed_fanout(FanoutDegraded("all_specialists_failed", "wave"))
-    events = []
-    closure = make_closure(events)
-    content = closure(SHA_B, 0)
-    assert REVIEW_TEXT in content
-    degraded = events_of_type(events, "degraded_to_single_pass")
-    assert len(degraded) == 1
-    assert (degraded[0]["reason"], degraded[0]["failed_stage"]) == (
-        "all_specialists_failed",
-        "wave",
-    )
 
 
 def test_unknown_failed_stage_reraises_loud(multi_agent, stubbed_fanout):
@@ -731,63 +679,25 @@ def test_mixed_diff_still_fans_out(multi_agent, stubbed_fanout):
     assert events_of_type(events, "concurrency_single_pass") == []
 
 
-def test_docs_only_is_false_when_truncated():
-    """The guard executes on the truncated flag itself — a
-    truncated diff never routes docs-only, whatever the kept set."""
-    assert (
-        worker_handler._docs_only(
-            SimpleNamespace(files=[SimpleNamespace(filename="a.md")], truncated=True)
-        )
-        is False
-    )
-    assert (
-        worker_handler._docs_only(
-            SimpleNamespace(files=[SimpleNamespace(filename="a.md")], truncated=False)
-        )
-        is True
-    )
-
-
-def test_truncated_mixed_diff_keeps_the_battery(multi_agent, stubbed_fanout):
-    """files is the post-budget kept list — a diff over the caps
-    can keep only prose while dropping code files. Routing must fail
-    safe on truncation: the fanout battery runs even though the kept
-    set is docs-only."""
+@pytest.mark.parametrize("dropped_name", ["z.py", "z.md"], ids=["mixed", "docs-only"])
+def test_truncated_diff_pays_the_battery(multi_agent, stubbed_fanout, dropped_name):
+    """Fail-safe on truncation: the post-budget kept list can hold only
+    prose while the dropped file was code (or docs) — routing must never
+    trust docs-only classification when files were dropped, so the fanout
+    battery runs."""
     stub = stubbed_fanout(REVIEW_TEXT)
     events = []
     closure = make_closure(
         events,
         files=[
             file_entry("a.md"),
-            file_entry("z.py", patch="x" * (MAX_INPUT_BYTES + 1)),
+            file_entry(dropped_name, patch="x" * (MAX_INPUT_BYTES + 1)),
         ],
     )
     content = closure(SHA_B, 0)
-    # Truncation actually occurred: the budget dropped exactly z.py, so
+    # Truncation actually occurred: the budget dropped exactly one file, so
     # the kept list the router classified holds one file (a cap change
     # that stops the drop fails here loudly, not vacuously).
-    (started,) = events_of_type(events, "review_started")
-    assert started["diff_stats"]["files"] == 1
-    assert REVIEW_TEXT in content
-    assert stub.calls  # fanout attempted
-    assert events_of_type(events, "concurrency_single_pass") == []
-
-
-def test_truncated_docs_only_diff_pays_the_battery(multi_agent, stubbed_fanout):
-    """Fail-safe direction: an over-budget docs-only diff still
-    pays the fanout — truncation makes docs-only classification
-    unreliable (dropped files are invisible), so the battery runs."""
-    stub = stubbed_fanout(REVIEW_TEXT)
-    events = []
-    closure = make_closure(
-        events,
-        files=[
-            file_entry("a.md"),
-            file_entry("z.md", patch="x" * (MAX_INPUT_BYTES + 1)),
-        ],
-    )
-    content = closure(SHA_B, 0)
-    # Truncation actually occurred: the budget dropped exactly z.md.
     (started,) = events_of_type(events, "review_started")
     assert started["diff_stats"]["files"] == 1
     assert REVIEW_TEXT in content

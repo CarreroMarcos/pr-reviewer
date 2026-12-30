@@ -142,6 +142,11 @@ class FakeContext:
         return self.values[-1]
 
 
+class ExplodingContext:
+    def get_remaining_time_in_millis(self):
+        raise OSError("clock gone")
+
+
 class ScriptedFanoutCall:
     """Production-faithful `review_diff` double for the full pipeline.
 
@@ -489,18 +494,26 @@ def test_remaining_ms_passes_huge_int_clock_through():
     assert _remaining_ms(C()) == 10**309
 
 
-def test_non_finite_clock_degrades_without_calls():
-    cfg = make_cfg()
+@pytest.mark.parametrize(
+    "context",
+    [
+        pytest.param(FakeContext([float("nan")]), id="non-finite-clock"),
+        pytest.param(None, id="missing-context-none"),
+        pytest.param(object(), id="missing-context-object"),
+        pytest.param(ExplodingContext(), id="unreadable-clock"),
+    ],
+)
+def test_clock_fail_closed_degrades_without_calls(context):
     double = ScriptedFanoutCall()
-    seen_events: list = []
+    events: list = []
     with pytest.raises(FanoutDegraded) as exc_info:
-        invoke(double, cfg=cfg, remaining=(float("nan"),), events=seen_events)
+        invoke(double, context_override=context, events=events)
     assert (exc_info.value.reason, exc_info.value.failed_stage) == (
         "insufficient_budget",
         "wave",
     )
     assert double.calls == []
-    assert seen_events == []
+    assert events == []
 
 
 def test_gate1_boundary_proceeds():
@@ -539,48 +552,6 @@ def test_gate3_resampled_per_boundary():
     )
     assert len(double.prompts_with("VERIFIER")) == 1
     assert double.prompts_with("SYNTH") == []
-
-
-@pytest.mark.parametrize("context", [None, object()])
-def test_missing_clock_fails_closed(context):
-    double = ScriptedFanoutCall()
-    with pytest.raises(FanoutDegraded) as exc_info:
-        invoke(double, remaining=(900_000,), context_override=context)
-    assert (exc_info.value.reason, exc_info.value.failed_stage) == (
-        "insufficient_budget",
-        "wave",
-    )
-    assert double.calls == []
-
-
-def test_unreadable_clock_fails_closed():
-    class ExplodingContext:
-        def get_remaining_time_in_millis(self):
-            raise OSError("clock gone")
-
-    double = ScriptedFanoutCall()
-    events = []
-    with pytest.raises(FanoutDegraded) as exc_info:
-        run_fanout(
-            make_diff(),
-            [],
-            make_cfg(),
-            ExplodingContext(),
-            run_id=RUN_ID,
-            api_key=API_KEY,
-            model=MODEL,
-            endpoint=ENDPOINT,
-            events=events,
-            specialist_templates=dict(SPEC_TEMPLATES),
-            verifier_template=VER_TEMPLATE,
-            synth_template=SYNTH_TEMPLATE,
-            review_fn=double,
-        )
-    assert (exc_info.value.reason, exc_info.value.failed_stage) == (
-        "insufficient_budget",
-        "wave",
-    )
-    assert double.calls == []
 
 
 # --- leg failures fail fast, no retry --------------------------------------------------
@@ -853,16 +824,6 @@ def test_diff_verbatim_and_residuals_composed():
     assert "- accepted: old nit #1" in double.prompts_with("SYNTH")[0]
 
 
-def test_fence_residual_documented():
-    """The fence is fixed-length (4 backticks). A diff line
-    carrying 4+ backticks could still close it early — accepted residual
-    (dynamic-length hardening optional, never silently assumed). This row
-    pins the fixed fence both sides of the payload."""
-    _, _, double, _ = invoke()
-    for prompt in double.prompts_with("SPEC-"):
-        assert prompt.count("````") >= 2
-
-
 # --- post-image lengths: hunk-derived reviewed-span bound (T060) ---------------------------
 
 
@@ -885,31 +846,41 @@ def lengths_for(entries):
     )
 
 
-def test_post_image_lengths_multi_hunk_takes_max_new_end():
-    patch = "@@ -1,3 +1,3 @@\n a\n@@ -10,4 +20,5 @@\n b\n"
-    assert lengths_for([("a.py", patch)]) == {"a.py": 24}
-
-
-def test_post_image_lengths_added_file_is_exact_total():
-    patch = "@@ -0,0 +1,7 @@\n+a\n+b\n+c\n+d\n+e\n+f\n+g\n"
-    assert lengths_for([("new.py", patch)]) == {"new.py": 7}
-
-
-def test_post_image_lengths_bare_count_means_one():
-    assert lengths_for([("a.py", "@@ -5 +9 @@\n x\n")]) == {"a.py": 9}
-
-
-def test_post_image_lengths_no_hunks_omitted():
-    assert lengths_for([("empty.py", ""), ("kept.py", "@@ -1,2 +1,2 @@\n x\n")]) == {"kept.py": 2}
-
-
-def test_post_image_lengths_deletion_hunk_bounds_to_new_start_minus_one():
-    assert lengths_for([("gone.py", "@@ -1,3 +5,0 @@\n-x\n")]) == {"gone.py": 4}
-
-
-def test_post_image_lengths_full_deletion_omitted():
-    assert lengths_for([("gone.py", "@@ -1,3 +0,0 @@\n-x\n")]) == {}
-
-
-def test_post_image_lengths_never_none():
-    assert lengths_for([]) == {}
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        pytest.param(
+            [("a.py", "@@ -1,3 +1,3 @@\n a\n@@ -10,4 +20,5 @@\n b\n")],
+            {"a.py": 24},
+            id="multi-hunk-takes-max-new-end",
+        ),
+        pytest.param(
+            [("new.py", "@@ -0,0 +1,7 @@\n+a\n+b\n+c\n+d\n+e\n+f\n+g\n")],
+            {"new.py": 7},
+            id="added-file-is-exact-total",
+        ),
+        pytest.param(
+            [("a.py", "@@ -5 +9 @@\n x\n")],
+            {"a.py": 9},
+            id="bare-count-means-one",
+        ),
+        pytest.param(
+            [("empty.py", ""), ("kept.py", "@@ -1,2 +1,2 @@\n x\n")],
+            {"kept.py": 2},
+            id="no-hunks-omitted",
+        ),
+        pytest.param(
+            [("gone.py", "@@ -1,3 +5,0 @@\n-x\n")],
+            {"gone.py": 4},
+            id="deletion-hunk-bounds-to-new-start-minus-one",
+        ),
+        pytest.param(
+            [("gone.py", "@@ -1,3 +0,0 @@\n-x\n")],
+            {},
+            id="full-deletion-omitted",
+        ),
+        pytest.param([], {}, id="never-none"),
+    ],
+)
+def test_post_image_lengths(entries, expected):
+    assert lengths_for(entries) == expected

@@ -10,6 +10,7 @@ fails there (forcing re-vet) without duplicating a live-bytes red test here.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -172,10 +173,7 @@ def test_fresh_arms_share_provenance_fields():
     multi-agent invocation pinned in the manifest must agree on the shared
     model/config fields (`corpus_fingerprint`, model, timeout, max_tokens,
     temperature); their per-arm `request_shape_fingerprint` values are
-    valid 64-hex hashes and differ (the request shapes differ); the control
-    prompt binding matches the live system prompt on disk."""
-    import hashlib
-
+    valid 64-hex hashes and differ (the request shapes differ)."""
     manifest = _manifest()
     record = _vetting_record()
     control = json.loads((EVAL_DIR / "pinned_outputs.json").read_text(encoding="utf-8"))["meta"]

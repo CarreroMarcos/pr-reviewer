@@ -197,6 +197,7 @@ def test_first_delivery_publishes_and_finalizes():
     assert item["head_sha"] == SHA_B
     assert item["comment_id"] == COMMENT_ID
     assert "claim_owner" not in item  # lease released at finalize (ARCH §3.1)
+    assert "claim_until" not in item
 
 
 def test_review_port_receives_established_pair():
@@ -443,20 +444,6 @@ def test_finalize_success_sets_active_with_comment_id():
     assert item["comment_id"] == COMMENT_ID
     assert item["head_sha"] == SHA_B
     assert item["generation"] == 8  # revision-only finalize preserves the bump
-
-
-def test_finalize_releases_the_claim_lease():
-    """Step 6 + ARCH §3.1 lease lifecycle: the lease is held only from claim
-    through finalize — a finalized record carries no live lease, so a
-    same-SHA redelivery (reopen) can re-claim immediately; a leftover
-    lease would discard quick reopens as CLAIM_HELD."""
-    h = Harness(live_shas=[SHA_B, SHA_B])
-    _seed(h.table, head=SHA_A, gen=7, comment=111)
-    outcome = h.run(incoming_sha=SHA_B)
-    assert outcome.kind == OutcomeKind.PUBLISHED
-    item = h.table.items[PK]
-    assert "claim_owner" not in item
-    assert "claim_until" not in item
 
 
 def test_finalize_conflict_never_overwrites_newer():

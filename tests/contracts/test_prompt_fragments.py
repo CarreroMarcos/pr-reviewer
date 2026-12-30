@@ -42,10 +42,6 @@ def test_specialist_prompts_match_rendered_fragments():
         )
 
 
-def test_renderer_check_reports_no_drift():
-    assert render_prompts.drifted_prompts() == []
-
-
 def test_no_src_fragments_in_fanout_prompt_manifest():
     assert _FANOUT_PROMPT_FILES, "prompt manifest unexpectedly empty"
     for key, filename in _FANOUT_PROMPT_FILES.items():

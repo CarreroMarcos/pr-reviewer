@@ -74,12 +74,25 @@ def _gate4_threshold(cfg):
 # --- per-gate threshold semantics --------------------------------------------------
 
 
-def test_pre_wave_passes_at_threshold(cfg):
-    assert wave_budget_ok(_gate1_threshold(cfg), cfg) is True
-
-
-def test_pre_wave_degrades_below_threshold(cfg):
-    assert wave_budget_ok(_gate1_threshold(cfg) - 1, cfg) is False
+@pytest.mark.parametrize(
+    ("gate", "threshold", "delta", "expected"),
+    [
+        pytest.param(wave_budget_ok, _gate1_threshold, 0, True, id="wave_at"),
+        pytest.param(wave_budget_ok, _gate1_threshold, -1, False, id="wave_below"),
+        pytest.param(wave_budget_ok, _gate1_threshold, 1, True, id="wave_above"),
+        pytest.param(verifier_budget_ok, _gate2_threshold, 0, True, id="verifier_at"),
+        pytest.param(verifier_budget_ok, _gate2_threshold, -1, False, id="verifier_below"),
+        pytest.param(verifier_budget_ok, _gate2_threshold, 1, True, id="verifier_above"),
+        pytest.param(synthesizer_budget_ok, _gate3_threshold, 0, True, id="synth_at"),
+        pytest.param(synthesizer_budget_ok, _gate3_threshold, -1, False, id="synth_below"),
+        pytest.param(synthesizer_budget_ok, _gate3_threshold, 1, True, id="synth_above"),
+        pytest.param(single_pass_budget_ok, _gate4_threshold, 0, True, id="fallback_at"),
+        pytest.param(single_pass_budget_ok, _gate4_threshold, -1, False, id="fallback_below"),
+        pytest.param(single_pass_budget_ok, _gate4_threshold, 1, True, id="fallback_above"),
+    ],
+)
+def test_per_gate_threshold_semantics(cfg, gate, threshold, delta, expected):
+    assert gate(threshold(cfg) + delta, cfg) is expected
 
 
 def test_negative_remaining_degrades_every_gate(cfg):
@@ -87,55 +100,6 @@ def test_negative_remaining_degrades_every_gate(cfg):
     assert verifier_budget_ok(-1, cfg) is False
     assert synthesizer_budget_ok(-1, cfg) is False
     assert single_pass_budget_ok(-1, cfg) is False
-
-
-def test_pre_wave_passes_above_threshold(cfg):
-    assert wave_budget_ok(_gate1_threshold(cfg) + 1, cfg) is True
-
-
-def test_pre_verifier_passes_at_threshold(cfg):
-    assert verifier_budget_ok(_gate2_threshold(cfg), cfg) is True
-
-
-def test_pre_verifier_degrades_below_threshold(cfg):
-    assert verifier_budget_ok(_gate2_threshold(cfg) - 1, cfg) is False
-
-
-def test_pre_verifier_passes_above_threshold(cfg):
-    assert verifier_budget_ok(_gate2_threshold(cfg) + 1, cfg) is True
-
-
-def test_pre_synth_passes_at_threshold(cfg):
-    assert synthesizer_budget_ok(_gate3_threshold(cfg), cfg) is True
-
-
-def test_pre_synth_degrades_below_threshold(cfg):
-    assert synthesizer_budget_ok(_gate3_threshold(cfg) - 1, cfg) is False
-
-
-def test_pre_synth_passes_above_threshold(cfg):
-    assert synthesizer_budget_ok(_gate3_threshold(cfg) + 1, cfg) is True
-
-
-def test_pre_fallback_passes_at_threshold(cfg):
-    assert single_pass_budget_ok(_gate4_threshold(cfg), cfg) is True
-
-
-def test_pre_fallback_degrades_below_threshold(cfg):
-    assert single_pass_budget_ok(_gate4_threshold(cfg) - 1, cfg) is False
-
-
-def test_pre_fallback_passes_above_threshold(cfg):
-    assert single_pass_budget_ok(_gate4_threshold(cfg) + 1, cfg) is True
-
-
-@pytest.mark.parametrize(
-    "gate",
-    [wave_budget_ok, verifier_budget_ok, synthesizer_budget_ok, single_pass_budget_ok],
-    ids=["wave", "verifier", "synth", "fallback"],
-)
-def test_zero_remaining_degrades_every_gate(cfg, gate):
-    assert gate(0, cfg) is False
 
 
 # --- cumulative chain -----------------------------------------------------------------

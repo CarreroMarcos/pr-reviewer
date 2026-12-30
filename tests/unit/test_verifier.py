@@ -245,6 +245,9 @@ def test_unverifiable_high_killed_reroutes_to_escalated():
     )
     done = failed_events(events, "verification_done")[0]
     assert (done["survived_n"], done["killed_n"], done["escalated_n"]) == (0, 0, 1)
+    assert done["coordinates_reanchored_n"] == 0
+    assert done["verified"] == []
+    assert len(done["escalated"]) == 1
 
 
 def test_high_kill_without_reason_escalates_with_marker():
@@ -277,20 +280,6 @@ def test_high_kill_with_cited_diff_quote_still_reroutes_to_escalated():
     assert escalated["escalation_reason"] == "`new_value = 2` is a no-op"
     done = failed_events(events, "verification_done")[0]
     assert (done["survived_n"], done["killed_n"], done["escalated_n"]) == (0, 0, 1)
-
-
-def test_high_kill_with_non_diff_backtick_reroutes():
-    payload = {
-        "verified": [],
-        "killed": [
-            {"candidate_id": "correctness:0", "kill_reason": "`unrelated quote` refutes it"}
-        ],
-        "escalated": [],
-    }
-    outcome, _ = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
-    assert outcome["killed"] == []
-    assert len(outcome["escalated"]) == 1
-    assert outcome["escalated"][0]["escalation_reason"] == "`unrelated quote` refutes it"
 
 
 # --- policy: verified items need a cited diff quote ---------------------------------
@@ -554,19 +543,6 @@ def test_reanchored_coordinates_counted():
     assert done["coordinates_reanchored_n"] == 1
 
 
-def test_rerouted_items_not_counted_as_reanchored():
-    payload = {
-        "verified": [],
-        "killed": [{"candidate_id": "correctness:0", "kill_reason": "doubt"}],
-        "escalated": [],
-    }
-    _, events = result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
-    done = failed_events(events, "verification_done")[0]
-    assert done["coordinates_reanchored_n"] == 0
-    assert done["verified"] == []
-    assert len(done["escalated"]) == 1
-
-
 def test_path_change_counts_as_reanchored():
     moved = verified_item("correctness:0", file_path="b.py")
     payload = {"verified": [moved], "killed": [], "escalated": []}
@@ -577,45 +553,49 @@ def test_path_change_counts_as_reanchored():
 # --- closed schema: never forwarded ------------------------------------------------
 
 
-def test_top_level_extra_key_fails():
-    payload = {"verified": [], "killed": [], "escalated": [], "note": "hi"}
+@pytest.mark.parametrize(
+    ("payload", "candidates"),
+    [
+        pytest.param(
+            {"verified": [], "killed": [], "escalated": [], "note": "hi"},
+            [],
+            id="top-level-extra-key",
+        ),
+        pytest.param(
+            {"verified": [], "killed": []},
+            [],
+            id="top-level-missing-key",
+        ),
+        pytest.param(
+            {
+                "verified": [verified_item("correctness:0", extra="junk")],
+                "killed": [],
+                "escalated": [],
+            },
+            [CANDIDATES[0]],
+            id="verified-item-extra-field",
+        ),
+        pytest.param(
+            {
+                "verified": [],
+                "killed": [{"candidate_id": "security:0", "kill_reason": "r", "x": 1}],
+                "escalated": [],
+            },
+            [CANDIDATES[1]],
+            id="killed-item-extra-field",
+        ),
+        pytest.param(
+            {"verified": {}, "killed": [], "escalated": []},
+            [CANDIDATES[0]],
+            id="non-list-arrays",
+        ),
+    ],
+)
+def test_closed_schema_rejects_payload(payload, candidates):
     with pytest.raises(FanoutDegraded) as excinfo:
-        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[])
+        result_of(ScriptedVerifierCall(("ok", payload)), candidates=candidates)
     assert excinfo.value.failed_stage == "verifier"
     assert excinfo.value.reason == "invalid_response"
-
-
-def test_top_level_missing_key_fails():
-    payload = {"verified": [], "killed": []}
-    with pytest.raises(FanoutDegraded):
-        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[])
-
-
-def test_item_extra_field_fails():
-    payload = {
-        "verified": [verified_item("correctness:0", extra="junk")],
-        "killed": [],
-        "escalated": [],
-    }
-    with pytest.raises(FanoutDegraded) as excinfo:
-        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
-    assert excinfo.value.reason == "invalid_response"
-
-
-def test_killed_item_extra_field_fails():
-    payload = {
-        "verified": [],
-        "killed": [{"candidate_id": "security:0", "kill_reason": "r", "x": 1}],
-        "escalated": [],
-    }
-    with pytest.raises(FanoutDegraded):
-        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[1]])
-
-
-def test_non_list_arrays_fail():
-    payload = {"verified": {}, "killed": [], "escalated": []}
-    with pytest.raises(FanoutDegraded):
-        result_of(ScriptedVerifierCall(("ok", payload)), candidates=[CANDIDATES[0]])
 
 
 @pytest.mark.parametrize("content", ["not json", "[1, 2]", '"str"'])
@@ -995,18 +975,10 @@ class SequentialVerifierCall:
         raise behavior[1]
 
 
-def test_fenced_verdict_parses_clean():
-    fenced = "```json\n" + json.dumps(GOOD_VERDICT) + "\n```"
-    call = SequentialVerifierCall([("raw", fenced)])
-    outcome, events = result_of(call, candidates=ONE_CANDIDATE)
-    assert [item["candidate_id"] for item in outcome["verified"]] == ["correctness:0"]
-    assert len(call.calls) == 1
-    assert failed_events(events, "verification_failed") == []
-
-
 @pytest.mark.parametrize(
     "wrap",
     [
+        lambda body: f"```json\n{body}\n```",  # fenced with json language tag
         lambda body: f"```\n{body}\n```",  # bare fences, no language tag
         lambda body: f"```json\r\n{body}\r\n``` ",  # CRLF + trailing space
         lambda body: body,  # no fences at all — unchanged parse path
@@ -1016,6 +988,8 @@ def test_fence_shapes_parse(wrap):
     call = SequentialVerifierCall([("raw", wrap(json.dumps(GOOD_VERDICT)))])
     outcome, events = result_of(call, candidates=ONE_CANDIDATE)
     assert outcome["verified"][0]["candidate_id"] == "correctness:0"
+    assert len(call.calls) == 1
+    assert failed_events(events, "verification_failed") == []
     assert len(failed_events(events, "verification_done")) == 1
 
 

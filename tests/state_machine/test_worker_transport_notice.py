@@ -29,12 +29,7 @@ from dynamodb_stub import InMemoryTable
 import worker_handler
 from common.config import ConfigProvider
 from common.diff import HttpResponse
-from common.failure_notice import (
-    NoticePhase,
-    NoticeTrigger,
-    notice_phase,
-    should_publish_notice,
-)
+from common.failure_notice import NoticeTrigger
 from common.llm import LlmError
 from worker_handler import (
     GitHubError,
@@ -321,31 +316,6 @@ class _Harness:
 # --- HTTPError non-2xx body read faults ---
 
 
-def test_httperror_truncated_body_keeps_status_and_headers(monkeypatch):
-    """Truncated non-2xx body → `(status, b"", headers)` so 502/5xx and
-    `Retry-After` classification still run instead of IncompleteRead escaping."""
-
-    def open_truncated(request, timeout=None):
-        raise HTTPError(
-            request.full_url,
-            502,
-            "Bad Gateway",
-            {"Retry-After": "7"},
-            _TruncatedBody(),
-        )
-
-    monkeypatch.setattr(worker_handler, "urlopen", open_truncated)
-    status, body, headers = _default_github_transport(
-        "POST",
-        "https://api.github.com/repos/o/r/issues/1/comments",
-        {"Authorization": "Bearer tok"},
-        b"{}",
-    )
-    assert status == 502
-    assert body == b""
-    assert headers == {"Retry-After": "7"}
-
-
 def test_httperror_readable_body_is_unchanged(monkeypatch):
     """Normal non-2xx behavior is untouched when the body reads fine."""
 
@@ -365,32 +335,6 @@ def test_httperror_readable_body_is_unchanged(monkeypatch):
     assert status == 404
     assert body == b'{"message":"Not Found"}'
     assert headers == {"X-Test": "1"}
-
-
-def test_httperror_unreadable_headers_raises_typed_transport_error(monkeypatch):
-    """If even the error headers cannot be read, raise a retryable typed
-    transport fault rather than leaking the raw exception."""
-
-    def open_broken(request, timeout=None):
-        raise _BrokenHeadersHTTPError(
-            request.full_url,
-            502,
-            "Bad Gateway",
-            {"Retry-After": "7"},
-            _TruncatedBody(),
-            error=http.client.HTTPException("headers unreadable"),
-        )
-
-    monkeypatch.setattr(worker_handler, "urlopen", open_broken)
-    with pytest.raises(GitHubError) as exc_info:
-        _default_github_transport(
-            "POST", "https://api.github.com/repos/o/r/issues/1/comments", {}, b"{}"
-        )
-    exc = exc_info.value
-    assert exc.status is None
-    assert exc.error_class == "transport_error"
-    assert is_retryable(exc) is True
-    assert _notice_trigger(exc) is NoticeTrigger.TRANSIENT
 
 
 def test_httperror_none_headers_keeps_status_classification(monkeypatch):
@@ -423,11 +367,16 @@ def test_httperror_none_headers_keeps_status_classification(monkeypatch):
 
 @pytest.mark.parametrize(
     "error",
-    [OSError("socket"), TypeError("bad headers"), ValueError("bad header parse")],
+    [
+        OSError("socket"),
+        TypeError("bad headers"),
+        ValueError("bad header parse"),
+        http.client.HTTPException("headers unreadable"),
+    ],
 )
 def test_httperror_unreadable_headers_arm_covers_each_exception(monkeypatch, error):
     """Each exception class in the headers tuple maps to typed retryable
-    `transport_error`."""
+    `transport_error` and a transient notice trigger."""
 
     def open_broken(request, timeout=None):
         raise _BrokenHeadersHTTPError(
@@ -439,9 +388,11 @@ def test_httperror_unreadable_headers_arm_covers_each_exception(monkeypatch, err
         _default_github_transport(
             "POST", "https://api.github.com/repos/o/r/issues/1/comments", {}, b"{}"
         )
-    assert exc_info.value.status is None
-    assert exc_info.value.error_class == "transport_error"
-    assert is_retryable(exc_info.value) is True
+    exc = exc_info.value
+    assert exc.status is None
+    assert exc.error_class == "transport_error"
+    assert is_retryable(exc) is True
+    assert _notice_trigger(exc) is NoticeTrigger.TRANSIENT
 
 
 @pytest.mark.parametrize(
@@ -451,6 +402,7 @@ def test_httperror_unreadable_headers_arm_covers_each_exception(monkeypatch, err
         TypeError("bad fp"),
         ValueError("bad chunk size"),
         http.client.BadStatusLine("garbled"),
+        http.client.IncompleteRead(partial=b'{"id":', expected=20),
     ],
 )
 def test_httperror_unreadable_body_arm_covers_each_exception(monkeypatch, error):
@@ -500,43 +452,21 @@ class _FaultySuccessResponse:
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("fault", "error"),
     [
-        ValueError("bad chunk size"),
-        OSError("connection reset mid-body"),
-        http.client.IncompleteRead(partial=b"x", expected=10),
-        TypeError("bad read target"),
+        ("read", ValueError("bad chunk size")),
+        ("read", OSError("connection reset mid-body")),
+        ("read", http.client.IncompleteRead(partial=b"x", expected=10)),
+        ("read", TypeError("bad read target")),
+        ("headers", TypeError("bad headers")),
+        ("headers", ValueError("bad header parse")),
+        ("headers", OSError("header read failure")),
     ],
 )
-def test_response_read_fault_is_retryable_transport_error(monkeypatch, error):
-    """Any success-path body-read fault (malformed chunk size ValueError,
-    mid-body OSError/IncompleteRead, TypeError) is a transient
+def test_response_fault_is_retryable_transport_error(monkeypatch, fault, error):
+    """Any success-path body-read or header-conversion fault is a transient
     `transport_error`, never a misclassified credential fault."""
-    response = _FaultySuccessResponse(read_error=error)
-    monkeypatch.setattr(worker_handler, "urlopen", lambda request, timeout=None: response)
-    with pytest.raises(GitHubError) as exc_info:
-        _default_github_transport(
-            "GET", "https://api.github.com/repos/o/r/issues/42/comments", {}, None
-        )
-    exc = exc_info.value
-    assert exc.status is None
-    assert exc.error_class == "transport_error"
-    assert is_retryable(exc) is True
-    assert _notice_trigger(exc) is NoticeTrigger.TRANSIENT
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        TypeError("bad headers"),
-        ValueError("bad header parse"),
-        OSError("header read failure"),
-    ],
-)
-def test_response_headers_fault_is_retryable_transport_error(monkeypatch, error):
-    """A success-path response header-conversion fault is retryable
-    `transport_error`, never a credential fault."""
-    response = _FaultySuccessResponse(headers_error=error)
+    response = _FaultySuccessResponse(**{f"{fault}_error": error})
     monkeypatch.setattr(worker_handler, "urlopen", lambda request, timeout=None: response)
     with pytest.raises(GitHubError) as exc_info:
         _default_github_transport(
@@ -594,25 +524,38 @@ def test_truncated_httperror_worker_boundary_is_retry_queued(monkeypatch):
 # --- header-injection ValueError credential leak ---
 
 
-@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
 @pytest.mark.parametrize(
-    "token",
+    ("header_name", "header_value"),
     [
-        "ghp_clean-secret-token\nX",
-        "ghp_clean-secret-token\rX",
-        "ghp_clean-secret-token\x00X",
-        "ghp_token\x1fX",
-        "ghp_token\x7fX",
-        "ghp_cléan-secret-token",
+        (name, f"Bearer {token}")
+        for name in ("Authorization", "authorization", "AUTHORIZATION")
+        for token in (
+            "ghp_clean-secret-token\nX",
+            "ghp_clean-secret-token\rX",
+            "ghp_clean-secret-token\x00X",
+            "ghp_token\x1fX",
+            "ghp_token\x7fX",
+            "ghp_cléan-secret-token",
+        )
+    ]
+    + [
+        ("Authorization", b"Bearer tokens"),
+        ("Authorization", None),
+        ("Authorization", 123),
     ],
 )
 def test_invalid_authorization_header_maps_to_typed_credential_fault_without_secret(
-    monkeypatch, token, header_name
+    monkeypatch, header_name, header_value
 ):
-    """An unusable bearer token (CR/LF, control, non-ASCII) is rejected
-    before `Request`/`urlopen` as a typed non-retryable `http_401` with the
-    token absent from message, repr, traceback, cause and context — for
-    any case variant of the case-insensitive `Authorization` header name."""
+    """An unusable bearer token (CR/LF, control, non-ASCII) or non-string
+    value is rejected before `Request`/`urlopen` as a typed non-retryable
+    `http_401` with the token absent from message, repr, traceback, cause
+    and context — for any case variant of the `Authorization` header."""
+    token = (
+        header_value.removeprefix("Bearer ")
+        if isinstance(header_value, str) and header_value.startswith("Bearer ")
+        else None
+    )
 
     def fail_transport(*args, **kwargs):
         raise AssertionError("transport must not run for an invalid credential header")
@@ -623,7 +566,7 @@ def test_invalid_authorization_header_maps_to_typed_credential_fault_without_sec
         _default_github_transport(
             "POST",
             "https://api.github.com/repos/o/r/issues/1/comments",
-            {header_name: f"Bearer {token}"},
+            {header_name: header_value},
             b"{}",
         )
     exc = exc_info.value
@@ -634,36 +577,11 @@ def test_invalid_authorization_header_maps_to_typed_credential_fault_without_sec
     assert _error_class(exc) == "http_401"
     assert _notice_trigger(exc) is NoticeTrigger.GITHUB_401
     rendered = "".join(traceback.format_exception(exc))
-    assert token not in str(exc)
-    assert token not in repr(exc)
-    assert token not in rendered
-    assert "ghp_" not in str(exc) + repr(exc) + rendered
-    assert exc.__cause__ is None
-    assert exc.__context__ is None
-
-
-@pytest.mark.parametrize("header_value", [b"Bearer tokens", None, 123])
-def test_non_string_authorization_header_maps_to_typed_credential_fault(monkeypatch, header_value):
-    """A non-string Authorization value is rejected as the same typed
-    non-retryable `http_401` instead of a raw TypeError/AttributeError."""
-
-    def fail_transport(*args, **kwargs):
-        raise AssertionError("transport must not run for an invalid credential header")
-
-    monkeypatch.setattr(worker_handler, "Request", fail_transport)
-    monkeypatch.setattr(worker_handler, "urlopen", fail_transport)
-    with pytest.raises(GitHubError) as exc_info:
-        _default_github_transport(
-            "POST",
-            "https://api.github.com/repos/o/r/issues/1/comments",
-            {"Authorization": header_value},
-            b"{}",
-        )
-    exc = exc_info.value
-    assert type(exc) is GitHubError
-    assert exc.status == 401
-    assert exc.error_class == "http_401"
-    assert is_retryable(exc) is False
+    if token is not None:
+        assert token not in str(exc)
+        assert token not in repr(exc)
+        assert token not in rendered
+        assert "ghp_" not in str(exc) + repr(exc) + rendered
     assert exc.__cause__ is None
     assert exc.__context__ is None
 
@@ -822,19 +740,6 @@ def test_notice_trigger_length_maps_to_llm_unusable_and_stays_retryable():
     assert is_retryable(exc) is True
     assert _error_class(exc) == "length"
     assert _notice_trigger(exc) is NoticeTrigger.LLM_UNUSABLE
-
-
-def test_length_notice_phase_policy_retrying_intermediate_final():
-    """Same phase policy as other transient/LLM-unusable rows: RETRYING
-    at the first attempt, silent intermediate, FINAL at maxReceiveCount."""
-    trigger = _notice_trigger(LlmError("length"))
-    assert trigger is NoticeTrigger.LLM_UNUSABLE
-    assert notice_phase(trigger, receive_count=1, max_receive_count=3) is NoticePhase.RETRYING
-    assert should_publish_notice(trigger, receive_count=1, max_receive_count=3) is True
-    assert notice_phase(trigger, receive_count=2, max_receive_count=3) is None
-    assert should_publish_notice(trigger, receive_count=2, max_receive_count=3) is False
-    assert notice_phase(trigger, receive_count=3, max_receive_count=3) is NoticePhase.FINAL
-    assert should_publish_notice(trigger, receive_count=3, max_receive_count=3) is True
 
 
 def test_length_failure_publishes_retrying_notice_on_first_delivery():
